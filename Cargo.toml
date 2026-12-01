@@ -56,7 +56,7 @@ ipnet = { version = "2.12", features = ["serde"] }
 # Feed parsing, Readability & content transformation pipeline
 feed-rs = "3.0"
 quick-xml = { version = "0.42", features = ["serialize"] }
-dom_smoothie = "0.19"
+dom_smoothie = "0.20"
 ammonia = "4.2"
 html-escape = "0.2"
 minijinja = "3.1"
