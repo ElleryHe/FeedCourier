@@ -58,9 +58,9 @@ feed-rs = "3.1"
 quick-xml = { version = "0.42", features = ["serialize"] }
 dom_smoothie = "0.20"
 ammonia = "4.2"
-html-escape = "0.2"
+html-escape = "0.3"
 minijinja = "3.1"
-htmd = "0.6"
+htmd = "0.7"
 html2text = "0.17"
 unicode-segmentation = "1.13"
 regex = "1.13"
@@ -86,7 +86,7 @@ chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 sha2 = "0.11"
 sha1 = "0.11"
 hmac = "0.13"
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 hex = "0.4"
 base64 = "0.23"
 rand = "0.10"
