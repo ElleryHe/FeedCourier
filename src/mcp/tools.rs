@@ -18,8 +18,9 @@ use url::Url;
 use crate::channels::{ChannelKind, DeliveryTimeWindow, RouteOptions, TelegramDeliveryMode};
 use crate::config::{APP_NAME, LICENSE_SPDX, REPO_URL, VERSION};
 use crate::db::models::{
-    AppLocale, DeliveryTaskStatus, Feed, FeedHealthStatus, McpTokenScope, NewFeed, NewRoute,
-    OverviewSnapshot, Route, UpdateFeed, UpdateRoute, now_unix, unix_to_rfc3339,
+    AppLocale, DeliveryTaskStatus, Feed, FeedHealthStatus, McpTokenScope, MediaAttachment,
+    MediaAttachmentKind, NewFeed, NewRoute, OverviewSnapshot, Route, UpdateFeed, UpdateRoute,
+    now_unix, unix_to_rfc3339,
 };
 use crate::error::AppError;
 use crate::ingest::{CompiledContentFilter, ContentFilterRules, PREVIEW_MAX_ITEMS};
@@ -463,6 +464,73 @@ struct InspectFailedDeliveriesResponse {
     status_filter: String,
     count: usize,
     tasks: Vec<McpFailedDeliveryItem>,
+}
+
+/// Sanitized media attachment returned by `get_task_entry` with untrusted `caption` framing,
+/// strict RFC 6838 `mime_type` validation, and `http(s)` URL checks.
+#[derive(Debug, Clone, Serialize)]
+struct McpMediaItem {
+    url: String,
+    kind: MediaAttachmentKind,
+    mime_type: Option<String>,
+    length_bytes: Option<u64>,
+    caption: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poster_url: Option<String>,
+}
+
+fn sanitize_http_url_opt(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let parsed = Url::parse(trimmed).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string())
+}
+
+fn sanitize_mcp_mime_type(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 127 {
+        return None;
+    }
+    let (ty, sub) = trimmed.split_once('/')?;
+    if ty.is_empty() || ty.len() > 64 || sub.is_empty() || sub.len() > 64 {
+        return None;
+    }
+    let valid_part = |s: &str| {
+        let mut chars = s.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !first.is_ascii_alphanumeric() {
+            return false;
+        }
+        chars.all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-')
+        })
+    };
+    if valid_part(ty) && valid_part(sub) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn sanitize_mcp_media_item(item: MediaAttachment) -> Option<McpMediaItem> {
+    let url = sanitize_http_url_opt(Some(&item.url))?;
+    let poster_url = sanitize_http_url_opt(item.poster_url.as_deref());
+    let mime_type = sanitize_mcp_mime_type(item.mime_type.as_deref());
+    let caption = wrap_optional_untrusted_text(
+        "media_caption",
+        item.caption.as_deref(),
+        MAX_UNTRUSTED_SHORT_CHARS,
+    );
+    Some(McpMediaItem {
+        url,
+        kind: item.kind,
+        mime_type,
+        length_bytes: item.length_bytes,
+        caption,
+        poster_url,
+    })
 }
 
 /// Sanitized preview item omitting raw HTML (`content_html_preview`) and wrapping all external strings.
@@ -974,7 +1042,11 @@ impl McpServer {
             Err(err) => return Ok(tool_error_from_app(err)),
         };
 
-        let media = row.media();
+        let media: Vec<McpMediaItem> = row
+            .media()
+            .into_iter()
+            .filter_map(sanitize_mcp_media_item)
+            .collect();
         let payload_purged = row.payload_purged_at.is_some();
 
         tool_ok(&serde_json::json!({

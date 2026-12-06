@@ -1668,3 +1668,198 @@ async fn dead_letter_blocks_payload_gc_until_ignored_or_deleted_and_exposes_rss_
 
     db.close().await;
 }
+
+#[tokio::test]
+async fn migration_0005_preserves_delivery_tasks_sequence_and_captures_pre_v0_3_3_backup() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("feedcourier.db");
+    let key = MasterKey::from_bytes([0x6b; 32]);
+
+    // 1. Build a genuine v0.3.2 database (migrations 1..=4 applied) with 2 delivery_tasks,
+    //    then delete the tail task (id = 2) so `sqlite_sequence` sits ahead of `MAX(id)`.
+    {
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("open v4 db");
+
+        sqlx::query(
+            r#"
+            CREATE TABLE _sqlx_migrations (
+                version BIGINT PRIMARY KEY,
+                description TEXT NOT NULL,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                success BOOLEAN NOT NULL,
+                checksum BLOB NOT NULL,
+                execution_time BIGINT NOT NULL
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for m in feedcourier::db::MIGRATOR.iter().filter(|m| m.version <= 4) {
+            sqlx::raw_sql(m.sql.clone()).execute(&pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (?1, ?2, 1, ?3, 1)",
+            )
+            .bind(m.version)
+            .bind(m.description.as_ref())
+            .bind(m.checksum.as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let tg_cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+            bot_token: "123456:pre_v5_token".to_string(),
+            api_base_url: None,
+        });
+        let dest_cfg = DestinationConfig::Telegram(TelegramDestinationConfig {
+            chat_id: "-100123456".to_string(),
+            message_thread_id: None,
+        });
+        sqlx::query(
+            "INSERT INTO feeds (url, title) VALUES ('https://pre-v5.example.com/rss', 'Pre-v5 Feed')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO channels (name, kind, encrypted_config, credential_group_key, capabilities_json, enabled) VALUES ('TG', 'telegram', ?1, ?2, '{}', 1)",
+        )
+        .bind(key.encrypt_json(&tg_cfg).unwrap())
+        .bind(tg_cfg.credential_group_key())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO channel_destinations (channel_id, name, encrypted_config, enabled) VALUES (1, 'Chat', ?1, 1)",
+        )
+        .bind(key.encrypt_json(&dest_cfg).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO routes (name, feed_ids_json, match_tags_json, channel_id, destination_id, enabled) VALUES ('R', '[1]', '[]', 1, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for idx in 1..=2 {
+            sqlx::query(
+                "INSERT INTO entries (feed_id, fingerprint_sha256, discovered_at, title) VALUES (1, ?1, 1700000000, ?2)",
+            )
+            .bind(sample_fingerprint(&format!("pre-v5-entry-{idx}")))
+            .bind(format!("Entry {idx}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO delivery_tasks (route_id, channel_id, destination_id, entry_id, status) VALUES (1, 1, 1, ?1, 'dead_letter')",
+            )
+            .bind(idx)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Delete tail task #2 so MAX(id) == 1 while sqlite_sequence.seq == 2.
+        sqlx::query("DELETE FROM delivery_tasks WHERE id = 2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    // 2. Connect Database: triggers pre-v0.3.3 backup AND applies migration 0005.
+    let db = Database::connect(&db_path, 4)
+        .await
+        .expect("upgrade v4 -> v5");
+
+    let backup = db
+        .pre_v5_backup_path()
+        .expect("pre-v0.3.3 DDL backup must be created before migration 0005")
+        .to_path_buf();
+    assert!(backup.exists(), "pre-v0.3.3 backup file must exist");
+    assert!(
+        backup
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("pre-v0.3.3-backup")),
+        "unexpected backup filename: {}",
+        backup.display()
+    );
+    assert!(
+        !std::path::Path::new(&format!("{}-wal", backup.display())).exists()
+            && !std::path::Path::new(&format!("{}-shm", backup.display())).exists(),
+        "pre-v0.3.3 backup must leave zero -wal/-shm sidecars"
+    );
+
+    // Verify backup does NOT have migration 5 applied.
+    {
+        let b_opts = SqliteConnectOptions::new()
+            .filename(&backup)
+            .read_only(true);
+        let b_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(b_opts)
+            .await
+            .unwrap();
+        let (v5_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 5")
+                .fetch_one(&b_pool)
+                .await
+                .unwrap();
+        assert_eq!(v5_count, 0, "pre-v0.3.3 backup must remain on v4 schema");
+        b_pool.close().await;
+    }
+
+    // 3. Verify `delivery_tasks` autoincrement watermark was preserved: inserting a new task must
+    //    receive `id == 3` (> 2), NEVER reusing deleted tail task `id == 2`!
+    let EntryInsertOutcome::Inserted(e3) = db
+        .insert_entry_if_new(&NewEntry {
+            feed_id: 1,
+            fingerprint_sha256: sample_fingerprint("post-v5-entry-3"),
+            published_at: Some(1_700_000_100),
+            discovered_at: 1_700_000_100,
+            title: Some("Entry 3".to_string()),
+            canonical_url: None,
+            author: None,
+            content_html: Some("<p>New</p>".to_string()),
+            first_sentence: None,
+            summary_text: None,
+            media: vec![],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected e3 insert");
+    };
+    let t3 = db
+        .enqueue_delivery_task(1, 1, 1, e3.id, 1_700_000_100)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        t3.id > 2,
+        "deleted tail delivery_tasks id=2 must NEVER be reused after migration 0005 rebuild, got {}",
+        t3.id
+    );
+
+    // Surviving task #1 can now transition cleanly to `ignored`.
+    assert_eq!(
+        db.ignore_tasks_by_ids(&[1], 1_700_000_200).await.unwrap(),
+        1
+    );
+
+    db.close().await;
+}

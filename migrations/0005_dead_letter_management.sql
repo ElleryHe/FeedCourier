@@ -63,9 +63,29 @@ SELECT
     destination_id
 FROM delivery_tasks;
 
+-- Snapshot previous `delivery_tasks` autoincrement watermark so deleted tail task IDs are never
+-- reused after table rebuild (preserving correlation with `logs.db` and operational audit trails).
+CREATE TEMP TABLE _fc_tasks_seq_bak (seq INTEGER);
+INSERT INTO _fc_tasks_seq_bak (seq)
+SELECT seq FROM sqlite_sequence WHERE name = 'delivery_tasks';
+
 DROP TABLE delivery_tasks;
 
 ALTER TABLE delivery_tasks_v33 RENAME TO delivery_tasks;
+
+DELETE FROM sqlite_sequence WHERE name = 'delivery_tasks';
+INSERT INTO sqlite_sequence (name, seq)
+SELECT 'delivery_tasks', max_seq
+FROM (
+    SELECT MAX(val) AS max_seq
+    FROM (
+        SELECT COALESCE(MAX(seq), 0) AS val FROM _fc_tasks_seq_bak
+        UNION ALL
+        SELECT COALESCE(MAX(id), 0) AS val FROM delivery_tasks
+    )
+)
+WHERE max_seq > 0;
+DROP TABLE _fc_tasks_seq_bak;
 
 CREATE INDEX IF NOT EXISTS idx_delivery_tasks_status_next_attempt
     ON delivery_tasks (status, next_attempt_at);

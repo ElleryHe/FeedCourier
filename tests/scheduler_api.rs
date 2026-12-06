@@ -3823,3 +3823,237 @@ async fn api_dead_letter_ignore_delete_and_entry_inspector_endpoints() {
     assert_eq!(st, StatusCode::OK);
     assert!(remaining.as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn poison_task_guards_isolate_delivery_panics_and_break_restart_crash_loops() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use feedcourier::channels::telegram::{FetchedMedia, MediaStreamFetcher, TelegramSender};
+    use feedcourier::error::AppResult;
+
+    struct PanickingMediaFetcher {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl MediaStreamFetcher for PanickingMediaFetcher {
+        async fn fetch_media(
+            &self,
+            _url: &str,
+            _max_bytes: usize,
+            _use_proxy: bool,
+        ) -> AppResult<FetchedMedia> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("simulated internal panic during media delivery");
+        }
+    }
+
+    let mock_tg = MockServer::start().await;
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = Arc::new(PanickingMediaFetcher {
+        calls: Arc::clone(&fetch_calls),
+    });
+
+    let h = TestHarness::with_builder(|d| {
+        d.with_max_delivery_attempts(2).with_telegram_sender(
+            TelegramSender::with_media_fetcher(fetcher)
+                .with_ssrf_allowlist(&["127.0.0.1/32"])
+                .expect("allowlist"),
+        )
+    })
+    .await;
+
+    let feed =
+        h.db.create_feed(&NewFeed {
+            url: "https://poison.example.com/rss".to_string(),
+            title: "Poison Feed".to_string(),
+            site_url: None,
+            favicon_url: None,
+            tags: vec![],
+            poll_interval_secs: 900,
+            fetch_full_content: false,
+            use_proxy: false,
+            silent_init: false,
+            next_poll_at: None,
+        })
+        .await
+        .unwrap();
+
+    let ch_cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "123456:poison_guard_token".to_string(),
+        api_base_url: Some(mock_tg.uri()),
+    });
+    let ch =
+        h.db.create_channel(&NewChannel {
+            name: "Poison TG".to_string(),
+            kind: ChannelKind::Telegram,
+            encrypted_config: h.master_key.encrypt_json(&ch_cfg).unwrap(),
+            credential_group_key: ch_cfg.credential_group_key(),
+            capabilities_json: "{}".to_string(),
+            min_interval_secs: 0,
+            jitter_max_secs: 0,
+            hourly_quota: None,
+            daily_quota: None,
+            use_proxy: false,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let dest =
+        h.db.create_destination(&NewDestination {
+            channel_id: ch.id,
+            name: "Poison Chat".to_string(),
+            encrypted_config: h
+                .master_key
+                .encrypt_json(&DestinationConfig::Telegram(TelegramDestinationConfig {
+                    chat_id: "-100999".to_string(),
+                    message_thread_id: None,
+                }))
+                .unwrap(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let route =
+        h.db.create_route(&NewRoute {
+            name: "Poison Media Route".to_string(),
+            feed_ids: vec![feed.id],
+            match_tags: vec![],
+            channel_id: ch.id,
+            destination_id: dest.id,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            include_regex: None,
+            exclude_regex: None,
+            options: RouteOptions {
+                telegram_mode: TelegramDeliveryMode::MediaMode,
+                ..RouteOptions::default()
+            },
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    let now = now_unix();
+    let make_hls_entry = |slug: &str| NewEntry {
+        feed_id: feed.id,
+        fingerprint_sha256: sha256_hex(slug.as_bytes()),
+        published_at: Some(now - 60),
+        discovered_at: now - 30,
+        title: Some(format!("HLS Entry {slug}")),
+        canonical_url: Some(format!("https://poison.example.com/{slug}")),
+        author: None,
+        content_html: Some("<p>Body</p>".to_string()),
+        first_sentence: Some("Body".to_string()),
+        summary_text: Some("Body".to_string()),
+        media: vec![MediaAttachment {
+            url: format!("https://video.example.com/{slug}/playlist.m3u8"),
+            mime_type: Some("application/x-mpegURL".to_string()),
+            kind: MediaAttachmentKind::Video,
+            length_bytes: None,
+            caption: None,
+            poster_url: None,
+        }],
+    };
+
+    // Part A: Per-task catch_unwind converts delivery panics into `retrying` then `dead_letter`.
+    let e_panic = match h
+        .db
+        .insert_entry_if_new(&make_hls_entry("panic-1"))
+        .await
+        .unwrap()
+    {
+        feedcourier::db::models::EntryInsertOutcome::Inserted(e) => *e,
+        _ => unreachable!(),
+    };
+    let t_panic =
+        h.db.enqueue_delivery_task(route.id, ch.id, dest.id, e_panic.id, now - 10)
+            .await
+            .unwrap()
+            .unwrap();
+
+    assert!(
+        h.dispatcher
+            .process_next_outbox_task()
+            .await
+            .expect("panic must be caught without failing outbox worker")
+    );
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(h.dispatcher.panic_counts().1, 1);
+
+    let after_first = h.db.get_delivery_task(t_panic.id).await.unwrap().unwrap();
+    assert_eq!(after_first.status, DeliveryTaskStatus::Retrying);
+    assert_eq!(after_first.attempt_count, 1);
+    assert_eq!(
+        after_first.diagnostic_log.as_deref(),
+        Some("internal panic during delivery")
+    );
+
+    // Fast-forward retry delay and verify second panic exhausts `max_delivery_attempts` -> `dead_letter`.
+    sqlx::query("UPDATE delivery_tasks SET next_attempt_at = ?1 WHERE id = ?2")
+        .bind(now - 5)
+        .bind(t_panic.id)
+        .execute(h.db.write_pool())
+        .await
+        .unwrap();
+
+    assert!(h.dispatcher.process_next_outbox_task().await.unwrap());
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(h.dispatcher.panic_counts().1, 2);
+
+    let after_second = h.db.get_delivery_task(t_panic.id).await.unwrap().unwrap();
+    assert_eq!(after_second.status, DeliveryTaskStatus::DeadLetter);
+    assert_eq!(after_second.attempt_count, 2);
+    assert_eq!(
+        after_second.diagnostic_log.as_deref(),
+        Some("internal panic during delivery")
+    );
+
+    // Part B: Claim-time circuit breaker stops repeated abnormal abort / OOM restart loops
+    // (`attempt_count > max_delivery_attempts` immediately after lease reclaim) WITHOUT invoking any sender.
+    let e_abort = match h
+        .db
+        .insert_entry_if_new(&make_hls_entry("abort-loop"))
+        .await
+        .unwrap()
+    {
+        feedcourier::db::models::EntryInsertOutcome::Inserted(e) => *e,
+        _ => unreachable!(),
+    };
+    let t_abort =
+        h.db.enqueue_delivery_task(route.id, ch.id, dest.id, e_abort.id, now - 10)
+            .await
+            .unwrap()
+            .unwrap();
+    sqlx::query(
+        "UPDATE delivery_tasks SET status = 'delivering', attempt_count = 2, lease_until = ?1 WHERE id = ?2",
+    )
+    .bind(now - 60)
+    .bind(t_abort.id)
+    .execute(h.db.write_pool())
+    .await
+    .unwrap();
+
+    assert!(h.dispatcher.process_next_outbox_task().await.unwrap());
+    assert_eq!(
+        fetch_calls.load(Ordering::SeqCst),
+        2,
+        "claim-time poison breaker must skip sender invocation completely"
+    );
+    assert_eq!(h.dispatcher.panic_counts().1, 2);
+
+    let broken = h.db.get_delivery_task(t_abort.id).await.unwrap().unwrap();
+    assert_eq!(broken.status, DeliveryTaskStatus::DeadLetter);
+    assert_eq!(broken.attempt_count, 3);
+    assert!(
+        broken
+            .diagnostic_log
+            .as_deref()
+            .unwrap_or_default()
+            .contains("crash loop"),
+        "expected crash-loop diagnostic, got: {:?}",
+        broken.diagnostic_log
+    );
+}

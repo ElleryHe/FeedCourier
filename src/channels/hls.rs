@@ -31,6 +31,17 @@ const MAX_HLS_SEGMENTS: usize = 300;
 /// Maximum total VOD duration allowed (1 hour).
 const MAX_HLS_DURATION_SECS: f64 = 3600.0;
 
+/// Global cap on total parsed media samples across all tracks (video + audio) in a single stream.
+/// Covers 1 hour of 60fps video (~216k frames) plus 48kHz AAC audio (~169k frames) with headroom,
+/// while bounding heap usage against adversarial 0-byte CMAF `trun` or ADTS floods.
+const MAX_HLS_TOTAL_SAMPLES: usize = 400_000;
+
+/// Maximum number of master playlist variants attempted before failing over to poster/link.
+const MAX_MASTER_VARIANT_ATTEMPTS: usize = 6;
+
+/// Maximum accepted display dimension (width or height in pixels) from SPS or playlist metadata.
+const MAX_VIDEO_DIMENSION: u32 = 16_384;
+
 /// Headroom reserved for ISO-BMFF `ftyp` + `moov` headers so the final `.mp4` never exceeds `max_bytes`.
 const MP4_CONTAINER_RESERVE_BYTES: usize = 256 * 1024;
 
@@ -103,7 +114,8 @@ pub async fn fetch_and_remux_hls_to_mp4(
                 .await
         }
         ParsedPlaylist::Master(master) => {
-            let candidates = rank_master_variants(&master);
+            let mut candidates = rank_master_variants(&master);
+            candidates.truncate(MAX_MASTER_VARIANT_ATTEMPTS);
             if candidates.is_empty() {
                 return Err(AppError::Upstream(
                     "HLS master playlist has no compatible H.264 video variants".to_owned(),
@@ -500,7 +512,8 @@ fn parse_resolution(raw: &str) -> Option<(u32, u32)> {
     let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
     let width = w.trim().parse::<u32>().ok()?;
     let height = h.trim().parse::<u32>().ok()?;
-    (width > 0 && height > 0).then_some((width, height))
+    ((1..=MAX_VIDEO_DIMENSION).contains(&width) && (1..=MAX_VIDEO_DIMENSION).contains(&height))
+        .then_some((width, height))
 }
 
 fn parse_byterange(raw: &str, default_offset: usize) -> Option<ByteRange> {
@@ -667,15 +680,18 @@ async fn download_and_remux_media_playlist(
             fragments.push(seg_bytes);
         }
 
-        let mut tracks = parse_cmaf_tracks(&init_bytes, &fragments)?;
+        let mut tracks = parse_cmaf_tracks(&init_bytes, &fragments, MAX_HLS_TOTAL_SAMPLES)?;
 
         // Optional separate fMP4 audio rendition
         if let Some(audio_pl) = separate_audio
             && let Some(ref audio_map) = audio_pl.init_map
             && !tracks.iter().any(|t| t.handler == TrackHandler::Audio)
         {
+            let used_samples: usize = tracks.iter().map(|t| t.samples.len()).sum();
+            let remaining_samples = MAX_HLS_TOTAL_SAMPLES.saturating_sub(used_samples);
             let rem = raw_budget.saturating_sub(downloaded_total);
             if rem > 0
+                && remaining_samples > 0
                 && let Ok((a_init, a_used)) = fetch_segment_bytes(
                     fetcher,
                     &audio_map.uri,
@@ -715,7 +731,9 @@ async fn download_and_remux_media_playlist(
                         }
                     }
                 }
-                if audio_ok && let Ok(a_tracks) = parse_cmaf_tracks(&a_init, &a_frags) {
+                if audio_ok
+                    && let Ok(a_tracks) = parse_cmaf_tracks(&a_init, &a_frags, remaining_samples)
+                {
                     for at in a_tracks {
                         if at.handler == TrackHandler::Audio {
                             tracks.push(at);
@@ -843,8 +861,10 @@ struct TsDemuxState {
     audio_buf: Vec<u8>,
     video_pes: Vec<PesPacket>,
     audio_pes: Vec<PesPacket>,
-    last_pts: Option<u64>,
-    last_dts: Option<u64>,
+    video_last_pts: Option<u64>,
+    video_last_dts: Option<u64>,
+    audio_last_pts: Option<u64>,
+    audio_last_dts: Option<u64>,
 }
 
 impl TsDemuxState {
@@ -977,7 +997,9 @@ impl TsDemuxState {
             return;
         }
         let raw = std::mem::take(&mut self.video_buf);
-        if let Some(pkt) = parse_pes_packet(&raw, &mut self.last_pts, &mut self.last_dts) {
+        if let Some(pkt) =
+            parse_pes_packet(&raw, &mut self.video_last_pts, &mut self.video_last_dts)
+        {
             self.video_pes.push(pkt);
         }
     }
@@ -987,7 +1009,9 @@ impl TsDemuxState {
             return;
         }
         let raw = std::mem::take(&mut self.audio_buf);
-        if let Some(pkt) = parse_pes_packet(&raw, &mut self.last_pts, &mut self.last_dts) {
+        if let Some(pkt) =
+            parse_pes_packet(&raw, &mut self.audio_last_pts, &mut self.audio_last_dts)
+        {
             self.audio_pes.push(pkt);
         }
     }
@@ -1088,12 +1112,14 @@ pub fn remux_mpegts_segments_to_mp4(
         demux.feed_segment(seg);
     }
 
-    // Parse H.264 video samples from PES packets.
+    // Parse H.264 video samples from PES packets, consuming video PES buffers immediately to
+    // keep peak memory bounded.
+    let video_pes = std::mem::take(&mut demux.video_pes);
     let mut sps_list: Vec<Vec<u8>> = Vec::new();
     let mut pps_list: Vec<Vec<u8>> = Vec::new();
     let mut raw_video_frames: Vec<(u64, u64, bool, Vec<u8>)> = Vec::new();
 
-    for pes in &demux.video_pes {
+    for pes in video_pes {
         let nals = split_annex_b_nals(&pes.payload);
         let mut avcc_sample = Vec::new();
         let mut is_sync = false;
@@ -1132,6 +1158,11 @@ pub fn remux_mpegts_segments_to_mp4(
         }
 
         if has_vcl && !avcc_sample.is_empty() {
+            if raw_video_frames.len() >= MAX_HLS_TOTAL_SAMPLES {
+                return Err(AppError::Validation(format!(
+                    "MPEG-TS video stream exceeds total sample cap ({MAX_HLS_TOTAL_SAMPLES})"
+                )));
+            }
             let dts = pes.dts.or(pes.pts).unwrap_or(0);
             let pts = pes.pts.unwrap_or(dts);
             raw_video_frames.push((dts, pts, is_sync, avcc_sample));
@@ -1145,16 +1176,20 @@ pub fn remux_mpegts_segments_to_mp4(
     }
 
     // Derive video dimensions from SPS RBSP first, falling back to HLS playlist RESOLUTION.
+    let valid_fallback = fallback_resolution.filter(|&(w, h)| {
+        (1..=MAX_VIDEO_DIMENSION).contains(&w) && (1..=MAX_VIDEO_DIMENSION).contains(&h)
+    });
     let (width, height) = sps_list
         .first()
         .and_then(|sps| parse_h264_sps_dimensions(sps))
-        .or(fallback_resolution)
+        .or(valid_fallback)
         .unwrap_or((1280, 720));
 
-    // Compute per-frame durations & composition offsets in 90kHz ticks.
-    let mut deltas: Vec<u32> = Vec::with_capacity(raw_video_frames.len());
-    for win in raw_video_frames.windows(2) {
-        let diff = win[1].0.saturating_sub(win[0].0);
+    // Compute per-frame durations & composition offsets in 90kHz ticks without cloning frame data.
+    let frame_dts: Vec<u64> = raw_video_frames.iter().map(|f| f.0).collect();
+    let mut deltas: Vec<u32> = Vec::with_capacity(frame_dts.len());
+    for win in frame_dts.windows(2) {
+        let diff = win[1].saturating_sub(win[0]);
         if diff > 0 && diff < 90_000 {
             deltas.push(diff as u32);
         }
@@ -1166,11 +1201,12 @@ pub fn remux_mpegts_segments_to_mp4(
         deltas[deltas.len() / 2]
     };
 
-    let video_first_dts = raw_video_frames[0].0;
-    let mut video_samples = Vec::with_capacity(raw_video_frames.len());
-    for (idx, (dts, pts, is_sync, data)) in raw_video_frames.iter().enumerate() {
-        let dur = if idx + 1 < raw_video_frames.len() {
-            let diff = raw_video_frames[idx + 1].0.saturating_sub(*dts);
+    let video_first_dts = frame_dts[0];
+    let frame_count = raw_video_frames.len();
+    let mut video_samples = Vec::with_capacity(frame_count);
+    for (idx, (dts, pts, is_sync, data)) in raw_video_frames.into_iter().enumerate() {
+        let dur = if idx + 1 < frame_count {
+            let diff = frame_dts[idx + 1].saturating_sub(dts);
             if diff > 0 && diff < 90_000 {
                 diff as u32
             } else {
@@ -1179,21 +1215,23 @@ pub fn remux_mpegts_segments_to_mp4(
         } else {
             default_delta
         };
-        let ctts = (*pts as i64)
-            .saturating_sub(*dts as i64)
+        let ctts = (pts as i64)
+            .saturating_sub(dts as i64)
             .clamp(-90_000, 90_000) as i32;
         video_samples.push(MuxSample {
             duration: dur,
             ctts_offset: ctts,
-            is_sync: *is_sync,
-            data: data.clone(),
+            is_sync,
+            data,
         });
     }
+    drop(frame_dts);
 
     let video_stsd = build_avc1_stsd_entry(width, height, &sps_list, &pps_list)?;
 
     // Parse ADTS AAC audio (either muxed inside the main TS or from a separate audio rendition).
-    let mut audio_pes_source = demux.audio_pes;
+    let mut audio_pes_source = std::mem::take(&mut demux.audio_pes);
+    drop(demux);
     if audio_pes_source.is_empty() && !separate_audio_segments.is_empty() {
         let mut audio_demux = TsDemuxState::default();
         for seg in separate_audio_segments {
@@ -1215,7 +1253,7 @@ pub fn remux_mpegts_segments_to_mp4(
 
     let audio_first_pts = audio_pes_source.iter().find_map(|p| p.pts);
     let mut audio_raw_stream = Vec::new();
-    for pes in &audio_pes_source {
+    for pes in audio_pes_source {
         audio_raw_stream.extend_from_slice(&pes.payload);
     }
 
@@ -1225,6 +1263,7 @@ pub fn remux_mpegts_segments_to_mp4(
         None => video_first_dts,
     };
 
+    let video_sample_count = video_samples.len();
     let video_delay_ms = ((video_first_dts.saturating_sub(min_start_90k)) * 1000) / 90_000;
     tracks.push(MuxTrack {
         handler: TrackHandler::Video,
@@ -1236,7 +1275,10 @@ pub fn remux_mpegts_segments_to_mp4(
         samples: video_samples,
     });
 
-    if let Some(aac) = parse_adts_aac_stream(&audio_raw_stream) {
+    let remaining_audio_samples = MAX_HLS_TOTAL_SAMPLES.saturating_sub(video_sample_count);
+    let parsed_aac = parse_adts_aac_stream(&audio_raw_stream, remaining_audio_samples)?;
+    drop(audio_raw_stream);
+    if let Some(aac) = parsed_aac {
         let audio_stsd =
             build_mp4a_stsd_entry(aac.sample_rate, aac.channels, &aac.audio_specific_config);
         let audio_samples = aac
@@ -1343,13 +1385,14 @@ impl<'a> BitReader<'a> {
         if leading_zeros == 0 {
             return Some(0);
         }
-        let suffix = self.read_bits(leading_zeros)?;
-        Some((1u32 << leading_zeros) - 1 + suffix)
+        let base = (1u64 << leading_zeros) - 1;
+        let suffix = u64::from(self.read_bits(leading_zeros)?);
+        u32::try_from(base.checked_add(suffix)?).ok()
     }
 
-    fn read_se(&mut self) -> Option<i32> {
-        let code_num = self.read_ue()?;
-        let val = (code_num as i32 + 1) / 2;
+    fn read_se(&mut self) -> Option<i64> {
+        let code_num = i64::from(self.read_ue()?);
+        let val = (code_num + 1) / 2;
         if code_num % 2 == 0 {
             Some(-val)
         } else {
@@ -1405,12 +1448,12 @@ fn parse_h264_sps_dimensions(sps_nal: &[u8]) -> Option<(u32, u32)> {
             for i in 0..count {
                 if br.read_bit()? != 0 {
                     let size = if i < 6 { 16 } else { 64 };
-                    let mut last_scale = 8i32;
-                    let mut next_scale = 8i32;
+                    let mut last_scale = 8i64;
+                    let mut next_scale = 8i64;
                     for _ in 0..size {
                         if next_scale != 0 {
                             let delta_scale = br.read_se()?;
-                            next_scale = (last_scale + delta_scale + 256) % 256;
+                            next_scale = last_scale.wrapping_add(delta_scale).rem_euclid(256);
                         }
                         last_scale = if next_scale == 0 {
                             last_scale
@@ -1453,19 +1496,30 @@ fn parse_h264_sps_dimensions(sps_nal: &[u8]) -> Option<(u32, u32)> {
         (0, 0, 0, 0)
     };
 
+    let frame_height_mult = 2u32.checked_sub(frame_mbs_only_flag)?;
     let (crop_unit_x, crop_unit_y) = if chroma_format_idc == 0 || separate_colour_plane_flag != 0 {
-        (1, 2 - frame_mbs_only_flag)
+        (1u32, frame_height_mult)
     } else {
-        let sub_width_c = if chroma_format_idc == 3 { 1 } else { 2 };
-        let sub_height_c = if chroma_format_idc == 1 { 2 } else { 1 };
-        (sub_width_c, sub_height_c * (2 - frame_mbs_only_flag))
+        let sub_width_c = if chroma_format_idc == 3 { 1u32 } else { 2u32 };
+        let sub_height_c = if chroma_format_idc == 1 { 2u32 } else { 1u32 };
+        (sub_width_c, sub_height_c.checked_mul(frame_height_mult)?)
     };
 
-    let raw_w = (pic_width_in_mbs_minus1 + 1) * 16;
-    let raw_h = (pic_height_in_map_units_minus1 + 1) * 16 * (2 - frame_mbs_only_flag);
-    let width = raw_w.saturating_sub((crop_left + crop_right) * crop_unit_x);
-    let height = raw_h.saturating_sub((crop_top + crop_bottom) * crop_unit_y);
-    (width > 0 && height > 0).then_some((width, height))
+    let raw_w = pic_width_in_mbs_minus1.checked_add(1)?.checked_mul(16)?;
+    let raw_h = pic_height_in_map_units_minus1
+        .checked_add(1)?
+        .checked_mul(16)?
+        .checked_mul(frame_height_mult)?;
+    let crop_x = crop_left
+        .checked_add(crop_right)?
+        .checked_mul(crop_unit_x)?;
+    let crop_y = crop_top
+        .checked_add(crop_bottom)?
+        .checked_mul(crop_unit_y)?;
+    let width = raw_w.checked_sub(crop_x)?;
+    let height = raw_h.checked_sub(crop_y)?;
+    ((1..=MAX_VIDEO_DIMENSION).contains(&width) && (1..=MAX_VIDEO_DIMENSION).contains(&height))
+        .then_some((width, height))
 }
 
 // ============================================================================
@@ -1477,6 +1531,7 @@ const AAC_SAMPLE_RATES: [u32; 13] = [
     7_350,
 ];
 
+#[derive(Debug)]
 struct ParsedAdtsStream {
     sample_rate: u32,
     channels: u16,
@@ -1484,7 +1539,7 @@ struct ParsedAdtsStream {
     frames: Vec<Vec<u8>>,
 }
 
-fn parse_adts_aac_stream(buf: &[u8]) -> Option<ParsedAdtsStream> {
+fn parse_adts_aac_stream(buf: &[u8], max_frames: usize) -> AppResult<Option<ParsedAdtsStream>> {
     let mut frames = Vec::new();
     let mut config: Option<(u32, u16, [u8; 2])> = None;
     let mut i = 0usize;
@@ -1503,16 +1558,26 @@ fn parse_adts_aac_stream(buf: &[u8]) -> Option<ParsedAdtsStream> {
             | ((buf[i + 4] as usize) << 3)
             | (((buf[i + 5] >> 5) & 0x07) as usize);
 
-        if sf_index >= AAC_SAMPLE_RATES.len() || frame_len < hdr_len || i + frame_len > buf.len() {
+        if sf_index >= AAC_SAMPLE_RATES.len()
+            || frame_len < hdr_len
+            || i.checked_add(frame_len).is_none_or(|end| end > buf.len())
+        {
             i += 1;
             continue;
         }
         // Validate next syncword if not at end of stream so random 0xFFF bytes don't false-match.
-        if i + frame_len + 2 <= buf.len()
+        if let Some(next_end) = i.checked_add(frame_len).and_then(|p| p.checked_add(2))
+            && next_end <= buf.len()
             && (buf[i + frame_len] != 0xFF || (buf[i + frame_len + 1] & 0xF0) != 0xF0)
         {
             i += 1;
             continue;
+        }
+
+        if frames.len() >= max_frames {
+            return Err(AppError::Validation(format!(
+                "ADTS AAC audio stream exceeds total sample cap ({MAX_HLS_TOTAL_SAMPLES})"
+            )));
         }
 
         if config.is_none() {
@@ -1531,16 +1596,18 @@ fn parse_adts_aac_stream(buf: &[u8]) -> Option<ParsedAdtsStream> {
         i += frame_len;
     }
 
-    let (sample_rate, channels, audio_specific_config) = config?;
+    let Some((sample_rate, channels, audio_specific_config)) = config else {
+        return Ok(None);
+    };
     if frames.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(ParsedAdtsStream {
+    Ok(Some(ParsedAdtsStream {
         sample_rate,
         channels,
         audio_specific_config,
         frames,
-    })
+    }))
 }
 
 // ============================================================================
@@ -1560,7 +1627,11 @@ struct CmafTrackInit {
     default_flags: u32,
 }
 
-fn parse_cmaf_tracks(init_bytes: &[u8], fragments: &[Bytes]) -> AppResult<Vec<MuxTrack>> {
+fn parse_cmaf_tracks(
+    init_bytes: &[u8],
+    fragments: &[Bytes],
+    max_total_samples: usize,
+) -> AppResult<Vec<MuxTrack>> {
     let moov = find_child_box(init_bytes, b"moov")
         .ok_or_else(|| AppError::Validation("CMAF init segment missing moov box".to_owned()))?;
 
@@ -1647,6 +1718,7 @@ fn parse_cmaf_tracks(init_bytes: &[u8], fragments: &[Bytes]) -> AppResult<Vec<Mu
     }
 
     let mut samples_by_track: HashMap<u32, Vec<MuxSample>> = HashMap::new();
+    let mut total_samples: usize = 0;
 
     for frag in fragments {
         let mut cursor = 0usize;
@@ -1655,7 +1727,12 @@ fn parse_cmaf_tracks(init_bytes: &[u8], fragments: &[Bytes]) -> AppResult<Vec<Mu
                 Some(v) => v,
                 None => break,
             };
-            let box_end = cursor + box_total_len;
+            let Some(box_end) = cursor
+                .checked_add(box_total_len)
+                .filter(|&e| e <= frag.len())
+            else {
+                break;
+            };
             if box_type == *b"moof" {
                 let moof_offset = cursor;
                 let moof_payload = &frag[cursor + header_len..box_end];
@@ -1676,9 +1753,24 @@ fn parse_cmaf_tracks(init_bytes: &[u8], fragments: &[Bytes]) -> AppResult<Vec<Mu
                     };
                     let mut p = 8usize;
                     let mut base_data_offset = moof_offset;
-                    if (tfhd_flags & 0x00_0001) != 0 && p + 8 <= tfhd.len() {
-                        base_data_offset =
-                            u64::from_be_bytes(tfhd[p..p + 8].try_into().unwrap()) as usize;
+                    if (tfhd_flags & 0x00_0001) != 0 {
+                        if p + 8 > tfhd.len() {
+                            return Err(AppError::Validation(
+                                "truncated CMAF tfhd base_data_offset".to_owned(),
+                            ));
+                        }
+                        let raw_base = u64::from_be_bytes(tfhd[p..p + 8].try_into().unwrap());
+                        let parsed_base = usize::try_from(raw_base).map_err(|_| {
+                            AppError::Validation(
+                                "CMAF tfhd base_data_offset exceeds addressable range".to_owned(),
+                            )
+                        })?;
+                        if parsed_base > frag.len() {
+                            return Err(AppError::Validation(
+                                "CMAF tfhd base_data_offset exceeds fragment length".to_owned(),
+                            ));
+                        }
+                        base_data_offset = parsed_base;
                         p += 8;
                     }
                     if (tfhd_flags & 0x00_0002) != 0 {
@@ -1709,39 +1801,83 @@ fn parse_cmaf_tracks(init_bytes: &[u8], fragments: &[Bytes]) -> AppResult<Vec<Mu
                         let trun_flags = u32::from_be_bytes([0, trun[1], trun[2], trun[3]]);
                         let sample_count =
                             u32::from_be_bytes([trun[4], trun[5], trun[6], trun[7]]) as usize;
+
+                        let remaining_samples = max_total_samples.saturating_sub(total_samples);
+                        if sample_count > remaining_samples {
+                            return Err(AppError::Validation(format!(
+                                "CMAF trun sample_count ({sample_count}) exceeds total sample cap ({max_total_samples})"
+                            )));
+                        }
+
                         let mut tp = 8usize;
                         let mut data_pos = base_data_offset;
-                        if (trun_flags & 0x00_0001) != 0 && tp + 4 <= trun.len() {
+                        if (trun_flags & 0x00_0001) != 0 {
+                            if tp + 4 > trun.len() {
+                                return Err(AppError::Validation(
+                                    "truncated CMAF trun data_offset".to_owned(),
+                                ));
+                            }
                             let data_offset =
                                 i32::from_be_bytes(trun[tp..tp + 4].try_into().unwrap());
-                            data_pos =
-                                (base_data_offset as isize + data_offset as isize).max(0) as usize;
+                            let shifted =
+                                i128::from(base_data_offset as u64) + i128::from(data_offset);
+                            if shifted < 0 || shifted > frag.len() as i128 {
+                                return Err(AppError::Validation(
+                                    "CMAF trun data_offset is out of fragment bounds".to_owned(),
+                                ));
+                            }
+                            data_pos = shifted as usize;
                             tp += 4;
                         }
                         let mut first_sample_flags = None;
-                        if (trun_flags & 0x00_0004) != 0 && tp + 4 <= trun.len() {
+                        if (trun_flags & 0x00_0004) != 0 {
+                            if tp + 4 > trun.len() {
+                                return Err(AppError::Validation(
+                                    "truncated CMAF trun first_sample_flags".to_owned(),
+                                ));
+                            }
                             first_sample_flags =
                                 Some(u32::from_be_bytes(trun[tp..tp + 4].try_into().unwrap()));
                             tp += 4;
                         }
 
+                        // Pre-validate that per-sample trun rows fit inside the trun box itself.
+                        let per_sample_bytes = usize::from((trun_flags & 0x00_0100) != 0) * 4
+                            + usize::from((trun_flags & 0x00_0200) != 0) * 4
+                            + usize::from((trun_flags & 0x00_0400) != 0) * 4
+                            + usize::from((trun_flags & 0x00_0800) != 0) * 4;
+                        if per_sample_bytes > 0 {
+                            let required = sample_count
+                                .checked_mul(per_sample_bytes)
+                                .and_then(|n| tp.checked_add(n));
+                            if required.is_none_or(|end| end > trun.len()) {
+                                return Err(AppError::Validation(
+                                    "CMAF trun table truncated before sample_count".to_owned(),
+                                ));
+                            }
+                        }
+
                         for s_idx in 0..sample_count {
-                            let duration = if (trun_flags & 0x00_0100) != 0 && tp + 4 <= trun.len()
-                            {
+                            if total_samples >= max_total_samples {
+                                return Err(AppError::Validation(format!(
+                                    "CMAF stream exceeds total sample cap ({max_total_samples})"
+                                )));
+                            }
+                            let duration = if (trun_flags & 0x00_0100) != 0 {
                                 let d = u32::from_be_bytes(trun[tp..tp + 4].try_into().unwrap());
                                 tp += 4;
                                 d
                             } else {
                                 def_dur
                             };
-                            let size = if (trun_flags & 0x00_0200) != 0 && tp + 4 <= trun.len() {
+                            let size = if (trun_flags & 0x00_0200) != 0 {
                                 let sz = u32::from_be_bytes(trun[tp..tp + 4].try_into().unwrap());
                                 tp += 4;
                                 sz as usize
                             } else {
                                 def_size as usize
                             };
-                            let flags = if (trun_flags & 0x00_0400) != 0 && tp + 4 <= trun.len() {
+                            let flags = if (trun_flags & 0x00_0400) != 0 {
                                 let fl = u32::from_be_bytes(trun[tp..tp + 4].try_into().unwrap());
                                 tp += 4;
                                 fl
@@ -1750,9 +1886,7 @@ fn parse_cmaf_tracks(init_bytes: &[u8], fragments: &[Bytes]) -> AppResult<Vec<Mu
                             } else {
                                 def_flags
                             };
-                            let ctts_offset = if (trun_flags & 0x00_0800) != 0
-                                && tp + 4 <= trun.len()
-                            {
+                            let ctts_offset = if (trun_flags & 0x00_0800) != 0 {
                                 let raw_ct = if trun_version == 0 {
                                     u32::from_be_bytes(trun[tp..tp + 4].try_into().unwrap()) as i32
                                 } else {
@@ -1764,20 +1898,22 @@ fn parse_cmaf_tracks(init_bytes: &[u8], fragments: &[Bytes]) -> AppResult<Vec<Mu
                                 0
                             };
 
-                            if data_pos + size > frag.len() {
+                            let Some(end) = data_pos.checked_add(size).filter(|&e| e <= frag.len())
+                            else {
                                 return Err(AppError::Validation(
                                     "CMAF trun sample range exceeds fragment buffer".to_owned(),
                                 ));
-                            }
+                            };
                             let is_sync =
                                 init.handler == TrackHandler::Audio || (flags & 0x0001_0000) == 0;
                             out_samples.push(MuxSample {
                                 duration: duration.max(1),
                                 ctts_offset,
                                 is_sync,
-                                data: frag[data_pos..data_pos + size].to_vec(),
+                                data: frag[data_pos..end].to_vec(),
                             });
-                            data_pos += size;
+                            total_samples += 1;
+                            data_pos = end;
                         }
                     }
                 }
@@ -1821,8 +1957,9 @@ fn read_box_header(buf: &[u8]) -> Option<([u8; 4], usize, usize)> {
             if buf.len() < 16 {
                 return None;
             }
-            let size64 = u64::from_be_bytes(buf[8..16].try_into().ok()?) as usize;
-            (size64, 16)
+            let size64 = u64::from_be_bytes(buf[8..16].try_into().ok()?);
+            let total = usize::try_from(size64).ok()?;
+            (total, 16)
         }
         n => (n, 8),
     };
@@ -2567,7 +2704,7 @@ video1.ts?session_id=&dur=5.633333
         let mut frag = moof;
         frag.extend_from_slice(&mdat);
 
-        let tracks = parse_cmaf_tracks(&init_mp4, &[Bytes::from(frag)])
+        let tracks = parse_cmaf_tracks(&init_mp4, &[Bytes::from(frag)], MAX_HLS_TOTAL_SAMPLES)
             .expect("CMAF defragment must succeed");
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].samples.len(), 2);
@@ -2575,6 +2712,164 @@ video1.ts?session_id=&dur=5.633333
         let meta = crate::channels::telegram::parse_mp4_metadata(&out_mp4);
         assert_eq!(meta.width, Some(640));
         assert_eq!(meta.height, Some(360));
+    }
+
+    fn build_minimal_cmaf_init() -> Vec<u8> {
+        let sps: &[u8] = &[
+            0x67, 0x42, 0xC0, 0x15, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
+            0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x62, 0xE4, 0x80,
+        ];
+        let pps: &[u8] = &[0x68, 0xCB, 0x8C, 0xB2];
+        let avc1_entry = build_avc1_stsd_entry(640, 360, &[sps.to_vec()], &[pps.to_vec()]).unwrap();
+        let init_track = MuxTrack {
+            handler: TrackHandler::Video,
+            timescale: 30_000,
+            width: 640,
+            height: 360,
+            initial_delay_ms: 0,
+            stsd_entry: avc1_entry,
+            samples: Vec::new(),
+        };
+        let empty_moov = build_moov_box(&[init_track], &[Vec::new()], 0);
+        let mut trex_body = Vec::new();
+        trex_body.extend_from_slice(&1u32.to_be_bytes());
+        trex_body.extend_from_slice(&1u32.to_be_bytes());
+        trex_body.extend_from_slice(&1000u32.to_be_bytes());
+        trex_body.extend_from_slice(&0u32.to_be_bytes()); // default_size = 0
+        trex_body.extend_from_slice(&0u32.to_be_bytes());
+        let mvex = mp4_box(b"mvex", &mp4_full_box(b"trex", 0, 0, &trex_body));
+        let mut moov_inner = empty_moov[8..].to_vec();
+        moov_inner.extend_from_slice(&mvex);
+        mp4_box(b"moov", &moov_inner)
+    }
+
+    #[test]
+    fn rejects_malformed_cmaf_trun_huge_sample_count_without_oom() {
+        let init_mp4 = build_minimal_cmaf_init();
+        // 64-byte adversarial fragment: sample_count = u32::MAX, size = 0 (no 0x200 flag, def_size = 0).
+        let tfhd = mp4_full_box(b"tfhd", 0, 0x020000, &1u32.to_be_bytes());
+        let trun = mp4_full_box(b"trun", 0, 0, &u32::MAX.to_be_bytes());
+        let mut traf_inner = tfhd;
+        traf_inner.extend_from_slice(&trun);
+        let frag = mp4_box(b"moof", &mp4_box(b"traf", &traf_inner));
+        assert!(frag.len() <= 80, "adversarial payload must stay tiny");
+
+        let err = parse_cmaf_tracks(&init_mp4, &[Bytes::from(frag)], MAX_HLS_TOTAL_SAMPLES)
+            .expect_err("huge trun sample_count must fail fast without allocating");
+        assert!(
+            err.to_string().contains("sample_count") || err.to_string().contains("sample cap"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_cmaf_base_data_offset_wrap_without_panic() {
+        let init_mp4 = build_minimal_cmaf_init();
+        // Adversarial fragment with base_data_offset = u64::MAX - 10 and default_sample_size = 20:
+        // must fail cleanly with Err rather than wrapping `data_pos + size` in release builds.
+        let mut tfhd_body = Vec::new();
+        tfhd_body.extend_from_slice(&1u32.to_be_bytes()); // track_id = 1
+        tfhd_body.extend_from_slice(&(u64::MAX - 10).to_be_bytes()); // base_data_offset
+        tfhd_body.extend_from_slice(&20u32.to_be_bytes()); // default_sample_size
+        let tfhd = mp4_full_box(b"tfhd", 0, 0x00_0001 | 0x00_0010, &tfhd_body);
+        let trun = mp4_full_box(b"trun", 0, 0, &1u32.to_be_bytes());
+        let mut traf_inner = tfhd;
+        traf_inner.extend_from_slice(&trun);
+        let mut frag = mp4_box(b"moof", &mp4_box(b"traf", &traf_inner));
+        frag.extend_from_slice(&mp4_box(b"mdat", &[0u8; 32]));
+
+        let err = parse_cmaf_tracks(&init_mp4, &[Bytes::from(frag)], MAX_HLS_TOTAL_SAMPLES)
+            .expect_err("huge base_data_offset must return Err instead of wrapping/panicking");
+        assert!(
+            err.to_string().contains("base_data_offset"),
+            "unexpected error: {err}"
+        );
+
+        // Also test negative `data_offset` underflow and positive `data_offset` overflow.
+        let tfhd2 = mp4_full_box(b"tfhd", 0, 0x020000, &1u32.to_be_bytes());
+        let mut trun_neg = Vec::new();
+        trun_neg.extend_from_slice(&1u32.to_be_bytes());
+        trun_neg.extend_from_slice(&(-100i32).to_be_bytes());
+        let trun2 = mp4_full_box(b"trun", 0, 0x00_0001, &trun_neg);
+        let mut traf2 = tfhd2;
+        traf2.extend_from_slice(&trun2);
+        let frag2 = mp4_box(b"moof", &mp4_box(b"traf", &traf2));
+        assert!(
+            parse_cmaf_tracks(&init_mp4, &[Bytes::from(frag2)], MAX_HLS_TOTAL_SAMPLES).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_empty_adts_frame_flood_exceeding_sample_cap() {
+        // 7-byte empty ADTS AAC-LC 48kHz stereo frame (`frame_len == 7 == hdr_len`).
+        let empty_adts: [u8; 7] = [0xFF, 0xF1, 0x4C, 0x80, 0x00, 0xFF, 0xFC];
+        let mut flood = Vec::with_capacity(7 * 65);
+        for _ in 0..65 {
+            flood.extend_from_slice(&empty_adts);
+        }
+        let err = parse_adts_aac_stream(&flood, 64)
+            .expect_err("ADTS flood exceeding max_frames cap must return Err");
+        assert!(
+            err.to_string().contains("sample cap"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_or_bounds_malformed_h264_sps_dimensions_without_overflow() {
+        // Craft High-profile SPS (`profile_idc = 100`) with extreme exp-Golomb values
+        // (`leading_zeros = 31` -> `u32::MAX`) that previously overflowed `(mbs + 1) * 16` and `read_se`.
+        let mut huge_sps = vec![0x67, 100, 0x00, 0x28];
+        // Write a sequence of 31 zero bits + 1 + 31 one bits (exp-Golomb max) repeatedly.
+        huge_sps.extend_from_slice(&[
+            0x00, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFE, 0x00, 0x00, 0x00, 0x01, 0xFF, 0xFF,
+            0xFF, 0xFE, 0x00, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFE,
+        ]);
+        if let Some((w, h)) = parse_h264_sps_dimensions(&huge_sps) {
+            assert!((1..=MAX_VIDEO_DIMENSION).contains(&w));
+            assert!((1..=MAX_VIDEO_DIMENSION).contains(&h));
+        }
+
+        // Baseline SPS (`profile_idc = 66`) with pic_width_in_mbs_minus1 = 5000 (80,016 px > 16,384).
+        // sps_id=0 (1), log2_max_frame_num=0 (1), poc_type=0 (1), log2_max_poc=0 (1),
+        // max_num_ref=0 (1), gaps=0 (0), width_mbs_m1=5000 (000000000000 1 001110001001 = 25 bits)...
+        // Build via bit packer so test is deterministic and readable.
+        let mut bits: Vec<u8> = Vec::new();
+        let push_ue = |bits: &mut Vec<u8>, v: u32| {
+            let code = u64::from(v) + 1;
+            let len = 64 - code.leading_zeros() as usize;
+            for _ in 0..(len - 1) {
+                bits.push(0);
+            }
+            for shift in (0..len).rev() {
+                bits.push(((code >> shift) & 1) as u8);
+            }
+        };
+        push_ue(&mut bits, 0); // sps_id
+        push_ue(&mut bits, 0); // log2_max_frame_num_minus4
+        push_ue(&mut bits, 0); // pic_order_cnt_type
+        push_ue(&mut bits, 0); // log2_max_pic_order_cnt_lsb_minus4
+        push_ue(&mut bits, 1); // max_num_ref_frames
+        bits.push(0); // gaps_in_frame_num
+        push_ue(&mut bits, 5000); // pic_width_in_mbs_minus1 -> 80,016px (> MAX_VIDEO_DIMENSION)
+        push_ue(&mut bits, 44); // pic_height_in_map_units_minus1 -> 720px
+        bits.push(1); // frame_mbs_only_flag
+        bits.push(1); // direct_8x8_inference
+        bits.push(0); // frame_cropping_flag
+
+        let mut oversize_sps = vec![0x67, 0x42, 0xC0, 0x1E];
+        for chunk in bits.chunks(8) {
+            let mut b = 0u8;
+            for (i, &bit) in chunk.iter().enumerate() {
+                b |= bit << (7 - i);
+            }
+            oversize_sps.push(b);
+        }
+        assert_eq!(
+            parse_h264_sps_dimensions(&oversize_sps),
+            None,
+            "oversized SPS width (>16384) must be rejected instead of truncating to u16"
+        );
     }
 
     #[tokio::test]
