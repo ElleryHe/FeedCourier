@@ -1,19 +1,19 @@
 ---
-description: "将 Claude Desktop、Cursor 或其他 AI 客户端接入 FeedCourier Streamable HTTP /mcp 端点，配置 readonly 与 admin 双权限 Bearer 令牌。"
+description: "将 Claude Desktop、Grok Build（原 Cursor）或其他 AI 客户端接入 FeedCourier Streamable HTTP /mcp 端点，配置 readonly 与 admin 双权限 Bearer 令牌。"
 ---
 
 # 客户端接入与安全说明
 
 FeedCourier 在同一个 HTTP 监听端口（默认 `0.0.0.0:8080`）上提供了符合 Model Context Protocol 规范的 **Streamable HTTP 接口（`/mcp`）**。
 
-你无需额外部署中转脚本或独立服务，只需在 WebUI 中生成一个 Bearer 令牌，即可在 **Claude Desktop**、**Cursor**、**Windsurf**、**Antigravity** 等支持 MCP 的客户端中，通过自然语言查看订阅状态、排查失败任务、预览抓取结果或管理订阅源与路由规则。
+你无需额外部署中转脚本或独立服务，只需在 WebUI 中生成一个 Bearer 令牌，即可在 **Claude Desktop**、**Grok Build**（原 Cursor）、**Windsurf**、**Antigravity** 等支持 MCP 的客户端中，通过自然语言查看订阅状态、排查失败任务、预览抓取结果或管理订阅源与路由规则。
 
 ---
 
 ## 1. 在 WebUI 中生成 MCP 令牌
 
 1. 登录 FeedCourier WebUI，进入 **Settings → Native MCP Server (`/mcp`)**。
-2. 点击 **Issue Token**，填写令牌备注名称（如 `cursor-macbook` 或 `claude-readonly`），并选择权限范围（Scope）：
+2. 点击 **Issue Token**，填写令牌备注名称（如 `grok-build-macbook` 或 `claude-readonly`），并选择权限范围（Scope）：
 
 | 权限范围（Scope） | 可调用的工具 | 适用场景 |
 | :--- | :--- | :--- |
@@ -29,9 +29,28 @@ FeedCourier 在同一个 HTTP 监听端口（默认 `0.0.0.0:8080`）上提供�
 
 ## 2. 客户端连接配置
 
-### Cursor / Windsurf / Antigravity（原生 Streamable HTTP）
+### Grok Build（原 Cursor，原生 TOML 与 CLI）
 
-在客户端的 MCP 配置文件（如 `~/.cursor/mcp.json` 或 `~/.gemini/antigravity/mcp_config.json`）中添加：
+Grok Build 支持通过 `~/.grok/config.toml`（用户级）或仓库根目录 `.grok/config.toml`（项目级）原生接入 Streamable HTTP 端点：
+
+```toml
+[mcp_servers.feedcourier]
+url = "http://127.0.0.1:8080/mcp"
+headers = { "Authorization" = "Bearer fc_mcp_your_token_here" }
+```
+
+也可直接通过 Grok Build CLI 一条命令添加：
+
+```bash
+grok mcp add --transport http feedcourier http://127.0.0.1:8080/mcp \
+  --header "Authorization: Bearer fc_mcp_your_token_here"
+```
+
+*（Grok Build 亦向下兼容自动读取旧版 `.cursor/mcp.json` 与 `.mcp.json`。）*
+
+### Windsurf / Antigravity / 通用 Streamable HTTP 客户端
+
+在客户端的 MCP JSON 配置文件（如 `.mcp.json`、`~/.cursor/mcp.json` 或 `~/.gemini/antigravity/mcp_config.json`）中添加：
 
 ```json
 {

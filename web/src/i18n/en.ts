@@ -1270,7 +1270,7 @@ export const en = {
     copyEndpoint: "Copy endpoint URL",
     toastEndpointCopied: "MCP endpoint URL copied",
     clientLabel: "Token Name",
-    clientPlaceholder: "e.g. Claude Desktop or Cursor",
+    clientPlaceholder: "e.g. Claude Desktop or Grok Build",
     scopeLabel: "Scope",
     scopeReadonlyShort: "Readonly",
     scopeAdminShort: "Admin",
@@ -1285,7 +1285,7 @@ export const en = {
       "Enter a descriptive token label (e.g. Claude Desktop).",
     loadingTokens: "Loading MCP tokens…",
     emptyTokensInline:
-      "No MCP tokens issued yet. Create a readonly or admin token above to connect Claude Desktop, Cursor, or another MCP client.",
+      "No MCP tokens issued yet. Create a readonly or admin token above to connect Claude Desktop, Grok Build, or another MCP client.",
     colName: "Name",
     colPrefix: "Token Prefix",
     colScope: "Scope",
@@ -1306,12 +1306,14 @@ export const en = {
     copyToken: "Copy Token",
     clientJsonLabel: "Client Configuration",
     clientTabClaude: "Claude Desktop",
-    clientTabCursor: "Cursor",
+    clientTabGrokBuild: "Grok Build",
     clientTabGeneric: "Generic JSON",
     clientTabClaudeHint:
       "Add to claude_desktop_config.json (or paste the endpoint URL directly under Settings → Connectors).",
-    clientTabCursorHint: "Add to .cursor/mcp.json in your workspace or home directory.",
-    clientTabGenericHint: "Standard Streamable HTTP MCP client configuration.",
+    clientTabGrokBuildHint:
+      "Add to ~/.grok/config.toml (or .grok/config.toml in your repo). Also compatible with .cursor/mcp.json and .mcp.json.",
+    clientTabGenericHint:
+      "Standard Streamable HTTP MCP JSON (.mcp.json, Windsurf, Antigravity, legacy Cursor).",
     copyJson: "Copy Config",
     revokeModalTitle: "Revoke MCP Token",
     revokeModalDesc: (name: string, prefix: string) =>

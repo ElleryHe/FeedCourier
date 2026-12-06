@@ -183,7 +183,7 @@ export function SettingsView() {
   const [createdTokenModal, setCreatedTokenModal] =
     useState<CreateMcpTokenResponse | null>(null);
   const [clientConfigTab, setClientConfigTab] = useState<
-    "claude" | "cursor" | "generic"
+    "claude" | "grok" | "generic"
   >("claude");
   const [revokingToken, setRevokingToken] = useState<McpTokenDto | null>(null);
   const [copiedField, setCopiedField] = useState<
@@ -313,7 +313,7 @@ export function SettingsView() {
   };
 
   const buildClientConfigSnippet = (
-    tab: "claude" | "cursor" | "generic",
+    tab: "claude" | "grok" | "generic",
     modal: CreateMcpTokenResponse,
   ): string => {
     const endpointUrl = resolveAuthoritativeMcpUrl(modal.client_config_json);
@@ -336,21 +336,13 @@ export function SettingsView() {
         2,
       );
     }
-    if (tab === "cursor") {
-      return JSON.stringify(
-        {
-          mcpServers: {
-            feedcourier: {
-              url: endpointUrl,
-              headers: {
-                Authorization: `Bearer ${modal.plaintext_token}`,
-              },
-            },
-          },
-        },
-        null,
-        2,
-      );
+    if (tab === "grok") {
+      const authHeader = `Bearer ${modal.plaintext_token}`;
+      return [
+        "[mcp_servers.feedcourier]",
+        `url = ${JSON.stringify(endpointUrl)}`,
+        `headers = { "Authorization" = ${JSON.stringify(authHeader)} }`,
+      ].join("\n");
     }
     return (
       modal.client_config_json ||
@@ -819,7 +811,7 @@ export function SettingsView() {
                   {(
                     [
                       { id: "claude", label: m.settings.clientTabClaude },
-                      { id: "cursor", label: m.settings.clientTabCursor },
+                      { id: "grok", label: m.settings.clientTabGrokBuild },
                       { id: "generic", label: m.settings.clientTabGeneric },
                     ] as const
                   ).map((tab) => (
@@ -861,8 +853,8 @@ export function SettingsView() {
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
                 {clientConfigTab === "claude"
                   ? m.settings.clientTabClaudeHint
-                  : clientConfigTab === "cursor"
-                    ? m.settings.clientTabCursorHint
+                  : clientConfigTab === "grok"
+                    ? m.settings.clientTabGrokBuildHint
                     : m.settings.clientTabGenericHint}
               </p>
               <pre className="overflow-x-auto rounded-lg bg-zinc-900 p-3.5 font-mono text-xs text-zinc-100">

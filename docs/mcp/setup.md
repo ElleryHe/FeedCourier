@@ -1,5 +1,5 @@
 ---
-description: "Connect Claude Desktop, Cursor, or custom AI clients to FeedCourier's Streamable HTTP /mcp endpoint using scoped readonly or admin Bearer tokens."
+description: "Connect Claude Desktop, Grok Build (formerly Cursor), or custom AI clients to FeedCourier's Streamable HTTP /mcp endpoint using scoped readonly or admin Bearer tokens."
 ---
 
 # Client Setup & Security
@@ -14,7 +14,7 @@ Any MCP client that supports Streamable HTTP (or `mcp-remote`) can connect direc
 
 1. Sign in to the FeedCourier WebUI (`http://127.0.0.1:8080`).
 2. Open **Settings → Native MCP Server (`/mcp`)**.
-3. Enter a name for the token (for example, `Claude Desktop` or `Cursor`) and choose a permission scope:
+3. Enter a name for the token (for example, `Claude Desktop` or `Grok Build`) and choose a permission scope:
 
 | Scope | Allowed Tools | Typical Use |
 | :--- | :--- | :--- |
@@ -31,9 +31,28 @@ The plaintext token is shown only once when created. FeedCourier stores only a S
 
 ## 2. Configure Your MCP Client
 
-### Cursor / Windsurf / Streamable HTTP Clients
+### Grok Build (formerly Cursor)
 
-Add the following entry to your client's `mcpServers` configuration file (such as `~/.cursor/mcp.json`):
+Grok Build natively connects to Streamable HTTP MCP servers via `~/.grok/config.toml` (user scope) or `.grok/config.toml` (project scope):
+
+```toml
+[mcp_servers.feedcourier]
+url = "http://127.0.0.1:8080/mcp"
+headers = { "Authorization" = "Bearer fc_mcp_your_token_here" }
+```
+
+Or register it in one command via the Grok Build CLI:
+
+```bash
+grok mcp add --transport http feedcourier http://127.0.0.1:8080/mcp \
+  --header "Authorization: Bearer fc_mcp_your_token_here"
+```
+
+*(Grok Build also auto-detects legacy `.cursor/mcp.json` and `.mcp.json` files.)*
+
+### Windsurf / Antigravity / Generic Streamable HTTP Clients
+
+Add the following entry to your client's `mcpServers` JSON configuration file (such as `.mcp.json`, `~/.cursor/mcp.json`, or `~/.gemini/antigravity/mcp_config.json`):
 
 ```json
 {

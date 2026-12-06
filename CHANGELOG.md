@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Upgraded `feed-rs` (`3.0 -> 3.1.0`, adapting entry timestamp extraction to `dt.timestamp().as_second()` for `jiff` so both locked and fresh source builds compile cleanly), `dom_smoothie` (`0.19 -> 0.20.0`), `htmd` (`0.5 -> 0.6.1`), `lettre` (`0.11.25`), and `rand` (`0.10.4`).
 - **WebUI & Documentation Dependency Upgrades (`web/package.json`, `docs/package.json`)**:
   - Upgraded WebUI dependencies (`vite` `8.4.1`, `lucide-react` `1.88.0`, `@tanstack/react-query` `5.108.5`, `tailwind-merge` `3.7.3`, `@types/react` `19.3.3`) and documentation toolchain (`vue` `3.5.47`, `wrangler` `4.171.0`).
+- **MCP Client Setup (`web/src/views/SettingsView.tsx`, `docs/mcp/setup.md`, `docs/zh/mcp/setup.md`)**:
+  - Updated the WebUI MCP token modal and bilingual MCP documentation for **Grok Build** (formerly Cursor), generating native `~/.grok/config.toml` (`[mcp_servers.feedcourier]`) TOML snippets and `grok mcp add --transport http` commands while retaining generic Streamable HTTP `.mcp.json` / `.cursor/mcp.json` compatibility.
 - **Documentation Site Name SEO & Maintenance Automation (`docs/.vitepress/config.mts`, `.github/dependabot.yml`)**:
   - Added Schema.org `WebSite` structured data (`@graph` alongside `SoftwareApplication`), `<meta name="application-name" content="FeedCourier">`, and PNG/Apple Touch icon links on the documentation homepage so search engines consistently display **FeedCourier** as the site name for `feedcourier.ellery.me`.
   - Grouped monthly Dependabot version updates per ecosystem (`cargo`, `web`, `docs`, `github-actions`) to prevent lockfile merge conflicts across concurrent bot PRs.

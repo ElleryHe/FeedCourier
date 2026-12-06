@@ -1213,7 +1213,7 @@ export const zhCN: Messages = {
     copyEndpoint: "复制端点地址",
     toastEndpointCopied: "MCP 端点地址已复制",
     clientLabel: "令牌名称",
-    clientPlaceholder: "例如 Claude Desktop 或 Cursor",
+    clientPlaceholder: "例如 Claude Desktop 或 Grok Build",
     scopeLabel: "权限级别",
     scopeReadonlyShort: "只读",
     scopeAdminShort: "管理",
@@ -1225,7 +1225,7 @@ export const zhCN: Messages = {
     errEmptyTokenLabel: "请填写便于识别的令牌名称（如 Claude Desktop）。",
     loadingTokens: "正在加载 MCP 令牌…",
     emptyTokensInline:
-      "尚未签发任何 MCP 令牌。在上方创建一个只读或管理令牌，即可接入 Claude Desktop、Cursor 等客户端。",
+      "尚未签发任何 MCP 令牌。在上方创建一个只读或管理令牌，即可接入 Claude Desktop、Grok Build 等客户端。",
     colName: "名称",
     colPrefix: "令牌前缀",
     colScope: "权限级别",
@@ -1246,12 +1246,14 @@ export const zhCN: Messages = {
     copyToken: "复制令牌",
     clientJsonLabel: "客户端接入配置",
     clientTabClaude: "Claude Desktop",
-    clientTabCursor: "Cursor",
-    clientTabGeneric: "通用配置",
+    clientTabGrokBuild: "Grok Build",
+    clientTabGeneric: "通用 JSON",
     clientTabClaudeHint:
       "写入 claude_desktop_config.json（也可在设置 → Connectors 中直接粘贴上方端点地址）。",
-    clientTabCursorHint: "写入项目或主目录下的 .cursor/mcp.json。",
-    clientTabGenericHint: "标准 Streamable HTTP MCP 客户端配置。",
+    clientTabGrokBuildHint:
+      "写入 ~/.grok/config.toml（或项目根目录 .grok/config.toml），亦兼容 .cursor/mcp.json 与 .mcp.json。",
+    clientTabGenericHint:
+      "标准 Streamable HTTP MCP JSON（兼容 .mcp.json、Windsurf、Antigravity 与旧版 Cursor）。",
     copyJson: "复制配置",
     revokeModalTitle: "吊销 MCP 令牌",
     revokeModalDesc: (name: string, prefix: string) =>

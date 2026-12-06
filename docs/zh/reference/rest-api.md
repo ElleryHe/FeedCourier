@@ -355,7 +355,7 @@ FeedCourier 的内嵌 React 19 管理面板通过挂载于 `/api/v1/*` 的 JSON 
 | `GET` | `/api/v1/settings` | 获取当前生效的设置：`{ "outbound_proxy_url", "ssrf_allowlist", "timezone": "America/Los_Angeles", "locale", "public_url", "public_url_env_managed" }`。`timezone` 为 IANA 时区名；`public_url_env_managed: true` 表示由环境变量 `PUBLIC_URL` 锁定；`locale` 仅是未设置 `options.locale` 的旧路由兼容回退语言。 |
 | `PUT` | `/api/v1/settings` | 局部更新 `timezone`、`outbound_proxy_url`、`ssrf_allowlist` 与 `public_url` 的任意子集并持久化至 `system_settings` 表（传 `null` 或 `""` 可清空 `public_url`，若由环境变量 `PUBLIC_URL` 管理则返回 `400`）；仅当请求中包含网络相关字段时才热重载运行时客户端。无效时区或非法 `public_url` 返回 `400`。 |
 | `GET` | `/api/v1/mcp-tokens` | 获取已签发的 MCP Bearer Token 元数据列表（仅含 `id`、`name`、`token_prefix`、`scope`、`last_used_at`，不含明文）。 |
-| `POST` | `/api/v1/mcp-tokens` | 返回 **`201 Created`**。签发新 MCP 令牌（请求体 `{ "name": "cursor", "scope": "readonly" \| "admin" }`），返回仅展示一次的 `plaintext_token` 与 `client_config_json`。 |
+| `POST` | `/api/v1/mcp-tokens` | 返回 **`201 Created`**。签发新 MCP 令牌（请求体 `{ "name": "grok-build", "scope": "readonly" \| "admin" }`），返回仅展示一次的 `plaintext_token` 与 `client_config_json`。 |
 | `DELETE` | `/api/v1/mcp-tokens/{id}` | 立即吊销并删除指定 MCP 令牌。 |
 | `POST` | `/api/v1/maintenance/gc` | 立即触发一次后台维护（执行 `NOT EXISTS` 正文回收、过期会话清理、90 天过期短链缓存清理并运行 `PRAGMA optimize`），返回 `{ "purged_entries": N }`。 |
 | `GET` | `/api/v1/maintenance/backup` | 执行 SQLite `VACUUM INTO` 在线热备份，并以二进制流返回数据库快照附件。 |
