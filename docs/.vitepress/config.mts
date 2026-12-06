@@ -147,6 +147,9 @@ export default withMermaid(
     },
     head: [
       ["link", { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" }],
+      ["link", { rel: "icon", type: "image/png", href: "/logo.png" }],
+      ["link", { rel: "apple-touch-icon", href: "/logo.png" }],
+      ["meta", { name: "application-name", content: "FeedCourier" }],
       [
         "link",
         {
@@ -243,25 +246,43 @@ export default withMermaid(
       }
 
       if (isHome) {
+        const websiteId = `${SITE_ORIGIN}/#website`;
         const jsonLd = {
           "@context": "https://schema.org",
-          "@type": "SoftwareApplication",
-          name: "FeedCourier",
-          applicationCategory: "DeveloperApplication",
-          operatingSystem: "Linux, macOS, Docker",
-          license: "https://www.gnu.org/licenses/agpl-3.0.html",
-          url: canonicalUrl,
-          inLanguage: isZh ? "zh-CN" : "en-US",
-          codeRepository: "https://github.com/ElleryHe/FeedCourier",
-          downloadUrl: "https://github.com/ElleryHe/FeedCourier/releases",
-          softwareRequirements:
-            "Docker or standalone 64-bit Linux/macOS binary",
-          offers: {
-            "@type": "Offer",
-            price: "0",
-            priceCurrency: "USD",
-          },
-          description: pageDesc,
+          "@graph": [
+            {
+              "@type": "WebSite",
+              "@id": websiteId,
+              name: "FeedCourier",
+              alternateName: ["feedcourier.ellery.me"],
+              url: `${SITE_ORIGIN}/`,
+              inLanguage: isZh ? "zh-CN" : "en-US",
+              description: pageDesc,
+            },
+            {
+              "@type": "SoftwareApplication",
+              name: "FeedCourier",
+              applicationCategory: "DeveloperApplication",
+              operatingSystem: "Linux, macOS, Docker",
+              license: "https://www.gnu.org/licenses/agpl-3.0.html",
+              url: canonicalUrl,
+              image: OG_IMAGE_URL,
+              inLanguage: isZh ? "zh-CN" : "en-US",
+              codeRepository: "https://github.com/ElleryHe/FeedCourier",
+              downloadUrl: "https://github.com/ElleryHe/FeedCourier/releases",
+              softwareRequirements:
+                "Docker or standalone 64-bit Linux/macOS binary",
+              isPartOf: {
+                "@id": websiteId,
+              },
+              offers: {
+                "@type": "Offer",
+                price: "0",
+                priceCurrency: "USD",
+              },
+              description: pageDesc,
+            },
+          ],
         };
         tags.push([
           "script",

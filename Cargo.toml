@@ -1,6 +1,6 @@
 [package]
 name = "feedcourier"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
@@ -54,13 +54,13 @@ url = { version = "2.5", features = ["serde"] }
 ipnet = { version = "2.12", features = ["serde"] }
 
 # Feed parsing, Readability & content transformation pipeline
-feed-rs = "3.0"
+feed-rs = "3.1"
 quick-xml = { version = "0.42", features = ["serialize"] }
-dom_smoothie = "0.19"
+dom_smoothie = "0.20"
 ammonia = "4.2"
 html-escape = "0.2"
 minijinja = "3.1"
-htmd = "0.5"
+htmd = "0.6"
 html2text = "0.17"
 unicode-segmentation = "1.13"
 regex = "1.13"

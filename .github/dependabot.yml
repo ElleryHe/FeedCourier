@@ -4,18 +4,38 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    groups:
+      cargo-deps:
+        applies-to: version-updates
+        patterns:
+          - "*"
   - package-ecosystem: "npm"
     directory: "/web"
     schedule:
       interval: "monthly"
+    groups:
+      web-deps:
+        applies-to: version-updates
+        patterns:
+          - "*"
   - package-ecosystem: "npm"
     directory: "/docs"
     schedule:
       interval: "monthly"
+    groups:
+      docs-deps:
+        applies-to: version-updates
+        patterns:
+          - "*"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
+    groups:
+      github-actions-deps:
+        applies-to: version-updates
+        patterns:
+          - "*"
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

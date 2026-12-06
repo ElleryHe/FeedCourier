@@ -294,7 +294,7 @@ erDiagram
 | 字段名 | 类型 | 约束与默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `id` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT NOT NULL` | 令牌主键 ID。 |
-| `name` | `TEXT` | `NOT NULL` | 令牌备注名称（如 `"Cursor Desktop"`）。 |
+| `name` | `TEXT` | `NOT NULL` | 令牌备注名称（如 `"Grok Build"`）。 |
 | `token_hash` | `TEXT` | `NOT NULL UNIQUE` | `fc_mcp_...` 明文令牌的 64 位 SHA-256 十六进制哈希（数据库不存明文）。 |
 | `token_prefix` | `TEXT` | `NOT NULL` | 令牌前 15 个字符前缀（用于 WebUI 列表展示）。 |
 | `scope` | `TEXT` | `NOT NULL CHECK (IN ('readonly', 'admin'))` | 权限范围枚举：`'readonly'` 或 `'admin'`。 |
