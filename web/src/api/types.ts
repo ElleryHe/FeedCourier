@@ -49,7 +49,7 @@ export interface ActionAckResponse {
 
 export const DEFAULT_REPO_URL = "https://github.com/ElleryHe/FeedCourier";
 export const DEFAULT_LICENSE = "AGPL-3.0";
-export const DEFAULT_VERSION = "0.3.1";
+export const DEFAULT_VERSION = "0.3.2";
 
 /** `GET /api/v1/auth/status` */
 export interface AuthStatusResponse {
@@ -57,7 +57,7 @@ export interface AuthStatusResponse {
   setup_required: boolean;
   /** True when the current HttpOnly session cookie is valid. */
   authenticated: boolean;
-  /** Build version (e.g. `"0.3.1"`). */
+  /** Build version (e.g. `"0.3.2"`). */
   version: string;
   /** Source repository URL (AGPLv3 Section 13 compliance). */
   repo_url: string;
