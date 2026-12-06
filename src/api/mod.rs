@@ -243,7 +243,10 @@ pub fn build_api_only_router(state: AppState) -> Router {
         )
         // Outbox & Dead-Letter Tasks
         .route("/api/v1/tasks", get(handlers::list_tasks))
+        .route("/api/v1/tasks/{id}/entry", get(handlers::get_task_entry))
         .route("/api/v1/tasks/retry", post(handlers::retry_tasks))
+        .route("/api/v1/tasks/ignore", post(handlers::ignore_tasks))
+        .route("/api/v1/tasks/delete", post(handlers::delete_tasks))
         .route(
             "/api/v1/tasks/queue",
             get(handlers::get_queue_state).put(handlers::update_queue_state),

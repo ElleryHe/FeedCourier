@@ -114,7 +114,7 @@ export default {
         signal: AbortSignal.timeout(4000),
         headers: {
           Accept: "application/json",
-          "User-Agent": "FeedCourier-Docs-Builder/0.3.2",
+          "User-Agent": "FeedCourier-Docs-Builder/0.3.3",
         },
       });
       if (response.ok) {

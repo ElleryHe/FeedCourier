@@ -110,10 +110,19 @@ FeedCourier `v0.2.0` 引入了**双层投递通道模型（通道账号 + 多个
 | **已送达** / `2xx`（不含 `202`） | **绿色** |
 | **重试中** / **延后** / `202`（异步任务） / `429` 等可恢复情况 | **黄色** |
 | **死信** / 永久性 `4xx` / `5xx` | **红色** |
-| **排队中** | **灰色** |
+| **排队中** / **已忽略** | **灰色**（`ignored` 归档任务以柔和中性灰显示） |
 | **尝试次数**：1 次 / ≥ 2 次 / 达到上限（6 次） | **中性色** / **黄色** / **红色** |
 
 诊断日志的文字颜色跟随对应任务的状态变化，成功送达的提示日志以绿色显示，不再显示为红色。
+
+### 死信任务排查与处理（RSS 元数据、忽略与删除）
+
+自 `v0.3.3` 起，尚未处理的 **`dead_letter`** 死信任务会阻止条目正文载荷被 GC 清理，确保即使超过 `RETENTION_HOURS`，完整的 RSS 元数据与重投能力也保持完好，直至运维人员显式处理：
+
+- **RSS 条目元数据面板（Task Inspector）**：在 **Tasks** 页面点击任意任务即可打开详情面板查看 **RSS Entry Metadata**（对应 `GET /api/v1/tasks/{id}/entry` 或 MCP 工具 [`get_task_entry`](/zh/mcp/tools)），完整展示所属订阅源标题/URL、原文规范链接、作者、发布时间、纯文本摘要、媒体附件列表（含视频 `poster_url`）以及载荷清理状态（`payload_purged`）。
+- **重试（Retry）**：按任务 ID 或一键重新排队全部 `dead_letter` 任务（`POST /api/v1/tasks/retry` 或 MCP `resolve_failed_deliveries`，`action: "retry"`）。
+- **忽略（Ignore → `ignored` 状态）**：将指定失败任务或全部 `dead_letter` 任务归档为 `ignored`（`POST /api/v1/tasks/ignore` 或 MCP `resolve_failed_deliveries`，`action: "ignore"`）。忽略操作保留历史审计记录、清除红色死信告警，并释放条目载荷使其在超过 `RETENTION_HOURS` 后正常进入 GC（在载荷被回收前仍支持按 ID 手动重投）。
+- **删除（Delete）**：永久删除指定的失败/死信/已忽略任务行（`POST /api/v1/tasks/delete` 或 MCP `resolve_failed_deliveries`，`action: "delete"`，批量清理时可选 `include_ignored: true`）。删除任务行**不会删除 `entries.fingerprint_sha256` 永久去重指纹**，后续订阅源轮询绝不会重复入队这些文章。
 
 ---
 
@@ -174,7 +183,7 @@ FeedCourier 会将脱敏后的结构化日志同时输出到**标准输出**（`
 ## 自动与手动清理正文缓存（GC）
 
 - **后台定时清理**：每间隔 1 小时自动运行一次：
-  1. 清理所有超过 `RETENTION_HOURS`（默认 24 小时）且已无未完成投递任务的文章正文与媒体元数据；
+  1. 清理所有超过 `RETENTION_HOURS`（默认 24 小时）且已无活跃（`queued` / `delivering` / `retrying` / `deferred`）或未处理死信（`dead_letter`）任务的文章正文与媒体元数据；未处理的 `dead_letter` 任务会一直阻止载荷回收，直到管理员重试、忽略（`ignored`）或删除该任务；
   2. 清理 `delivery_quota_ledger` 表中超过 24 小时（`86,400` 秒）的历史配额流水记录；
   3. 清理已过期的登录会话记录；
   4. 执行 `PRAGMA optimize` 更新 SQLite 查询统计信息。
@@ -249,6 +258,6 @@ server {
 ### 2. 忘记 WebUI 管理员用户名、密码或丢失 2FA 验证器如何找回？
 - **解决**：在启动容器或进程时设置环境变量 `ADMIN_PASSWORD="your-new-strong-password"`（需要时同时设置 `ADMIN_USERNAME`）并重启一次服务。系统会在启动时用新值覆盖数据库中的旧记录，随后即可移除这些环境变量。若验证器与恢复码都已丢失，请按[丢失验证器](#lost-authenticator-reset-2fa)一节使用一次性的 `RESET_2FA=true`。
 
-### 3. 失败任务（`dead_letter`）报错 `Entry payload already garbage-collected before delivery`
-- **原因**：任务因通道故障停留在死信队列的时间已超过 `RETENTION_HOURS`（默认 24 小时），且在清理过程中文章正文已被回收。
-- **解决**：若希望预留更长的故障排查与重投时间，可将环境变量 `RETENTION_HOURS` 调大（如设为 `72` 或 `168` 小时）。
+### 3. 失败任务报错 `Entry payload already garbage-collected before delivery`
+- **原因**：自 `v0.3.3` 起，未处理的 `dead_letter` 任务会自动阻止正文载荷被 GC 回收；该提示仅出现在升级前已被回收的历史死信任务，或曾被标记为 `ignored`、正文超过 `RETENTION_HOURS` 被清理后又尝试按 ID 手动重投的任务。
+- **解决**：确认问题后可对已回收载荷的旧任务执行**忽略（Ignore）**或**删除（Delete）**；若需要延长已送达或已忽略条目的载荷保留时间，可将环境变量 `RETENTION_HOURS` 调大（如设为 `72` 或 `168` 小时）。

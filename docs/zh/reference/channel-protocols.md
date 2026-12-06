@@ -79,11 +79,12 @@ flowchart TD
     BatchCP --> Done
 ```
 
-### 1. `RichMessage` 模式与 `telegram-rich 0.0.2` 结构化转换
+### 1. `RichMessage` 模式、`telegram-rich 0.0.2` 结构化转换与 `show_read_original`
 - 路由设为 `rich_message` 时，`build_rich_message_payload_with_options` 基于 [`telegram-rich 0.0.2`](https://crates.io/crates/telegram-rich) 构建 Bot API 10.4 富文本消息：
-  1. **头部块结构**：文章标题使用无超链接的纯白 **`<h3>`**（`Block::Heading { level: 3 }`，由底部胶囊按钮统一承载外链跳转），下方以 Telegram 原生小号灰字 **`<footer>`**（`Block::Footer`）展示按**路由时区**格式化的紧凑「来源 · 作者 · `YYYY-MM-DD HH:MM`」，并以水平分隔线（`Block::Divider` / `<hr>`）分隔头部与正文；
-  2. **HTML 结构解析（`parse_rich_html` + `ParseOptions`）**：传入 `heading_offset: 3`（原文标题统一降级为 `h1→h4`、`h2→h5`、`h3+→h6`）与 `group_consecutive_media: true`（连续 2 张及以上内嵌图片自动合并为 `<tg-collage>`，超过 collage 上限时自动改用 `<tg-slideshow>`），同时保留紧凑表格（`<table compact>`）、可展开引用块（`<blockquote expandable>`）、带语法高亮标识的代码块（`<pre><code class="language-...">`）以及底部直达按钮行（`<tg-button-row>` / `Block::link_button`）；
-  3. **配额自适应裁剪（`Document::fit` / `FitOptions`）**：在序列化为 `InputRichMessage` 前，自动将文档裁剪至 Bot API 10.4 的四项硬性限制以内：
+  1. **头部块结构**：文章标题使用无超链接的纯白 **`<h3>`**（`Block::Heading { level: 3 }`），下方以 Telegram 原生小号灰字 **`<footer>`**（`Block::Footer`）展示按**路由时区**格式化的紧凑「来源 · 作者 · `YYYY-MM-DD HH:MM`」，并以水平分隔线（`Block::Divider` / `<hr>`）分隔头部与正文；
+  2. **HTML 结构解析（`parse_rich_html` + `ParseOptions`）**：传入 `heading_offset: 3`（原文标题统一降级为 `h1→h4`、`h2→h5`、`h3+→h6`）与 `group_consecutive_media: true`（连续 2 张及以上内嵌图片自动合并为 `<tg-collage>`，超过 collage 上限时自动改用 `<tg-slideshow>`），同时保留紧凑表格（`<table compact>`）、可展开引用块（`<blockquote expandable>`）、带语法高亮标识的代码块（`<pre><code class="language-...">`）以及可选底部直达按钮行（`<tg-button-row>` / `Block::link_button`，受 `RouteOptions.show_read_original` 控制，默认 `true`；设为 `false` 时隐藏底部外链按钮并采用简洁截断提示，标题始终保持纯文本前景）；
+  3. **内嵌 HLS 视频解析（`resolve_rich_hls_videos`）**：在调用 `/sendRichMessage` 前扫描 `doc.media()` 中的 `.m3u8` `<video>` 引用，在 `GLOBAL_MEDIA_UPLOAD_SEMAPHORE` 保护下经纯 Rust HLS 封装器（`src/channels/hls.rs`）无损封装为 Faststart `.mp4`，将 `<video src="...">` 重写为 `tg://video?id=hls_vid_{n}` 并组装 `InputMediaVideo`（`media: "attach://hls_vid_{n}"`、`supports_streaming: true`、可选 `<video poster="...">` 封面 `cover: "attach://hls_cov_{n}"`）经 `multipart/form-data` 发送。若封装失败（直播流、DRM 加密或超出 50 MiB），`downgrade_failed_hls_blocks` 会自动将该视频块降级为封面图或「查看视频」/「Watch video」链接，确保整条消息不报 HTTP 400；
+  4. **配额自适应裁剪（`Document::fit` / `FitOptions`）**：在序列化为 `InputRichMessage` 前，自动将文档裁剪至 Bot API 10.4 的四项硬性限制以内：
      - 正文总字符数 $\le 32,768$；
      - 结构块（`Block`）总数 $\le 500$；
      - 节点嵌套深度 $\le 16$；
@@ -96,22 +97,28 @@ flowchart TD
 - 创建目的地时留空备注名会自动调用 `getChat` 获取群组/频道标题；`POST /api/v1/destinations/{id}/test` 向具体目的地的 `chat_id`（及可选 `message_thread_id`）发送验证消息。
 - 当 `supports_rich_message` 为 `false`，或运行期调用 `sendRichMessage` 遭遇方法不支持错误或正文实体语法类 `400 Bad Request`（排除 `chat_id` 与权限类错误）时，`TelegramSender` 自动降级调用 `CompactCard`（`sendMessage`，`parse_mode: "HTML"`）。
 
-### 2b. `CompactCard` 编辑卡片、ZWNJ 防误高亮与字素簇截断
-- **编辑卡片排版**：顶部为加粗文章标题，主体为 `<blockquote>` 摘要（超过 `300` UTF-16 代码单元自动升级为可折叠 `<blockquote expandable>`，按词/句边界安全截断至 `<= 800` 单元，摘要与标题重复时自动省略），底部以斜体展示路由时区下的「来源 · 作者 · `YYYY-MM-DD HH:MM`」，并附带原生内联外链按钮（`reply_markup`），同时将 `link_preview_options.url` 校验为合法 `http://`/`https://` 后保留在原始文章链接上。
+### 2b. `CompactCard` 直排编辑卡片、ZWNJ 防误高亮与字素簇截断
+- **直排编辑卡片排版（`format_compact_card_html_with_options`）**：顶部为加粗文章标题（`<b>...</b>`），下方直接渲染自然分段（`\n\n`）与 `• ` 列表项组成的结构化正文摘要（**不加外层引用块包裹**，按词/句边界安全截断至 `COMPACT_SUMMARY_MAX_UNITS = 500` UTF-16 代码单元），底部以斜体展示路由时区下的「来源 · 作者 · `YYYY-MM-DD HH:MM`」，并按 `RouteOptions.show_read_original`（默认 `true`）附带原生内联外链按钮（`reply_markup`），同时将 `link_preview_options.url` 校验为合法 `http://`/`https://` 后保留在原始文章链接上。
+- **结构化摘要提取与标题去重（`extract_compact_digest`）**：从清洗后的 HTML 中提取段落与 `• ` 列表项（`html_to_digest_text`），自动剥离 `<video>`/`<audio>` 浏览器不支持回退提示文案，并通过 `strip_duplicate_title_from_digest` 自动去除与文章标题重复或以标题开头的前缀段落。
 - **实体转义膨胀平滑预算回退**：当高频 `&`/`<` 等 HTML 实体转义导致渲染结果超过 `MAX_MESSAGE_UTF16_UNITS = 4,096` 时，`format_compact_card_html_with_options` 按膨胀比例平滑缩减摘要预算，绝不一次性清零预算丢弃整段摘要。
-- **ZWNJ 自动实体抑制（`suppress_telegram_auto_entities`）**：插入不可见零宽非连接符（`\u{200C}`）防止 Telegram 将 `/commands`、`@scoped/packages` 以及显式代码/文档文件名（如 `README.md`、`sku.go`）误识别为蓝色可点击链接，同时完整豁免行内 `http://`/`https://` URL（即使紧邻中文、全角标点或 Markdown 链接如 `详见https://...`、`[原文](https://...)`）、含 `@` 的邮箱地址以及 `notion.so` 等常见裸域名。
+- **ZWNJ 自动实体抑制（`suppress_digest_auto_entities` / `suppress_telegram_auto_entities`）**：逐行插入不可见零宽非连接符（`\u{200C}`）（完整保留 `\n` 与 `\n\n` 换行），防止 Telegram 将 `/commands`、`@scoped/packages` 以及显式代码/文档文件名（如 `README.md`、`sku.go`）误识别为蓝色可点击链接，同时完整豁免行内 `http://`/`https://` URL（即使紧邻中文、全角标点或 Markdown 链接如 `详见https://...`、`[原文](https://...)`）、含 `@` 的邮箱地址以及 `notion.so` 等常见裸域名。
 - **Unicode 字素簇截断**：`truncate_utf16` 与 `truncate_utf16_word_boundary` 基于 `unicode_segmentation::UnicodeSegmentation::graphemes(true)` 按完整扩展字素簇切分，确保 ZWJ 复合 Emoji 与组合字符永不被劈裂。
 
-### 3. `MediaMode` 三行超链接文案、按类型智能分流与 10 项分批断点
-- **三行精简 HTML 文案（`MAX_CAPTION_UTF16_UNITS = 1,024`，`parse_mode: "HTML"`）**：
+### 3. `MediaMode` 精简文案、纯 Rust HLS 封装（`src/channels/hls.rs`）与 10 项分批断点
+- **精简 HTML 文案（`MAX_CAPTION_UTF16_UNITS = 1,024`，`parse_mode: "HTML"`）**：
   - 第 1 行：经 HTML 转义的文章作者（无作者时回退为订阅源名称）；
   - 第 2 行：入库阶段由 `unicode-segmentation`（`unicode_sentences`）提取并经 HTML 转义的正文首句 `entries.first_sentence`；
-  - 第 3 行：随路由 `options.locale`（缺省回退到旧版 `system_settings.locale`）本地化的原文超链接（中文为 `<a href="...">链接</a>`，英文为 `<a href="...">Link</a>`）。
-  - 可见字符严格按 UTF-16 代码单元截断至 $\le 1,024$（当条目不含任何可用媒体时，发送相同三行格式的 HTML 消息）。
+  - 第 3 行*（可选，受 `RouteOptions.show_read_original` 控制，默认 `true`）*：随路由 `options.locale`（缺省回退到旧版 `system_settings.locale`）本地化的原文超链接（中文为 `<a href="...">链接</a>`，英文为 `<a href="...">Link</a>`）。当 `show_read_original = false` 时省略第 3 行，呈现简洁的 2 行文案。
+  - 可见字符严格按 UTF-16 代码单元截断至 $\le 1,024$（当条目不含任何可用媒体时，发送相同格式的 HTML 消息）。
+- **零 `ffmpeg` 纯 Rust HLS（`.m3u8`）视频无损封装（`src/channels/hls.rs`）**：
+  - 自动按 URL/MIME（`is_hls_media`，如 Bluesky `<video poster="..."><source src="...playlist.m3u8" type="application/x-mpegURL">`）或无后缀响应体的 `#EXTM3U` 魔数嗅探（`looks_like_m3u8_bytes`）识别 VOD HLS 流；
+  - 所有主/媒体清单与媒体分片拉取均经过 `MediaStreamFetcher` / `ProtectedHttpClient`（完整保留连接期 DNS 防重绑定 SSRF 校验与通道 `use_proxy` 代理路由，并受 `MAX_PLAYLIST_BYTES = 2 MiB`、`MAX_HLS_SEGMENTS = 300`、`MAX_HLS_DURATION_SECS = 3,600s`、`MP4_CONTAINER_RESERVE_BYTES = 256 KiB` 约束）；
+  - 对主清单中的 H.264/AAC 档位（`<= 1080p`）按画质排序，自动挑选可装入 Telegram `MAX_MEDIA_BYTES = 50 MiB` 限制内的最高清档位（如优先 `1080p`/`720p`，超限时自动降档至 `360p`），拉取 **MPEG-TS（`.ts`）** 或 **CMAF fMP4（`#EXT-X-MAP` + `.m4s`）** 分片并在零 `unsafe`、零外部依赖的纯 Rust 中无损封装为单个交错 Faststart ISO-BMFF `.mp4`（`ftyp` + `moov` + `mdat`），附加 `supports_streaming: true` 与可选 `<video poster="...">` 视频封面（`fetch_optional_cover`）；
+  - 对直播流（缺少 `#EXT-X-ENDLIST`）、DRM 加密流（`#EXT-X-KEY` != `NONE`）或超过 50 MiB 的流干净返回错误并触发优雅降级（回退为封面图 + 链接），绝不阻塞投递。
 - **按类型智能分流、文件头魔数嗅探与纯 Rust MP4 元数据提取**：
   - **阶段 1（图片、音频与明确后缀文档的 URL 直传）**：优先将原始 URL 提交给 Telegram 服务器（`sendPhoto` / `sendAudio` / `sendDocument` / `sendMediaGroup`），遇防盗链或拉取失败时自动转入阶段 2。
-  - **阶段 2（内存流式 `multipart/form-data` 上传与视频流式化管线）**：视频（`Video`）及无明确后缀的通用 `<enclosure>` 附件跳过 Telegram URL 直传（避免无 `.mp4` 后缀或 `application/octet-stream` 视频被 Telegram 静默降级为不可预览的 `Document` 文件并返回 `200 OK`），向全局信号量 `GLOBAL_MEDIA_UPLOAD_SEMAPHORE`（`MAX_CONCURRENT_MEDIA_UPLOADS = 2`）申请许可后，由 `ProtectedMediaFetcher` 携带源站 `Referer` 将字节流读取至内存 `Bytes` 缓冲区；通过 `sniff_media_bytes` 嗅探容器魔数（`ftyp`/`moov`、WebM EBML、JPEG/PNG/GIF/WebP、MP3/Ogg、PDF）将误判的附件自动升级并将视频 MIME/后缀统一归一化为 `video/mp4` + `.mp4`，同时由零外部依赖的 `parse_mp4_metadata` 解析 ISO-BMFF `moov -> mvhd / tkhd / stsd` Box（支持 90°/270° 手机竖屏旋转矩阵自动对调宽高），在 `sendVideo` 与 `sendMediaGroup`（`InputMediaVideo`）中注入 `supports_streaming: true`、`width`、`height` 与 `duration`。
-  - **体积上限与超限降级**：图片上限为 `MAX_PHOTO_BYTES = 10 MiB`，视频/音频/文档上限为 `MAX_MEDIA_BYTES = 50 MiB`。若超出上限则立即中止下载流，并以 ` · <a href="...">媒体 N</a>`（`Media N`）超链接形式紧凑追加在第三行末尾。
+  - **阶段 2（内存流式 `multipart/form-data` 上传与视频流式化管线）**：视频（`Video`）及无明确后缀的通用 `<enclosure>` 附件跳过 Telegram URL 直传（避免无 `.mp4` 后缀或 `application/octet-stream` 视频被 Telegram 静默降级为不可预览的 `Document` 文件并返回 `200 OK`），向全局信号量 `GLOBAL_MEDIA_UPLOAD_SEMAPHORE`（`MAX_CONCURRENT_MEDIA_UPLOADS = 2`）申请许可后，由 `ProtectedMediaFetcher` 携带源站 `Referer` 将字节流读取至内存 `Bytes` 缓冲区；通过 `sniff_media_bytes` 嗅探容器魔数（`ftyp`/`moov`、WebM EBML、JPEG/PNG/GIF/WebP、MP3/Ogg、PDF）将误判的附件自动升级并将视频 MIME/后缀统一归一化为 `video/mp4` + `.mp4`，同时由零外部依赖的 `parse_mp4_metadata` 解析 ISO-BMFF `moov -> mvhd / tkhd / stsd` Box（支持 90°/270° 手机竖屏旋转矩阵自动对调宽高），在 `sendVideo` 与 `sendMediaGroup`（`InputMediaVideo`）中注入 `supports_streaming: true`、`width`、`height`、`duration` 以及来自 `poster_url` 的可选 `cover` 封面。
+  - **体积上限与超限降级**：图片上限为 `MAX_PHOTO_BYTES = 10 MiB`，视频/音频/文档上限为 `MAX_MEDIA_BYTES = 50 MiB`。若超出上限则立即中止下载流，并以 ` · <a href="...">媒体 N</a>`（`Media N`）超链接形式紧凑追加在文案末尾。
 - **`sendMediaGroup` 10 项分批与 `checkpoint_json` 续传**：
   - 当单篇文章包含超过 `MEDIA_GROUP_BATCH_SIZE = 10` 个媒体项时，自动拆分为每组最多 10 项的多个批次（仅首批次携带三行文案）；
   - 每组发送成功后立即调用 `CheckpointSink::save_checkpoint` 更新 `next_batch_offset` 与 `sent_message_ids`。若后续批次触发 `429 Too Many Requests` 或进程重启，恢复执行时直接从 `media_items[next_batch_offset..]` 继续发送。

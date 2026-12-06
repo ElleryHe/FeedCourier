@@ -961,7 +961,10 @@ async fn telegram_rich_message_and_runtime_404_fallback_to_compact_card() {
         );
         let text = compact_req["text"].as_str().expect("text");
         assert!(text.starts_with("<b>Zero-Copy Streaming Gateways in Rust</b>"));
-        assert!(text.contains("<blockquote>") && text.contains("</blockquote>"));
+        assert!(
+            !text.contains("<blockquote>") && !text.contains("<blockquote "),
+            "v0.3.3 CompactCard must use clean direct paragraphs without blockquote: {text}"
+        );
         assert!(
             text.contains("<i>Rust Insider · Alice Chen · "),
             "compact card must render bottom italic source/author/time footer: {text}"
@@ -1060,8 +1063,9 @@ async fn telegram_rich_message_and_runtime_404_fallback_to_compact_card() {
         assert!(test_msg.contains("@cached_bot"));
     }
 
-    // 4) CompactCard <= 4096 UTF-16 code unit strict bound + expandable blockquote on long summaries
+    // 4) CompactCard <= 4096 UTF-16 code unit strict bound + clean direct layout (no blockquote)
     let mut long_entry = entry.clone();
+    long_entry.content_html = None;
     long_entry.summary_text = Some("🦀 <Rust & Async> ".repeat(500));
     let compact_html = format_compact_card_html(&feed, &long_entry);
     assert!(
@@ -1070,8 +1074,8 @@ async fn telegram_rich_message_and_runtime_404_fallback_to_compact_card() {
         compact_html.encode_utf16().count()
     );
     assert!(
-        compact_html.contains("<blockquote expandable>") && compact_html.contains("</blockquote>"),
-        "long CompactCard summary (>300 UTF-16 units) must use <blockquote expandable>: {compact_html}"
+        !compact_html.contains("<blockquote") && compact_html.contains("…\n\n<i>"),
+        "long CompactCard summary must render cleanly without blockquote and truncate before footer: {compact_html}"
     );
     assert!(
         compact_html.ends_with("</i>"),
@@ -1240,6 +1244,7 @@ async fn telegram_media_mode_caption_14_images_checkpoint_sink_and_429_resume() 
             kind: MediaAttachmentKind::Image,
             length_bytes: Some(120_000),
             caption: None,
+            poster_url: None,
         })
         .collect();
     let entry_14 = sample_entry("batch-14", fourteen_images);
@@ -1508,6 +1513,7 @@ async fn telegram_media_mode_webpage_curl_failed_multipart_fallback_and_10mb_cap
                     kind: MediaAttachmentKind::Image,
                     length_bytes: None,
                     caption: None,
+                    poster_url: None,
                 },
                 MediaAttachment {
                     url: url2.to_owned(),
@@ -1515,6 +1521,7 @@ async fn telegram_media_mode_webpage_curl_failed_multipart_fallback_and_10mb_cap
                     kind: MediaAttachmentKind::Image,
                     length_bytes: None,
                     caption: None,
+                    poster_url: None,
                 },
             ],
         );
@@ -1611,6 +1618,7 @@ async fn telegram_media_mode_webpage_curl_failed_multipart_fallback_and_10mb_cap
                 kind: MediaAttachmentKind::Image,
                 length_bytes: None,
                 caption: None,
+                poster_url: None,
             }],
         );
 
@@ -1896,6 +1904,7 @@ async fn telegram_media_mode_video_streaming_mp4_metadata_and_locale_hyperlinks(
             kind: MediaAttachmentKind::Video,
             length_bytes: None,
             caption: None,
+            poster_url: None,
         }],
     );
 
@@ -1992,6 +2001,7 @@ async fn telegram_media_mode_video_streaming_mp4_metadata_and_locale_hyperlinks(
             kind: MediaAttachmentKind::Document,
             length_bytes: None,
             caption: None,
+            poster_url: None,
         }],
     );
     let doc_ctx = DeliveryContext {
@@ -2023,13 +2033,13 @@ async fn telegram_media_mode_video_streaming_mp4_metadata_and_locale_hyperlinks(
         "extensionless Document containing MP4 bytes must be promoted to sendVideo"
     );
 
-    // 4) Chinese CompactCard template (`阅读原文` inline button + editorial blockquote layout)
+    // 4) Chinese CompactCard template (`阅读原文` inline button + clean direct editorial layout)
     let compact_zh = format_compact_card_html_with_locale(&feed, &video_entry, AppLocale::ZhCn);
     assert!(
         compact_zh.contains("<b>Zero-Copy Streaming Gateways in Rust</b>")
-            && compact_zh.contains("<blockquote>")
+            && !compact_zh.contains("<blockquote")
             && compact_zh.contains("<i>Video Feed · Alice Chen · "),
-        "CompactCard under ZhCn must render editorial blockquote + bottom metadata: {compact_zh}"
+        "CompactCard under ZhCn must render clean direct body + bottom metadata without blockquote: {compact_zh}"
     );
     let markup_zh = build_compact_card_reply_markup(
         &video_entry,
@@ -2355,23 +2365,26 @@ fn telegram_v030_compact_card_editorial_layout_expandable_and_auto_entity_suppre
         "email address must not trigger @mention suppression: {suppressed}"
     );
 
-    // 2. Short summary (<= 300 UTF-16) uses plain `<blockquote>`, compact route timezone footer.
+    // 2. Short summary renders directly without outer blockquote, with compact route timezone footer.
     let mut short_entry = sample_entry("compact-short", Vec::new());
     short_entry.author = None;
     short_entry.published_at = Some(1_768_437_000); // 2026-01-14 16:30 America/Los_Angeles
+    short_entry.content_html = None;
     short_entry.summary_text =
         Some("Added firewall (/ip/{ip}/firewall) and README.md guide.".to_owned());
     let short_html =
         format_compact_card_html_with_options(&feed, &short_entry, AppLocale::En, la, &overrides);
-    assert!(short_html.starts_with("<b>Zero-Copy Streaming Gateways in Rust</b>\n\n<blockquote>"));
-    assert!(!short_html.contains("<blockquote expandable>"));
+    assert!(
+        short_html.starts_with("<b>Zero-Copy Streaming Gateways in Rust</b>\n\nAdded firewall")
+    );
+    assert!(!short_html.contains("<blockquote"));
     assert!(short_html.contains("README.\u{200C}md"));
     assert!(
         short_html.ends_with("\n\n<i>OVH Nexus Changelog · 2026-01-14 16:30</i>"),
         "expected compact LA timestamp in bottom footer: {short_html}"
     );
 
-    // 3. Long summary (> 300 UTF-16, > 800 cap) uses `<blockquote expandable>` and avoids mid-word chop.
+    // 3. Long summary (> 500 cap) truncates cleanly on word boundary without blockquote.
     let mut long_entry = short_entry.clone();
     long_entry.summary_text = Some(
         "Dedicated server monitoring and infrastructure automation improvements across clusters. "
@@ -2379,11 +2392,11 @@ fn telegram_v030_compact_card_editorial_layout_expandable_and_auto_entity_suppre
     );
     let long_html =
         format_compact_card_html_with_options(&feed, &long_entry, AppLocale::En, la, &overrides);
-    assert!(long_html.contains("<blockquote expandable>"));
-    assert!(long_html.contains("…</blockquote>"));
-    // Verify clean word boundary: char immediately before `…` should not cut mid-word from `clusters`/`monitoring`
+    assert!(!long_html.contains("<blockquote"));
+    assert!(long_html.contains("…\n\n<i>"));
+    // Verify clean word boundary: token immediately before `…` should not cut mid-word
     let before_ell = long_html
-        .split("…</blockquote>")
+        .split("…\n\n<i>")
         .next()
         .unwrap()
         .split_whitespace()
@@ -2405,14 +2418,15 @@ fn telegram_v030_compact_card_editorial_layout_expandable_and_auto_entity_suppre
         "expected clean whole-word boundary before ellipsis, got '{before_ell}'"
     );
 
-    // 4. Duplicate summary equal to title omits redundant blockquote.
+    // 4. Duplicate summary equal to title omits redundant body completely.
     let mut dup_entry = short_entry.clone();
     dup_entry.summary_text = dup_entry.title.clone();
     let dup_html =
         format_compact_card_html_with_options(&feed, &dup_entry, AppLocale::En, la, &overrides);
-    assert!(
-        !dup_html.contains("<blockquote"),
-        "duplicate summary matching title must omit blockquote: {dup_html}"
+    assert_eq!(
+        dup_html,
+        "<b>Zero-Copy Streaming Gateways in Rust</b>\n\n<i>OVH Nexus Changelog · 2026-01-14 16:30</i>",
+        "duplicate summary matching title must render header + footer only: {dup_html}"
     );
 
     // 5. No canonical URL yields None reply_markup.
@@ -2774,9 +2788,10 @@ async fn qa07_and_qa09_telegram_entities_budget_zwj_fallback_and_smtp_percent_ed
     assert!(suppressed.contains("@\u{200C}astrojs/\u{200C}starlight"));
 
     // 2. QA-07: High-density `&` / `<` characters in title + summary shrink budget smoothly
-    //    without zeroing out the entire blockquote summary.
+    //    without zeroing out the entire digest summary.
     let feed = sample_feed(9, "Entity Stress");
     let mut dense_entry = sample_entry("qa07-dense", Vec::new());
+    dense_entry.content_html = None;
     dense_entry.title = Some("&".repeat(280));
     dense_entry.summary_text = Some("&<".repeat(450));
     let compact = format_compact_card_html(&feed, &dense_entry);
@@ -2786,8 +2801,8 @@ async fn qa07_and_qa09_telegram_entities_budget_zwj_fallback_and_smtp_percent_ed
         compact.encode_utf16().count()
     );
     assert!(
-        compact.contains("<blockquote"),
-        "high-density escaped summary must shrink smoothly instead of dropping the blockquote:\n{compact}"
+        compact.contains("&amp;&lt;"),
+        "high-density escaped summary must shrink smoothly instead of dropping the body:\n{compact}"
     );
 
     // 3. QA-07: ZWJ compound emoji truncation never splits mid-grapheme cluster.
@@ -3037,5 +3052,419 @@ async fn round2_qa_regressions_rg03_tg_urls_and_smtp_fractional_px() {
     assert!(
         rewritten.contains(r#"src="https://cdn.example.com/zero.png" width="0" "#),
         "0.0px image must stay width=0:\n{rewritten}"
+    );
+}
+
+// =============================================================================
+// v0.3.3 Tests: Bluesky HLS (.m3u8) Remux & Upload, Redesigned CompactCard,
+// and `show_read_original: false` Across All 3 Telegram Modes
+// =============================================================================
+
+fn build_synthetic_ts_segment_bytes() -> Vec<u8> {
+    let sps: &[u8] = &[
+        0x67, 0x42, 0xC0, 0x15, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
+        0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x62, 0xE4, 0x80,
+    ];
+    let pps: &[u8] = &[0x68, 0xCB, 0x8C, 0xB2];
+    let idr: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x33, 0xFF];
+    let non_idr: &[u8] = &[0x41, 0x9A, 0x24, 0x6C, 0x41];
+    let adts: [u8; 11] = [
+        0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x7F, 0xFC, 0x21, 0x10, 0x04, 0x60,
+    ];
+
+    let mut f1 = Vec::new();
+    for nal in [sps, pps, idr] {
+        f1.extend_from_slice(&[0, 0, 0, 1]);
+        f1.extend_from_slice(nal);
+    }
+    let mut f2 = Vec::new();
+    f2.extend_from_slice(&[0, 0, 0, 1]);
+    f2.extend_from_slice(non_idr);
+
+    let mut pat = [0xFFu8; 188];
+    pat[0] = 0x47;
+    pat[1] = 0x40;
+    pat[2] = 0x00;
+    pat[3] = 0x10;
+    pat[4] = 0x00;
+    let pat_sec = [
+        0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00, 0, 0, 0, 0,
+    ];
+    pat[5..5 + pat_sec.len()].copy_from_slice(&pat_sec);
+
+    let mut pmt = [0xFFu8; 188];
+    pmt[0] = 0x47;
+    pmt[1] = 0x41;
+    pmt[2] = 0x00;
+    pmt[3] = 0x10;
+    pmt[4] = 0x00;
+    let pmt_sec = [
+        0x02, 0xB0, 0x17, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x01, 0xF0, 0x00, 0x1B, 0xE1, 0x01,
+        0xF0, 0x00, 0x0F, 0xE1, 0x02, 0xF0, 0x00, 0, 0, 0, 0,
+    ];
+    pmt[5..5 + pmt_sec.len()].copy_from_slice(&pmt_sec);
+
+    let make_pes_pkt = |pid: u16, sid: u8, pts: u64, payload: &[u8]| -> [u8; 188] {
+        let mut pes = Vec::new();
+        pes.extend_from_slice(&[0x00, 0x00, 0x01, sid]);
+        pes.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        pes.push(0x80);
+        pes.push(0x80);
+        pes.push(5);
+        pes.push(0x21 | (((pts >> 30) as u8 & 0x07) << 1));
+        pes.push(((pts >> 22) & 0xFF) as u8);
+        pes.push(0x01 | (((pts >> 15) as u8 & 0x7F) << 1));
+        pes.push(((pts >> 7) & 0xFF) as u8);
+        pes.push(0x01 | ((pts as u8 & 0x7F) << 1));
+        pes.extend_from_slice(payload);
+
+        let mut pkt = [0xFFu8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = 0x40 | ((pid >> 8) as u8 & 0x1F);
+        pkt[2] = (pid & 0xFF) as u8;
+        let pad = 184usize.saturating_sub(pes.len());
+        pkt[3] = 0x30;
+        pkt[4] = (pad - 1) as u8;
+        if pad >= 2 {
+            pkt[5] = 0x00;
+        }
+        pkt[4 + pad..4 + pad + pes.len()].copy_from_slice(&pes);
+        pkt
+    };
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&pat);
+    out.extend_from_slice(&pmt);
+    out.extend_from_slice(&make_pes_pkt(0x0101, 0xE0, 90_000, &f1));
+    out.extend_from_slice(&make_pes_pkt(0x0101, 0xE0, 93_000, &f2));
+    out.extend_from_slice(&make_pes_pkt(0x0102, 0xC0, 90_000, &adts));
+    out
+}
+
+#[tokio::test]
+async fn telegram_hls_m3u8_remux_and_upload_in_media_and_rich_modes() {
+    use feedcourier::ingest::html::sanitize_and_extract_html;
+
+    // 1. Verify Bluesky `<video poster="..."><source src="...playlist.m3u8" type="application/x-mpegURL">`
+    //    HTML extraction captures poster_url, classifies m3u8 as Video, and strips browser fallback text!
+    let media_origin = MockServer::start().await;
+    let poster_url = format!("{}/watch/cid/thumbnail.jpg", media_origin.uri());
+    let master_url = format!("{}/watch/cid/playlist.m3u8", media_origin.uri());
+    let bsky_title = "Ian Eagle's call was incredible. holy shit";
+    let bsky_html = format!(
+        r#"{bsky_title}<br><video controls="" poster="{poster_url}" preload="metadata"><source src="{master_url}" type="application/x-mpegURL">Your browser does not support HTML5 video playback.</video><br>"#
+    );
+
+    let extracted = sanitize_and_extract_html(&bsky_html, None);
+    assert!(
+        !extracted
+            .plain_text
+            .contains("Your browser does not support"),
+        "HTML5 video fallback text must be stripped: {}",
+        extracted.plain_text
+    );
+    assert_eq!(extracted.inline_media.len(), 1);
+    assert_eq!(extracted.inline_media[0].kind, MediaAttachmentKind::Video);
+    assert_eq!(extracted.inline_media[0].url, master_url);
+    assert_eq!(
+        extracted.inline_media[0].poster_url.as_deref(),
+        Some(poster_url.as_str())
+    );
+
+    // Mount HLS master playlist -> 720p media playlist -> synthetic .ts segment + JPEG poster.
+    let master_m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-STREAM-INF:BANDWIDTH=1031085,CODECS=\"avc1.4d401e,mp4a.40.2\",RESOLUTION=642x360
+360p/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3575159,CODECS=\"avc1.4d4020,mp4a.40.2\",RESOLUTION=1284x720
+720p/video.m3u8
+";
+    let media_720p = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXTINF:4.000,
+video0.ts
+#EXT-X-ENDLIST
+";
+    let ts_bytes = build_synthetic_ts_segment_bytes();
+    let jpeg_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+
+    Mock::given(method("GET"))
+        .and(path("/watch/cid/playlist.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.apple.mpegurl")
+                .set_body_string(master_m3u8),
+        )
+        .mount(&media_origin)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/watch/cid/720p/video.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.apple.mpegurl")
+                .set_body_string(media_720p),
+        )
+        .mount(&media_origin)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/watch/cid/720p/video0.ts"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "video/mp2t")
+                .set_body_bytes(ts_bytes),
+        )
+        .mount(&media_origin)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/watch/cid/thumbnail.jpg"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/jpeg")
+                .set_body_bytes(jpeg_bytes),
+        )
+        .mount(&media_origin)
+        .await;
+
+    let tg_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/botTOK_HLS/sendVideo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "message_id": 7001 }
+        })))
+        .mount(&tg_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/botTOK_HLS/sendRichMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "message_id": 7002 }
+        })))
+        .mount(&tg_server)
+        .await;
+
+    let fetcher = Arc::new(DefaultMediaStreamFetcher::new().with_allow_private_for_tests(true));
+    let sender = TelegramSender::with_media_fetcher(fetcher)
+        .with_ssrf_allowlist(&["127.0.0.1/32"])
+        .expect("allowlist");
+
+    let feed = sample_feed(50, "Bluesky");
+    let mut entry = sample_entry("bsky-hls", extracted.inline_media);
+    entry.title = Some(bsky_title.to_owned());
+    entry.content_html = Some(extracted.content_html);
+    entry.summary_text = extracted.summary_text;
+    entry.first_sentence = extracted.first_sentence;
+    entry.canonical_url = Some("https://bsky.app/profile/arif.bsky.social/post/3n3z".to_owned());
+    entry.author = Some("Arif Hasan".to_owned());
+
+    let route = sample_route(50, RouteOptions::default());
+    let channel = sample_channel(ChannelKind::Telegram, r#"{"supports_rich_message":true}"#);
+    let destination = sample_destination();
+    let task = sample_task(50);
+    let cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "TOK_HLS".to_owned(),
+        api_base_url: Some(tg_server.uri()),
+    });
+    let dest_cfg = DestinationConfig::Telegram(TelegramDestinationConfig {
+        chat_id: "-100999".to_owned(),
+        message_thread_id: None,
+    });
+
+    // 2. Test MediaMode HLS -> remuxed Faststart MP4 + poster cover via `sendVideo` multipart!
+    let media_ctx = DeliveryContext {
+        task: &task,
+        entry: &entry,
+        feed: &feed,
+        route: &route,
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: Default::default(),
+        smtp_delivery: None,
+    };
+    let media_res = sender.send(&media_ctx).await.expect("media HLS send");
+    assert!(matches!(media_res, DeliveryOutcome::Delivered { .. }));
+
+    // 3. Test RichMessage HLS -> `sendRichMessage` multipart with `tg://video?id=hls_vid_0` + `attach://hls_cov_0`!
+    let rich_ctx = DeliveryContext {
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::RichMessage,
+            ..RouteOptions::default()
+        },
+        ..media_ctx
+    };
+    let rich_res = sender.send(&rich_ctx).await.expect("rich HLS send");
+    assert!(matches!(rich_res, DeliveryOutcome::Delivered { .. }));
+
+    let reqs = tg_server.received_requests().await.expect("tg reqs");
+    assert_eq!(reqs.len(), 2);
+
+    // Inspect sendVideo multipart
+    assert_eq!(reqs[0].url.path(), "/botTOK_HLS/sendVideo");
+    let sv_body = String::from_utf8_lossy(&reqs[0].body);
+    assert!(sv_body.contains("Content-Type: video/mp4"), "{sv_body}");
+    assert!(sv_body.contains("ftyp"), "must contain MP4 ftyp box");
+    assert!(sv_body.contains("name=\"width\"\r\n\r\n320"), "{sv_body}");
+    assert!(sv_body.contains("name=\"height\"\r\n\r\n240"), "{sv_body}");
+    assert!(
+        sv_body.contains("name=\"cover\"\r\n\r\nattach://cover0"),
+        "{sv_body}"
+    );
+    assert!(sv_body.contains("name=\"cover0\""), "{sv_body}");
+
+    // Inspect sendRichMessage multipart
+    assert_eq!(reqs[1].url.path(), "/botTOK_HLS/sendRichMessage");
+    let sr_body = String::from_utf8_lossy(&reqs[1].body);
+    assert!(sr_body.contains("tg://video?id=hls_vid_0"), "{sr_body}");
+    assert!(sr_body.contains("attach://hls_vid_0"), "{sr_body}");
+    assert!(sr_body.contains("attach://hls_cov_0"), "{sr_body}");
+    assert!(sr_body.contains("name=\"hls_vid_0\""), "{sr_body}");
+    assert!(sr_body.contains("name=\"hls_cov_0\""), "{sr_body}");
+
+    // 4. Verify CompactCard on Bluesky post omits duplicate title & stripped video fallback text!
+    let bsky_compact = format_compact_card_html(&feed, &entry);
+    assert!(
+        bsky_compact.starts_with(
+            "<b>Ian Eagle's call was incredible. holy shit</b>\n\n<i>Bluesky · Arif Hasan"
+        ),
+        "Bluesky post where body == title + video must not repeat title or video fallback text:\n{bsky_compact}"
+    );
+}
+
+#[tokio::test]
+async fn telegram_show_read_original_false_and_structured_compact_card() {
+    use feedcourier::channels::telegram::{
+        build_rich_message_payload_with_display_options,
+        format_media_mode_caption_with_display_options,
+    };
+
+    let feed = sample_feed(60, "Tech Digest");
+    let mut entry = sample_entry("structured-digest", Vec::new());
+    entry.title = Some("Release 0.3.3 Highlights".to_owned());
+    entry.content_html = Some(
+        "<p>Release 0.3.3 Highlights</p><p>First paragraph stays crisp and readable.</p><ul><li>Native HLS remuxing</li><li>Dead-letter RSS inspector</li></ul><video>Your browser does not support HTML5 video.</video>"
+            .to_owned(),
+    );
+    entry.canonical_url = Some("https://blog.example.com/v0-3-3".to_owned());
+
+    // 1. CompactCard renders structured paragraphs + bullet list, strips duplicate leading title
+    //    paragraph & video fallback text, and uses ZERO blockquote tags!
+    let compact = format_compact_card_html(&feed, &entry);
+    assert!(!compact.contains("<blockquote"), "{compact}");
+    assert!(
+        !compact.contains("Your browser does not support"),
+        "{compact}"
+    );
+    assert_eq!(
+        compact.matches("Release 0.3.3 Highlights").count(),
+        1,
+        "leading title paragraph must be deduplicated:\n{compact}"
+    );
+    assert!(
+        compact.contains("First paragraph stays crisp and readable.\n\n• Native HLS remuxing\n• Dead-letter RSS inspector"),
+        "CompactCard must preserve paragraph breaks and bullet lists:\n{compact}"
+    );
+
+    // 2. `show_read_original = false` omits link button in RichMessage and trailing Link in MediaMode.
+    let overrides = feedcourier::plugins::RenderOverrides::default();
+    let rich_hidden = build_rich_message_payload_with_display_options(
+        &feed,
+        &entry,
+        AppLocale::En,
+        chrono_tz::UTC,
+        &overrides,
+        false,
+    );
+    let rich_json = serde_json::to_string(&rich_hidden).unwrap();
+    assert!(
+        !rich_json.contains("Read original") && !rich_json.contains("tg-buttons"),
+        "RichMessage with show_read_original=false must omit Read original button: {rich_json}"
+    );
+
+    let media_cap_hidden = format_media_mode_caption_with_display_options(
+        &feed,
+        &entry,
+        MAX_CAPTION_UTF16_UNITS,
+        AppLocale::En,
+        &overrides,
+        false,
+    );
+    assert!(
+        !media_cap_hidden.contains("<a href="),
+        "MediaMode caption with show_read_original=false must omit trailing Link line: {media_cap_hidden}"
+    );
+
+    // 3. Wiremock check: CompactCard sendMessage omits `reply_markup` when `show_read_original = false`.
+    let tg_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/botTOK_HIDE/sendMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "message_id": 8001 }
+        })))
+        .mount(&tg_server)
+        .await;
+
+    let sender = TelegramSender::new()
+        .with_ssrf_allowlist(&["127.0.0.1/32"])
+        .expect("allowlist");
+    let route = sample_route(60, RouteOptions::default());
+    let channel = sample_channel(ChannelKind::Telegram, "{}");
+    let destination = sample_destination();
+    let task = sample_task(60);
+    let cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "TOK_HIDE".to_owned(),
+        api_base_url: Some(tg_server.uri()),
+    });
+    let dest_cfg = DestinationConfig::Telegram(TelegramDestinationConfig {
+        chat_id: "-100555".to_owned(),
+        message_thread_id: None,
+    });
+    let ctx = DeliveryContext {
+        task: &task,
+        entry: &entry,
+        feed: &feed,
+        route: &route,
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::CompactCard,
+            show_read_original: false,
+            ..RouteOptions::default()
+        },
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides,
+        smtp_delivery: None,
+    };
+    let outcome = sender.send(&ctx).await.expect("compact hidden send");
+    assert!(matches!(outcome, DeliveryOutcome::Delivered { .. }));
+
+    let reqs = tg_server.received_requests().await.expect("reqs");
+    let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert!(
+        body.get("reply_markup").is_none(),
+        "CompactCard with show_read_original=false must omit reply_markup: {body}"
+    );
+    assert!(
+        body["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("<b>Release 0.3.3 Highlights</b>"),
+        "title must remain clean plain bold text without hyperlink: {body}"
     );
 }

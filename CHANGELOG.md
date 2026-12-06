@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-07
+
+### Added
+
+- **Dead-Letter Lifecycle Management & RSS Metadata Inspector (`migrations/0005_dead_letter_management.sql`, `src/db/`, `src/api/`, `src/mcp/tools.rs`, `web/src/views/TasksView.tsx`)**:
+  - Added `ignored` delivery task status (`POST /api/v1/tasks/ignore`) and permanent task deletion (`POST /api/v1/tasks/delete`) supporting single, multi-selected batch, and all-dead-letter cleanup (with optional `include_ignored`), while keeping permanent `entries.fingerprint_sha256` rows intact so deleted tasks are never re-ingested on future polls.
+  - Protected unresolved `dead_letter` tasks from premature entry payload garbage collection (`purge_expired_entry_payloads`), preserving RSS entry titles, links, HTML, and media attachments past `RETENTION_HOURS` until the task is retried, ignored, or deleted.
+  - Added `GET /api/v1/tasks/{id}/entry` and the WebUI Task Inspector **RSS Entry Metadata** panel showing the article title, original URL, feed title/XML URL, author (`dc:creator`), published/discovered timestamps, SHA-256 fingerprint, extracted media attachments (with poster URLs), and read-only Summary / Sanitized HTML preview.
+  - Added MCP tools `get_task_entry` (`readonly` + `admin`, with `<untrusted_feed_content>` framing) and `resolve_failed_deliveries` (`admin`, supporting `action = "retry" | "ignore" | "delete"`), and extended `inspect_failed_deliveries` to filter `"ignored"` tasks.
+- **Pure-Rust SSRF-Safe Telegram `.m3u8` (HLS) Video Remux & Upload (`src/channels/hls.rs`, `src/channels/telegram.rs`, `src/ingest/html.rs`)**:
+  - Added zero-dependency, zero-`unsafe` VOD HLS (`.m3u8`) playlist fetching and lossless Faststart ISO-BMFF (`.mp4`) remuxing supporting both MPEG-TS (`.ts` H.264 + ADTS AAC, such as Bluesky video feeds) and CMAF / fMP4 (`#EXT-X-MAP` + `.m4s`) streams — **zero `ffmpeg` dependency**, honoring `ProtectedHttpClient` SSRF guards, per-channel proxy settings, smart 50 MiB bitrate variant step-down, and `<video poster="...">` cover thumbnail extraction (`MediaAttachment.poster_url`).
+  - Integrated native HLS-to-MP4 uploads into both Telegram **`RichMessage`** (`tg://video?id=...` multipart attachment) and **`MediaMode`** (`sendVideo` / `sendMediaGroup`), with graceful fallback to poster photo + link for live streams (without `#EXT-X-ENDLIST`), encrypted streams, or >50 MiB videos.
+- **Telegram Route Option `show_read_original` (`src/channels/mod.rs`, `src/channels/telegram.rs`, `src/mcp/tools.rs`, `web/src/views/RoutesView.tsx`, `web/src/views/FeedsView.tsx`)**:
+  - Added per-route `RouteOptions.show_read_original` (default `true`, exposed in WebUI Route Editor, Feed Preview Debug Push, REST API, and MCP `configure_route` / `test_push_feed_entry`): disabling it hides the bottom `"Read original"` / `"阅读原文"` link button in `RichMessage` & `CompactCard` (updating truncation notices cleanly) and omits the trailing `"Link"` / `"链接"` line in `MediaMode`, keeping article titles clean foreground text.
+
+### Changed
+
+- **Telegram Compact Card (`compact_card`) Layout Redesign (`src/channels/telegram.rs`, `src/ingest/html.rs`)**:
+  - Removed the cramped outer `<blockquote>` / `<blockquote expandable>` wrapper in favor of clean direct editorial formatting: bold title, natural paragraph spacing (`\n\n`) and `• ` bullet list items (`<= 500` UTF-16 units with clean sentence/word-boundary truncation and auto-entity suppression), and bottom italic `Source · Author · Time` metadata.
+  - Preserved paragraph breaks in `extract_summary_text`, stripped `<video>`/`<audio>` fallback boilerplate (e.g., `"Your browser does not support HTML5 video playback."`) from `html_to_plain_text` and digest extraction, and added automatic title / leading-title-prefix deduplication so social microblog posts (Bluesky, Mastodon, etc.) no longer repeat their title in the body.
+
 ## [0.3.2] - 2026-12-06
 
 ### Changed
@@ -288,7 +309,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Encrypted Credential Vault & Scoped Auth**: Channel credentials are encrypted at rest with `ChaCha20-Poly1305` AEAD (`master.key`, `0600`); WebUI administrator passwords use `Argon2id` PHC hashing with `HttpOnly` session cookies (`fc_session`); and `/mcp` Bearer tokens are stored exclusively as `SHA-256` hashes.
 - **MCP Trust Boundaries & Untrusted Content Framing**: Channel secrets and recipient targets (email addresses, `chat_id`, `data_source_id`) are strictly locked to the WebUI and opaque to `/mcp` tools, while untrusted external feed text surfaced to AI agents is sanitized, truncated, and isolated inside `<untrusted_feed_content>` XML boundary tags (`src/mcp/sanitize.rs`), complemented by `ammonia` HTML sanitization across ingest and delivery pipelines.
 
-[Unreleased]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ElleryHe/FeedCourier/compare/v0.2.0...v0.3.0

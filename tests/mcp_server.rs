@@ -610,6 +610,7 @@ async fn mcp_readonly_token_inspects_safely_escapes_injections_and_blocks_mutati
         tool_names,
         vec![
             "configure_route",
+            "get_task_entry",
             "inspect_failed_deliveries",
             "list_feeds_status",
             "list_plugins",
@@ -617,6 +618,7 @@ async fn mcp_readonly_token_inspects_safely_escapes_injections_and_blocks_mutati
             "manage_outbox_queue",
             "preview_feed_latest",
             "reset_and_poll_feed",
+            "resolve_failed_deliveries",
             "retry_dead_tasks",
             "test_push_feed_entry",
         ]
@@ -1431,7 +1433,7 @@ async fn mcp_schema_lists_clear_cache_destinations_and_rejects_zero_dest_channel
 
     // 1. P3-04: Verify `tools/list` schema descriptions include `clear_cache` and `destinations`.
     let tools = admin.list_tools().await;
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 15);
     let manage_feed_tool = tools
         .iter()
         .find(|t| t["name"] == "manage_feed")
@@ -1547,4 +1549,62 @@ async fn mcp_schema_lists_clear_cache_destinations_and_rejects_zero_dest_channel
         opt_disabled_route["isError"], false,
         "explicit enabled:false route plugin should pass MCP validation: {opt_disabled_route}"
     );
+
+    // 5. v0.3.3: `configure_route` supports `show_read_original: false`, `get_task_entry` returns
+    //    RSS metadata wrapped in untrusted framing, and `resolve_failed_deliveries` supports
+    //    ignore + delete!
+    let hide_btn_route = admin
+        .call_tool(
+            "configure_route",
+            json!({
+                "action": "create",
+                "name": "No Read-Original Route",
+                "destination_id": harness.trusted_destination_id,
+                "telegram_mode": "compact_card",
+                "show_read_original": false
+            }),
+        )
+        .await;
+    assert_eq!(hide_btn_route["isError"], false, "{hide_btn_route}");
+    let hide_payload = extract_tool_payload(&hide_btn_route);
+    assert_eq!(hide_payload["route"]["show_read_original"], false);
+
+    let dead_tasks = harness
+        .db
+        .list_delivery_task_details(Some(DeliveryTaskStatus::DeadLetter), 10)
+        .await
+        .unwrap();
+    if let Some(dead) = dead_tasks.first() {
+        let entry_res = admin
+            .call_tool("get_task_entry", json!({ "task_id": dead.id }))
+            .await;
+        assert_eq!(entry_res["isError"], false, "{entry_res}");
+        let entry_payload = extract_tool_payload(&entry_res);
+        assert_eq!(entry_payload["task_id"], dead.id);
+        assert!(entry_payload["feed_url"].as_str().is_some());
+
+        let ig_res = admin
+            .call_tool(
+                "resolve_failed_deliveries",
+                json!({ "action": "ignore", "task_ids": [dead.id] }),
+            )
+            .await;
+        assert_eq!(ig_res["isError"], false, "{ig_res}");
+        assert_eq!(extract_tool_payload(&ig_res)["affected_count"], 1);
+
+        let inspect_ignored = admin
+            .call_tool("inspect_failed_deliveries", json!({ "status": "ignored" }))
+            .await;
+        assert_eq!(inspect_ignored["isError"], false, "{inspect_ignored}");
+        assert_eq!(extract_tool_payload(&inspect_ignored)["count"], 1);
+
+        let del_res = admin
+            .call_tool(
+                "resolve_failed_deliveries",
+                json!({ "action": "delete", "task_ids": [dead.id] }),
+            )
+            .await;
+        assert_eq!(del_res["isError"], false, "{del_res}");
+        assert_eq!(extract_tool_payload(&del_res)["affected_count"], 1);
+    }
 }

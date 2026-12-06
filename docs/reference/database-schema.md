@@ -4,7 +4,7 @@ description: "SQLite WAL database schema reference for FeedCourier covering feed
 
 # SQLite Database Schema
 
-FeedCourier stores all persistent business state in a single SQLite `WAL` database at `<DATA_DIR>/feedcourier.db`, while structured operational logs live in a separate database (`<DATA_DIR>/logs.db` or optional ClickHouse; see [Section 9](#_9-operational-log-storage-logs-db-optional-clickhouse)). Schema migrations live in [`migrations/0001_init.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0001_init.sql), [`migrations/0002_channel_destinations.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0002_channel_destinations.sql), [`migrations/0003_plugins_and_smtp_compliance.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0003_plugins_and_smtp_compliance.sql), and [`migrations/0004_js_plugins.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0004_js_plugins.sql) and run automatically on startup.
+FeedCourier stores all persistent business state in a single SQLite `WAL` database at `<DATA_DIR>/feedcourier.db`, while structured operational logs live in a separate database (`<DATA_DIR>/logs.db` or optional ClickHouse; see [Section 9](#_9-operational-log-storage-logs-db-optional-clickhouse)). Schema migrations live in [`migrations/0001_init.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0001_init.sql), [`migrations/0002_channel_destinations.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0002_channel_destinations.sql), [`migrations/0003_plugins_and_smtp_compliance.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0003_plugins_and_smtp_compliance.sql), [`migrations/0004_js_plugins.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0004_js_plugins.sql), and [`migrations/0005_dead_letter_management.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0005_dead_letter_management.sql) and run automatically on startup.
 
 Before applying major DDL migrations against an existing database, `Database::connect` captures a pure pre-DDL online `VACUUM INTO` snapshot without overwriting prior backups (appending a UTC timestamp and collision suffix if the file or companion `-wal`/`-shm` sidecars exist, and cleaning up residual sidecar files afterward):
 - Upgrading `v0.1.x` → `v0.2.0+`: writes `<DATA_DIR>/pre-v0.2.0-backup.db` before `0002_channel_destinations.sql`, followed by `Database::migrate_channels_to_v2`.
@@ -69,7 +69,7 @@ Stores RSS/Atom/JSON Feed URLs, conditional HTTP caching headers, Readability/pr
 
 ### 2. `entries` — Deduplication Fingerprints & Entry Payloads
 
-Stores the permanent 64-character SHA-256 deduplication fingerprint alongside transient HTML and media payloads that are set to `NULL` by the `NOT EXISTS` garbage collector after `RETENTION_HOURS` (see [System Architecture](/reference/architecture)).
+Stores the permanent 64-character SHA-256 deduplication fingerprint alongside transient metadata, HTML, and media payloads that are set to `NULL` by the `NOT EXISTS` garbage collector after `RETENTION_HOURS` once no active or unresolved (`queued`, `delivering`, `retrying`, `deferred`, `dead_letter`) `delivery_tasks` reference the entry (see [System Architecture](/reference/architecture)).
 
 | Column | Type | Lifecycle | Description |
 | :--- | :--- | :--- | :--- |
@@ -79,13 +79,13 @@ Stores the permanent 64-character SHA-256 deduplication fingerprint alongside tr
 | `published_at` | `INTEGER` | **Permanent** | Original publication timestamp from feed metadata (`NULL` if omitted). |
 | `discovered_at` | `INTEGER` | **Permanent** | Timestamp when FeedCourier first discovered the entry. |
 | `payload_purged_at` | `INTEGER` | **Permanent** | Timestamp when transient payload columns were purged by GC (`NULL` while retained). |
-| `title` | `TEXT` | **Permanent** | Sanitized entry title (retained for task audit logs). |
-| `canonical_url` | `TEXT` | **Permanent** | Normalized article permalink (retained for task audit logs). |
-| `author` | `TEXT` | **Permanent** | Entry author name. |
+| `title` | `TEXT` | *Transient (Purged by GC)* | Sanitized entry title (retained until all active and unresolved `dead_letter` tasks finish or are ignored/deleted and `RETENTION_HOURS` elapses). |
+| `canonical_url` | `TEXT` | *Transient (Purged by GC)* | Normalized article permalink. |
+| `author` | `TEXT` | *Transient (Purged by GC)* | Entry author name. |
 | `content_html` | `TEXT` | *Transient (Purged by GC)* | `ammonia`-sanitized HTML body with resolved absolute URLs. |
 | `first_sentence` | `TEXT` | *Transient (Purged by GC)* | Unicode-segmented first sentence used by Telegram `media_mode`. |
 | `summary_text` | `TEXT` | *Transient (Purged by GC)* | Plain-text summary used by Telegram `compact_card`, content filters, and MCP previews. |
-| `media_json` | `TEXT` | *Transient (Purged by GC)* | JSON array of extracted `MediaAttachment` items (`url`, `mime_type`, `kind`). |
+| `media_json` | `TEXT` | *Transient (Purged by GC)* | JSON array of extracted `MediaAttachment` items (`url`, `mime_type`, `kind`, `length_bytes`, `caption`, and optional `poster_url` from `<video poster="...">` or `<media:thumbnail>`). |
 
 **Indexes:**
 - `UNIQUE (feed_id, fingerprint_sha256)`
@@ -157,7 +157,7 @@ Binds feed IDs or tags to a target `destination_id` (alongside its parent `chann
 | `exclude_keywords_json` | `TEXT` | `NOT NULL DEFAULT '[]'` | JSON array of case-insensitive excluded keywords. |
 | `include_regex` | `TEXT` | `NULL` | Optional regular expression that must match. |
 | `exclude_regex` | `TEXT` | `NULL` | Optional regular expression that rejects matching entries. |
-| `options_json` | `TEXT` | `NOT NULL DEFAULT '{}'` | JSON `RouteOptions`: `telegram_mode`, `link_preview`, `locale` (route delivery language), `timezone` (optional per-route IANA timezone override inheriting `system_settings.timezone`), `active_windows` (`[{start, end}]`, `HH:MM` in the route timezone), `active_weekdays` (`1` = Mon … `7` = Sun), `plugin_order` (optional ordered array of up to 64 processor plugin IDs), and `plugins` (`{ "<plugin_id>": { ... } }`). |
+| `options_json` | `TEXT` | `NOT NULL DEFAULT '{}'` | JSON `RouteOptions`: `telegram_mode`, `link_preview`, `show_read_original` (default `true`; controls Telegram outbound `"Read original"` button / MediaMode link line), `locale` (route delivery language), `timezone` (optional per-route IANA timezone override inheriting `system_settings.timezone`), `active_windows` (`[{start, end}]`, `HH:MM` in the route timezone), `active_weekdays` (`1` = Mon … `7` = Sun), `plugin_order` (optional ordered array of up to 64 processor plugin IDs), and `plugins` (`{ "<plugin_id>": { ... } }`). |
 | `enabled` | `INTEGER` | `NOT NULL DEFAULT 1` | `1` when active, `0` when disabled. |
 | `created_at` | `INTEGER` | `NOT NULL DEFAULT (unixepoch())` | Creation timestamp. |
 | `updated_at` | `INTEGER` | `NOT NULL DEFAULT (unixepoch())` | Last modification timestamp. |
@@ -178,14 +178,14 @@ Tracks every `Entry × Route` delivery lifecycle.
 | `channel_id` | `INTEGER` | `NOT NULL` | Foreign key to parent `channels(id) ON DELETE CASCADE` (retained for account/group rolling quota aggregation). |
 | `destination_id` | `INTEGER` | `REFERENCES channel_destinations(id) ON DELETE CASCADE` | Target delivery destination ID. |
 | `entry_id` | `INTEGER` | `NOT NULL` | Foreign key to `entries(id) ON DELETE CASCADE`. |
-| `status` | `TEXT` | `NOT NULL DEFAULT 'queued'` | `'queued'` (pending), `'delivering'` (leased), `'delivered'`, `'retrying'` (failed/backoff), `'deferred'`, or `'dead_letter'`. |
+| `status` | `TEXT` | `NOT NULL DEFAULT 'queued'` | `'queued'` (pending), `'delivering'` (leased), `'delivered'`, `'retrying'` (failed/backoff), `'deferred'`, `'dead_letter'`, or `'ignored'` (added in `0005_dead_letter_management.sql`; archives resolved failures, clears red dead-letter alerts, and releases payload GC). |
 | `lease_until` | `INTEGER` | `NULL` | Worker lease expiration timestamp while `status = 'delivering'`. |
 | `checkpoint_json` | `TEXT` | `NULL` | Serialized `DeliveryCheckpoint` (`smtp { message_id, sent_recipients }` / `telegram` / `notion`). |
 | `attempt_count` | `INTEGER` | `NOT NULL DEFAULT 0` | Number of delivery attempts consumed (`dead_letter` at `6`). |
 | `next_attempt_at` | `INTEGER` | `NOT NULL DEFAULT (unixepoch())` | Earliest timestamp when the task may be claimed. |
 | `last_status_code` | `INTEGER` | `NULL` | Downstream HTTP or SMTP status code from the last attempt. |
 | `diagnostic_log` | `TEXT` | `NULL` | Diagnostic message or error reason from the last attempt (recipient email addresses are masked to prevent plaintext PII leakage). |
-| `completed_at` | `INTEGER` | `NULL` | Completion timestamp when `status` reaches `'delivered'` or `'dead_letter'`. |
+| `completed_at` | `INTEGER` | `NULL` | Completion timestamp when `status` reaches `'delivered'`, `'dead_letter'`, or `'ignored'`. |
 | `created_at` | `INTEGER` | `NOT NULL DEFAULT (unixepoch())` | Task creation timestamp. |
 
 **Indexes:**

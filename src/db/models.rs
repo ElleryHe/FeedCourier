@@ -192,6 +192,7 @@ pub enum DeliveryTaskStatus {
     Retrying,
     Deferred,
     DeadLetter,
+    Ignored,
 }
 
 impl DeliveryTaskStatus {
@@ -203,14 +204,19 @@ impl DeliveryTaskStatus {
             Self::Retrying => "retrying",
             Self::Deferred => "deferred",
             Self::DeadLetter => "dead_letter",
+            Self::Ignored => "ignored",
         }
     }
 
-    /// Returns `true` if the task is still active/in-flight and must prevent entry payload GC.
+    /// Returns `true` if the task is still active/unresolved and must prevent entry payload GC.
+    ///
+    /// Unresolved `dead_letter` tasks block payload GC so operators can always inspect RSS
+    /// metadata and requeue them later; once delivered, ignored, or deleted, normal retention GC
+    /// reclaims the heavy payload automatically.
     pub const fn blocks_payload_gc(self) -> bool {
         matches!(
             self,
-            Self::Queued | Self::Delivering | Self::Retrying | Self::Deferred
+            Self::Queued | Self::Delivering | Self::Retrying | Self::Deferred | Self::DeadLetter
         )
     }
 }
@@ -232,6 +238,7 @@ impl FromStr for DeliveryTaskStatus {
             "retrying" => Ok(Self::Retrying),
             "deferred" => Ok(Self::Deferred),
             "dead_letter" => Ok(Self::DeadLetter),
+            "ignored" => Ok(Self::Ignored),
             other => Err(AppError::Validation(format!(
                 "invalid delivery task status '{other}'"
             ))),
@@ -366,6 +373,9 @@ pub struct MediaAttachment {
     pub length_bytes: Option<u64>,
     #[serde(default)]
     pub caption: Option<String>,
+    /// Optional poster/thumbnail image URL (e.g. from `<video poster="...">` or `<media:thumbnail>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_url: Option<String>,
 }
 
 /// Media category extracted from `<enclosure>`, `media:content`, or inline HTML tags.
@@ -661,6 +671,39 @@ pub struct DeliveryTaskDetail {
     pub created_at: i64,
 }
 
+/// Full RSS entry + feed metadata joined for a specific delivery task so operators and MCP tools
+/// can inspect failed/dead-letter items in detail and troubleshoot or handle them manually.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TaskEntryInspection {
+    pub task_id: i64,
+    pub task_status: DeliveryTaskStatus,
+    pub entry_id: i64,
+    pub feed_id: i64,
+    pub feed_title: String,
+    pub feed_url: String,
+    pub feed_site_url: Option<String>,
+    pub fingerprint_sha256: String,
+    pub published_at: Option<i64>,
+    pub discovered_at: i64,
+    pub payload_purged_at: Option<i64>,
+    pub title: Option<String>,
+    pub canonical_url: Option<String>,
+    pub author: Option<String>,
+    pub summary_text: Option<String>,
+    pub first_sentence: Option<String>,
+    pub content_html: Option<String>,
+    pub media_json: Option<String>,
+}
+
+impl TaskEntryInspection {
+    pub fn media(&self) -> Vec<MediaAttachment> {
+        self.media_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default()
+    }
+}
+
 /// Rolling hourly and daily delivery counters for quota enforcement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaUsage {
@@ -695,6 +738,8 @@ pub struct OverviewSnapshot {
     pub tasks_retrying: i64,
     pub tasks_deferred: i64,
     pub tasks_dead_letter: i64,
+    #[serde(default)]
+    pub tasks_ignored: i64,
     pub tasks_delivered: i64,
 }
 

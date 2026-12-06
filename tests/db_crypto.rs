@@ -256,6 +256,7 @@ async fn idempotent_entries_routes_atomic_lease_takeover_and_quotas() {
             kind: MediaAttachmentKind::Image,
             length_bytes: Some(4096),
             caption: None,
+            poster_url: None,
         }],
     };
 
@@ -650,6 +651,7 @@ async fn not_exists_payload_gc_covers_delivered_unrouted_deleted_routes_and_prot
             kind: MediaAttachmentKind::Image,
             length_bytes: None,
             caption: None,
+            poster_url: None,
         }],
     };
 
@@ -1477,6 +1479,192 @@ async fn r2_06_pre_v3_ddl_backup_skips_stale_sidecar_filenames_and_leaves_clean_
         assert_eq!(v3_count, 0);
         b_pool.close().await;
     }
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn dead_letter_blocks_payload_gc_until_ignored_or_deleted_and_exposes_rss_metadata() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = Database::connect(&tmp.path().join("dl.db"), 4)
+        .await
+        .expect("connect");
+
+    let feed = db
+        .create_feed(&NewFeed {
+            url: "https://bsky.example.com/rss".to_string(),
+            title: "Bluesky Feed".to_string(),
+            site_url: Some("https://bsky.example.com".to_string()),
+            favicon_url: None,
+            tags: vec![],
+            poll_interval_secs: 900,
+            fetch_full_content: false,
+            use_proxy: false,
+            silent_init: false,
+            next_poll_at: None,
+        })
+        .await
+        .unwrap();
+
+    let key = MasterKey::generate();
+    let cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "123:dl_test".to_string(),
+        api_base_url: None,
+    });
+    let ch = db
+        .create_channel(&NewChannel {
+            name: "TG".to_string(),
+            kind: ChannelKind::Telegram,
+            encrypted_config: key.encrypt_json(&cfg).unwrap(),
+            credential_group_key: cfg.credential_group_key(),
+            capabilities_json: "{}".to_string(),
+            min_interval_secs: 0,
+            jitter_max_secs: 0,
+            hourly_quota: None,
+            daily_quota: None,
+            use_proxy: false,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let dest = db
+        .create_destination(&NewDestination {
+            channel_id: ch.id,
+            name: "Chat".to_string(),
+            encrypted_config: key
+                .encrypt_json(&DestinationConfig::Telegram(TelegramDestinationConfig {
+                    chat_id: "12345".to_string(),
+                    message_thread_id: None,
+                }))
+                .unwrap(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let route = db
+        .create_route(&NewRoute {
+            name: "R".to_string(),
+            feed_ids: vec![feed.id],
+            match_tags: vec![],
+            channel_id: ch.id,
+            destination_id: dest.id,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            include_regex: None,
+            exclude_regex: None,
+            options: RouteOptions::default(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    let now = 2_000_000_000i64;
+    let retention_secs = 3600i64;
+    let old_ts = now - 10_000;
+
+    let make_entry = |slug: &str| NewEntry {
+        feed_id: feed.id,
+        fingerprint_sha256: sha256_hex(slug.as_bytes()),
+        published_at: Some(old_ts - 60),
+        discovered_at: old_ts,
+        title: Some(format!("Title {slug}")),
+        canonical_url: Some(format!("https://bsky.example.com/post/{slug}")),
+        author: Some("Arif Hasan".to_string()),
+        content_html: Some(format!("<p>Body {slug}</p>")),
+        first_sentence: Some(format!("Body {slug}")),
+        summary_text: Some(format!("Summary {slug}")),
+        media: vec![MediaAttachment {
+            url: format!("https://video.example.com/{slug}/playlist.m3u8"),
+            mime_type: Some("application/x-mpegURL".to_string()),
+            kind: MediaAttachmentKind::Video,
+            length_bytes: None,
+            caption: None,
+            poster_url: Some(format!("https://video.example.com/{slug}/thumb.jpg")),
+        }],
+    };
+
+    let EntryInsertOutcome::Inserted(e1) =
+        db.insert_entry_if_new(&make_entry("dl-1")).await.unwrap()
+    else {
+        panic!("expected e1 insert");
+    };
+    let EntryInsertOutcome::Inserted(e2) =
+        db.insert_entry_if_new(&make_entry("dl-2")).await.unwrap()
+    else {
+        panic!("expected e2 insert");
+    };
+
+    let t1 = db
+        .enqueue_delivery_task(route.id, ch.id, dest.id, e1.id, old_ts)
+        .await
+        .unwrap()
+        .unwrap();
+    let t2 = db
+        .enqueue_delivery_task(route.id, ch.id, dest.id, e2.id, old_ts)
+        .await
+        .unwrap()
+        .unwrap();
+
+    db.mark_task_dead_letter(t1.id, old_ts + 10, Some(400), None, "permanent fail 1")
+        .await
+        .unwrap();
+    db.mark_task_dead_letter(t2.id, old_ts + 10, Some(400), None, "permanent fail 2")
+        .await
+        .unwrap();
+
+    // Unresolved dead_letter tasks MUST protect entry payloads from GC past retention_secs.
+    let purged_while_dead = db
+        .purge_expired_entry_payloads(now, retention_secs)
+        .await
+        .unwrap();
+    assert_eq!(
+        purged_while_dead, 0,
+        "unresolved dead_letter tasks must block entry payload GC"
+    );
+
+    // Inspect RSS metadata via get_task_entry_inspection.
+    let insp = db
+        .get_task_entry_inspection(t1.id)
+        .await
+        .unwrap()
+        .expect("task entry inspection");
+    assert_eq!(insp.title.as_deref(), Some("Title dl-1"));
+    assert_eq!(insp.author.as_deref(), Some("Arif Hasan"));
+    assert_eq!(insp.feed_url, "https://bsky.example.com/rss");
+    assert_eq!(insp.media().len(), 1);
+    assert_eq!(
+        insp.media()[0].poster_url.as_deref(),
+        Some("https://video.example.com/dl-1/thumb.jpg")
+    );
+
+    // Ignore t1 -> status becomes Ignored, overview tracks it separately from dead_letter, and GC now reclaims e1!
+    let ignored = db.ignore_tasks_by_ids(&[t1.id], now).await.unwrap();
+    assert_eq!(ignored, 1);
+    let snap = db.get_overview_snapshot().await.unwrap();
+    assert_eq!(snap.tasks_dead_letter, 1);
+    assert_eq!(snap.tasks_ignored, 1);
+
+    let purged_after_ignore = db
+        .purge_expired_entry_payloads(now + 10, retention_secs)
+        .await
+        .unwrap();
+    assert_eq!(purged_after_ignore, 1);
+    assert!(db.get_entry(e1.id).await.unwrap().unwrap().is_purged());
+    assert!(!db.get_entry(e2.id).await.unwrap().unwrap().is_purged());
+
+    // Delete t2 -> task row removed, GC now reclaims e2, and re-ingesting dl-2 still hits permanent fingerprint!
+    let deleted = db.delete_tasks_by_ids(&[t2.id]).await.unwrap();
+    assert_eq!(deleted, 1);
+    assert!(db.get_delivery_task(t2.id).await.unwrap().is_none());
+    let purged_after_delete = db
+        .purge_expired_entry_payloads(now + 20, retention_secs)
+        .await
+        .unwrap();
+    assert_eq!(purged_after_delete, 1);
+    assert!(matches!(
+        db.insert_entry_if_new(&make_entry("dl-2")).await.unwrap(),
+        EntryInsertOutcome::Duplicate { existing_id } if existing_id == e2.id
+    ));
 
     db.close().await;
 }

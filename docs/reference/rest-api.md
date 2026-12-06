@@ -30,7 +30,7 @@ Liveness probe and AGPLv3 compliance metadata endpoint.
   ```json
   {
     "name": "FeedCourier",
-    "version": "0.3.1",
+    "version": "0.3.3",
     "license": "AGPL-3.0",
     "repo_url": "https://github.com/ElleryHe/FeedCourier",
     "status": "ok"
@@ -98,6 +98,7 @@ Returns aggregated counts across feeds, entries, outbox tasks, and active channe
       "retrying": 0,
       "deferred": 0,
       "dead_letter": 0,
+      "ignored": 0,
       "delivered": 1420
     },
     "active_cooldowns": []
@@ -142,6 +143,7 @@ Delivers a single feed entry to a trusted destination for testing. It is **state
     "options": {
       "telegram_mode": "rich_message",
       "link_preview": true,
+      "show_read_original": true,
       "locale": "en",
       "timezone": "Asia/Shanghai",
       "plugins": {
@@ -244,8 +246,11 @@ Secret fields declared in the plugin manifest's `account_schema` / `destination_
 | `POST /api/v1/routes` | Returns **`201 Created`**. Create a delivery route (`CreateRouteRequest`) binding `feed_ids` / `match_tags` and content filters to a trusted `destination_id` (primary; legacy `channel_id` fallback accepted only when that account owns exactly 1 destination), with route `options` (below). |
 | `PATCH /api/v1/routes/{id}` | Update a delivery route (`UpdateRouteRequest`), including `destination_id` (or single-destination `channel_id`) and `options`. Changing the target destination atomically repoints pending `queued`/`deferred`/`retrying` tasks (clearing `checkpoint_json` and resetting `attempt_count = 0`; active `delivering` tasks are untouched). Changing `active_windows`, `active_weekdays`, or `timezone` resets `next_attempt_at = now` on `queued`/`deferred` tasks and wakes the outbox immediately. |
 | `DELETE /api/v1/routes/{id}` | Delete a delivery route. |
-| `GET /api/v1/tasks` | List outbox tasks (`DeliveryTaskDto[]`, including `destination_id`, `destination_name`, and `has_warnings: bool` indicating whether a `delivered` task recorded non-fatal warnings; `?status=dead_letter&limit=50`, accepts `queued`, `delivering`, `retrying`, `deferred`, `dead_letter`, `delivered`, or `all`). |
-| `POST /api/v1/tasks/retry` | Requeue specific tasks (`{"task_ids": [1, 2]}`) or all dead-letter tasks (`{"all_dead_letter": true}`) and wake the outbox dispatcher. |
+| `GET /api/v1/tasks` | List outbox tasks (`DeliveryTaskDto[]`, including `destination_id`, `destination_name`, and `has_warnings: bool` indicating whether a `delivered` task recorded non-fatal warnings; `?status=dead_letter&limit=50`, accepts `queued`, `delivering`, `retrying`, `deferred`, `dead_letter`, `ignored`, `delivered`, or omit for all). |
+| `GET /api/v1/tasks/{id}/entry` | Inspect the underlying RSS entry & feed metadata (`TaskEntryInspectorDto`: `task_id`, `task_status`, `entry_id`, `feed_id`, `feed_title`, `feed_url`, `feed_site_url`, `fingerprint_sha256`, `published_at`, `discovered_at`, `payload_purged`, `payload_purged_at`, `title`, `canonical_url`, `author`, `summary_text`, `first_sentence`, `content_html`, `media`) for troubleshooting failed/dead-letter deliveries. |
+| `POST /api/v1/tasks/retry` | Requeue specific tasks (`{"task_ids": [1, 2]}` — supports `dead_letter`, `retrying`, `deferred`, or `ignored` tasks whose payloads remain retained) or all dead-letter tasks (`{"all_dead_letter": true}`) and wake the outbox dispatcher (`{"requeued_count": N}`). |
+| `POST /api/v1/tasks/ignore` | Mark specific failed tasks (`{"task_ids": [1, 2]}`) or all dead-letter tasks (`{"all_dead_letter": true}`) as `ignored` (`{"ignored_count": N}`), archiving history, clearing red dead-letter alerts, and releasing entry payload GC. |
+| `POST /api/v1/tasks/delete` | Permanently delete specific failed/dead-letter/ignored tasks (`{"task_ids": [1, 2]}`) or all dead-letter tasks (`{"all_dead_letter": true, "include_ignored"?: false}`) (`{"deleted_count": N}`). Preserves permanent `entries.fingerprint_sha256` deduplication so re-polling never re-enqueues deleted items. |
 | `GET /api/v1/tasks/queue` | Global outbox state: `{ "paused": false, "resume_at": null }`. A pause that has already auto-resumed is reported as `paused: false`. |
 | `PUT /api/v1/tasks/queue` | Body `{ "action": "pause", "resume_in_secs"?: 3600, "resume_at"?: "2026-01-01T08:00:00Z" }` or `{ "action": "resume" }`. Returns the same shape as `GET`. While paused, feeds are still polled and tasks accumulate; on resume all due tasks across feeds are delivered oldest-first by `COALESCE(published_at, discovered_at)`. |
 
@@ -258,6 +263,7 @@ Secret fields declared in the plugin manifest's `account_schema` / `destination_
 {
   "telegram_mode": "rich_message",
   "link_preview": true,
+  "show_read_original": true,
   "locale": "en",
   "timezone": "America/New_York",
   "active_windows": [{ "start": "22:00", "end": "06:00" }],
@@ -275,6 +281,7 @@ Secret fields declared in the plugin manifest's `account_schema` / `destination_
 | :--- | :--- |
 | `telegram_mode` | `"rich_message"` (default), `"compact_card"`, or `"media_mode"`. |
 | `link_preview` | Telegram link preview toggle. |
+| `show_read_original` | Telegram toggle (`true` by default). Set to `false` to hide the outbound `"Read original"` / `"阅读原文"` inline button in `rich_message` & `compact_card` and the trailing `Link` / `链接` line in `media_mode` (keeping titles clean plain foreground text). |
 | `locale` | Delivery language of this route (`"en"` or `"zh-CN"`). The WebUI pre-fills the current interface language; routes without it inherit the legacy `settings.locale`. |
 | `timezone` | Optional per-route IANA timezone override (e.g., `"Asia/Shanghai"`, `"America/New_York"`; omit or pass `""` to inherit `settings.timezone`). Governs `active_windows` / `active_weekdays`, SMTP email article timestamps, and Telegram rich-message `<footer>` timestamps (`YYYY-MM-DD HH:MM (UTC±HH:MM)`). |
 | `active_windows` | Daily delivery windows (`HH:MM`) in the **route timezone** (inheriting system timezone), evaluated with DST-safe boundaries. `end` earlier than `start` wraps midnight; only `00:00`–`00:00` (or an empty list `[]`) means all day—any other `start == end` window returns **`400 Bad Request`**. |

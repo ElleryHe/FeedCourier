@@ -1056,6 +1056,7 @@ async fn hourly_quota_and_pacing_defer_without_burning_attempt_count() {
                     kind: MediaAttachmentKind::Image,
                     length_bytes: None,
                     caption: None,
+                    poster_url: None,
                 }],
             })
             .await
@@ -3626,4 +3627,199 @@ async fn v031_outbox_reclaim_orphaned_deliveries_and_cancellable_drain() {
         DeliveryTaskStatus::Queued,
         "task #3 must remain queued after cancellation"
     );
+}
+
+#[tokio::test]
+async fn api_dead_letter_ignore_delete_and_entry_inspector_endpoints() {
+    let h = TestHarness::new().await;
+    let cookie = h.setup_admin_and_cookie().await;
+    let now = now_unix();
+
+    let feed =
+        h.db.create_feed(&NewFeed {
+            url: "https://api-dl.example.com/feed.xml".to_string(),
+            title: "API Dead-Letter Feed".to_string(),
+            site_url: Some("https://api-dl.example.com".to_string()),
+            favicon_url: None,
+            tags: vec![],
+            poll_interval_secs: 1800,
+            fetch_full_content: false,
+            use_proxy: false,
+            silent_init: false,
+            next_poll_at: None,
+        })
+        .await
+        .unwrap();
+    let cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "123:api_dl".to_string(),
+        api_base_url: None,
+    });
+    let ch =
+        h.db.create_channel(&NewChannel {
+            name: "TG".to_string(),
+            kind: ChannelKind::Telegram,
+            encrypted_config: h.master_key.encrypt_json(&cfg).unwrap(),
+            credential_group_key: cfg.credential_group_key(),
+            capabilities_json: "{}".to_string(),
+            min_interval_secs: 0,
+            jitter_max_secs: 0,
+            hourly_quota: None,
+            daily_quota: None,
+            use_proxy: false,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let dest =
+        h.db.create_destination(&NewDestination {
+            channel_id: ch.id,
+            name: "Main Chat".to_string(),
+            encrypted_config: h
+                .master_key
+                .encrypt_json(&DestinationConfig::Telegram(TelegramDestinationConfig {
+                    chat_id: "-1001".to_string(),
+                    message_thread_id: None,
+                }))
+                .unwrap(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let route =
+        h.db.create_route(&NewRoute {
+            name: "Route A".to_string(),
+            feed_ids: vec![feed.id],
+            match_tags: vec![],
+            channel_id: ch.id,
+            destination_id: dest.id,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            include_regex: None,
+            exclude_regex: None,
+            options: RouteOptions::default(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    let mut task_ids = Vec::new();
+    for idx in 1..=3 {
+        let entry = match h
+            .db
+            .insert_entry_if_new(&NewEntry {
+                feed_id: feed.id,
+                fingerprint_sha256: sha256_hex(format!("api-dl-{idx}").as_bytes()),
+                published_at: Some(now - 120),
+                discovered_at: now - 60,
+                title: Some(format!("Dead Post #{idx}")),
+                canonical_url: Some(format!("https://api-dl.example.com/posts/{idx}")),
+                author: Some("Jane Doe".to_string()),
+                content_html: Some(format!("<p>Detailed HTML body #{idx}</p>")),
+                first_sentence: Some(format!("Detailed HTML body #{idx}")),
+                summary_text: Some(format!("Summary #{idx}")),
+                media: vec![MediaAttachment {
+                    url: format!("https://video.example.com/{idx}/playlist.m3u8"),
+                    mime_type: Some("application/x-mpegURL".to_string()),
+                    kind: MediaAttachmentKind::Video,
+                    length_bytes: None,
+                    caption: None,
+                    poster_url: Some(format!("https://video.example.com/{idx}/poster.jpg")),
+                }],
+            })
+            .await
+            .unwrap()
+        {
+            feedcourier::db::models::EntryInsertOutcome::Inserted(e) => *e,
+            _ => unreachable!(),
+        };
+        let t =
+            h.db.enqueue_delivery_task(route.id, ch.id, dest.id, entry.id, now)
+                .await
+                .unwrap()
+                .unwrap();
+        h.db.mark_task_dead_letter(t.id, now, Some(400), None, "simulated 400")
+            .await
+            .unwrap();
+        task_ids.push(t.id);
+    }
+
+    // 1. Inspect RSS entry metadata for task #1
+    let (st, _, raw) = h
+        .send(
+            Method::GET,
+            &format!("/api/v1/tasks/{}/entry", task_ids[0]),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    let insp = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK, "{insp}");
+    assert_eq!(insp["title"], "Dead Post #1");
+    assert_eq!(insp["author"], "Jane Doe");
+    assert_eq!(insp["feed_title"], "API Dead-Letter Feed");
+    assert_eq!(insp["feed_url"], "https://api-dl.example.com/feed.xml");
+    assert_eq!(insp["payload_purged"], false);
+    assert_eq!(
+        insp["media"][0]["poster_url"],
+        "https://video.example.com/1/poster.jpg"
+    );
+
+    // 2. Ignore task #1 by ID
+    let (st, _, raw) = h
+        .send(
+            Method::POST,
+            "/api/v1/tasks/ignore",
+            Some(&cookie),
+            Some(json!({ "task_ids": [task_ids[0]] })),
+        )
+        .await;
+    let ig = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK, "{ig}");
+    assert_eq!(ig["ignored_count"], 1);
+
+    let (st, _, raw) = h
+        .send(
+            Method::GET,
+            "/api/v1/tasks?status=ignored",
+            Some(&cookie),
+            None,
+        )
+        .await;
+    let ignored_list = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ignored_list.as_array().unwrap().len(), 1);
+    assert_eq!(ignored_list[0]["id"], task_ids[0]);
+
+    // 3. Delete remaining dead_letter tasks via `all_dead_letter: true` (keeping ignored task #1)
+    let (st, _, raw) = h
+        .send(
+            Method::POST,
+            "/api/v1/tasks/delete",
+            Some(&cookie),
+            Some(json!({ "all_dead_letter": true })),
+        )
+        .await;
+    let del1 = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK, "{del1}");
+    assert_eq!(del1["deleted_count"], 2);
+
+    // 4. Delete ignored task #1 via `include_ignored: true`
+    let (st, _, raw) = h
+        .send(
+            Method::POST,
+            "/api/v1/tasks/delete",
+            Some(&cookie),
+            Some(json!({ "all_dead_letter": true, "include_ignored": true })),
+        )
+        .await;
+    let del2 = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK, "{del2}");
+    assert_eq!(del2["deleted_count"], 1);
+
+    let (st, _, raw) = h
+        .send(Method::GET, "/api/v1/tasks", Some(&cookie), None)
+        .await;
+    let remaining = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK);
+    assert!(remaining.as_array().unwrap().is_empty());
 }

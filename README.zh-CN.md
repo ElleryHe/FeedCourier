@@ -23,10 +23,10 @@
 
 - **文章去重与定期清理** —— 在 SQLite 中长期保留文章 SHA-256 指纹以避免重复投递；已投递的 HTML 正文与媒体元数据在保留期（默认 24 小时）过后自动清理，防盗链媒体通过内存流式转发。
 - **进程内 JS 插件引擎（`boa_engine`）与一键插件市场** —— 纯 Rust 沙箱直接运行单文件 `plugin.js`，**零 sidecar 容器**；支持在 WebUI 插件市场经 SHA-256 校验后一键安装与更新官方 **`ntfy`** 与 **`Bark`** 推送通道（支持自定义 `.js` 上传、在线查看源码与 `allowed_hosts` 域名白名单隔离），并与内置 **链接替换 (YOURLS)** 处理插件共同基于 [`ElleryHe/FeedCourier-Plugins`](https://github.com/ElleryHe/FeedCourier-Plugins) 生态运行。
-- **双层投递通道与 SMTP 合规（SMTP / Telegram / Notion）** —— 采用**通道账号**挂载多个**目的地**的结构：**SMTP 邮件**（逐收件人发送、手动触发双重确认验证、RFC 8058 一键退订 `/u/{token}`、CAN-SPAM `sender_identity` 页脚、同步 5xx 硬退信保护、响应式防撑宽模板与 `Force-From`）、**Telegram**（基于 `telegram-rich 0.0.2` 的富文本排版与连图拼贴/幻灯片、摘要卡片与媒体模式，兼容 Local Bot API）以及 **Notion**（一键初始化含可选 `Short URL` 的 8 列标准表结构、`404` 自动写回 `data_source_id`、Markdown v2 转换与长文异步写入）。
+- **双层投递通道与 SMTP 合规（SMTP / Telegram / Notion）** —— 采用**通道账号**挂载多个**目的地**的结构：**SMTP 邮件**（逐收件人发送、手动触发双重确认验证、RFC 8058 一键退订 `/u/{token}`、CAN-SPAM `sender_identity` 页脚、同步 5xx 硬退信保护、响应式防撑宽模板与 `Force-From`）、**Telegram**（基于 `telegram-rich 0.0.2` 的富文本排版与连图拼贴/幻灯片、清爽直排摘要卡片、媒体模式、纯 Rust `.m3u8` HLS 视频无损重封装 Faststart MP4 与封面上传、路由级隐藏「阅读原文」按钮开关，兼容 Local Bot API）以及 **Notion**（一键初始化含可选 `Short URL` 的 8 列标准表结构、`404` 自动写回 `data_source_id`、Markdown v2 转换与长文异步写入）。
 - **发送速率控制、路由级时区与断点恢复** —— 每篇文章与路由独立入队（`1 Task = 1 Entry × 1 Route`），同一账号下的所有目的地自动共享最小间隔、逐条独立随机抖动、小时/日配额与 `429` 冷却，进程重启后支持任务租约回收与进度恢复。每条路由支持独立投递语言、IANA 时区覆盖、星期限制与插件绑定；全局队列支持暂停与定时恢复，历史积压与多源统一按时间顺序投递。
 - **连接层防 SSRF 与按源/按通道/按插件代理** —— 订阅源抓取、Telegram Bot API、插件出站调用与市场索引拉取均在建立连接前校验解析 IP 并逐跳检查 `30x` 重定向；支持 `SSRF_ALLOWLIST`、响应体积上限、按需 Readability 全文提取以及独立 HTTP / SOCKS5 代理开关。
-- **内置 Web 控制台与 `/mcp` 接口** —— 单一可执行文件内置 React 管理界面（含插件与市场、SMTP 收件人验证管理、订阅源标签筛选/排序记忆/分页、路由级联筛选与发件箱语义配色）与 Streamable HTTP `/mcp` 端点，支持 `readonly` / `admin` 令牌、凭据与目的地分级加密、用户名 + 密码及可选 TOTP 两步验证；MCP 提供 **10 个工具**（含零凭据 `list_plugins` 与脱敏目的地发现）。
+- **内置 Web 控制台与 `/mcp` 接口** —— 单一可执行文件内置 React 管理界面（含插件与市场、SMTP 收件人验证管理、订阅源标签筛选/排序记忆/分页、路由级联筛选、发件箱死信 RSS 条目元数据排查与忽略/删除管理及语义配色）与 Streamable HTTP `/mcp` 端点，支持 `readonly` / `admin` 令牌、凭据与目的地分级加密、用户名 + 密码及可选 TOTP 两步验证；MCP 提供 **12 个工具**（含零凭据 `list_plugins`、`get_task_entry`、`resolve_failed_deliveries` 与脱敏目的地发现）。
 
 ```mermaid
 flowchart LR
@@ -53,7 +53,7 @@ docker run -d \
   -v "$(pwd)/data:/data" \
   -e TZ=Asia/Shanghai \
   elleryhe/feedcourier:latest
-  # 或锁定精确版本：elleryhe/feedcourier:0.3.2
+  # 或锁定精确版本：elleryhe/feedcourier:0.3.3
 ```
 
 ### Docker Compose
@@ -61,7 +61,7 @@ docker run -d \
 ```yaml
 services:
   feedcourier:
-    image: elleryhe/feedcourier:latest # 或锁定版本 elleryhe/feedcourier:0.3.2
+    image: elleryhe/feedcourier:latest # 或锁定版本 elleryhe/feedcourier:0.3.3
     container_name: feedcourier
     restart: unless-stopped
     ports:

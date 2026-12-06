@@ -30,7 +30,7 @@ It is designed as a delivery service rather than a local feed reader: reading, s
 | **Storage** | SQLite (`WAL` mode) | Single-file persistent storage for configuration, feed state, content hashes, and delivery queues. |
 | **Feed & HTML Processing** | `feed-rs`, `dom_smoothie`, `ammonia` | RSS / Atom / JSON Feed parsing, Readability full-text extraction, and HTML sanitization. |
 | **Channel Adapters** | `lettre`, [`telegram-rich`](https://crates.io/crates/telegram-rich), Notion REST API | SMTP email delivery, Telegram message formatting and media upload, and Notion page synchronization. |
-| **MCP Server** | `rmcp` | Streamable HTTP `/mcp` server providing 9 structured tools with `readonly` and `admin` scopes. |
+| **MCP Server** | `rmcp` | Streamable HTTP `/mcp` server providing 12 structured tools with `readonly` and `admin` scopes. |
 | **Frontend** | React 19, TypeScript, Tailwind CSS v4, Vite | Single-page web console embedded directly into the server binary. |
 
 ---

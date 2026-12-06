@@ -37,15 +37,15 @@ features:
     link: /channels/pacing-and-quotas
     linkText: Configure Pacing & Quotas
   - title: Telegram Delivery Modes
-    details: Connect one Bot account to multiple chats, groups, topics, or channels. Supports Rich Message (native footers, heading demotion, image collages/slideshows), Compact Card, and Media Mode per route, with in-memory anti-hotlink relay and Local Bot API fallback.
+    details: Connect one Bot account to multiple chats, groups, topics, or channels. Supports Rich Message (native footers, heading demotion, image collages/slideshows), Compact Card, and Media Mode per route, with pure-Rust .m3u8 HLS video remuxing, in-memory anti-hotlink relay, and Local Bot API fallback.
     link: /channels/telegram
     linkText: Set Up Telegram
   - title: Notion Database Sync
     details: Reuse one Notion Integration across multiple databases—initializing standard 8-column properties (including optional Short URL) or binding existing data sources with automatic 404 data_source_id writeback, Markdown v2 conversion, and asynchronous long-page creation.
     link: /channels/notion
     linkText: Set Up Notion
-  - title: Embedded Web Console & 10 MCP Tools
-    details: Ships a React web console and a Streamable HTTP /mcp endpoint (10 tools including secret-free list_plugins) in a single binary with ChaCha20-Poly1305 encrypted credentials, destination lock, TOTP 2FA, and connect-time DNS SSRF protection.
+  - title: Embedded Web Console & 12 MCP Tools
+    details: Ships a React web console and a Streamable HTTP /mcp endpoint (12 tools including secret-free list_plugins, get_task_entry, and resolve_failed_deliveries) in a single binary with ChaCha20-Poly1305 encrypted credentials, destination lock, TOTP 2FA, and connect-time DNS SSRF protection.
     link: /mcp/setup
     linkText: Connect MCP Clients
 ---

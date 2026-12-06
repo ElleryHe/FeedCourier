@@ -17,8 +17,8 @@ use crate::config::{LICENSE_SPDX, REPO_URL, VERSION};
 use crate::crypto::MasterKey;
 use crate::db::models::{
     AppLocale, Channel, ChannelDestination, DeliveryTaskDetail, DeliveryTaskStatus, Feed,
-    FeedHealthStatus, McpToken, McpTokenScope, OverviewSnapshot, Route, SmtpRecipientStatus,
-    SmtpRecipientSummary, unix_to_rfc3339,
+    FeedHealthStatus, McpToken, McpTokenScope, MediaAttachment, OverviewSnapshot, Route,
+    SmtpRecipientStatus, SmtpRecipientSummary, TaskEntryInspection, unix_to_rfc3339,
 };
 use crate::error::{AppError, AppResult};
 use crate::ingest::ContentFilterRules;
@@ -180,6 +180,8 @@ pub struct TaskStatusCounts {
     pub retrying: i64,
     pub deferred: i64,
     pub dead_letter: i64,
+    #[serde(default)]
+    pub ignored: i64,
     pub delivered: i64,
 }
 
@@ -221,6 +223,7 @@ impl OverviewResponse {
                 retrying: snap.tasks_retrying,
                 deferred: snap.tasks_deferred,
                 dead_letter: snap.tasks_dead_letter,
+                ignored: snap.tasks_ignored,
                 delivered: snap.tasks_delivered,
             },
             active_cooldowns,
@@ -360,6 +363,8 @@ pub struct DebugPushOptions {
     pub telegram_mode: Option<TelegramDeliveryMode>,
     #[serde(default)]
     pub link_preview: Option<bool>,
+    #[serde(default)]
+    pub show_read_original: Option<bool>,
     #[serde(default)]
     pub locale: Option<AppLocale>,
     #[serde(default)]
@@ -1184,6 +1189,86 @@ pub struct RetryTasksRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetryTasksResponse {
     pub requeued_count: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IgnoreTasksRequest {
+    #[serde(default)]
+    pub task_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub all_dead_letter: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IgnoreTasksResponse {
+    pub ignored_count: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeleteTasksRequest {
+    #[serde(default)]
+    pub task_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub all_dead_letter: Option<bool>,
+    #[serde(default)]
+    pub include_ignored: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteTasksResponse {
+    pub deleted_count: u64,
+}
+
+/// Detailed RSS entry + feed metadata returned by `GET /api/v1/tasks/{id}/entry`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskEntryInspectorDto {
+    pub task_id: i64,
+    pub task_status: DeliveryTaskStatus,
+    pub entry_id: i64,
+    pub feed_id: i64,
+    pub feed_title: String,
+    pub feed_url: String,
+    pub feed_site_url: Option<String>,
+    pub fingerprint_sha256: String,
+    pub published_at: Option<String>,
+    pub discovered_at: String,
+    pub payload_purged: bool,
+    pub payload_purged_at: Option<String>,
+    pub title: Option<String>,
+    pub canonical_url: Option<String>,
+    pub author: Option<String>,
+    pub summary_text: Option<String>,
+    pub first_sentence: Option<String>,
+    pub content_html: Option<String>,
+    pub media: Vec<MediaAttachment>,
+}
+
+impl TaskEntryInspectorDto {
+    pub fn from_row(row: TaskEntryInspection) -> Self {
+        let media = row.media();
+        let payload_purged = row.payload_purged_at.is_some();
+        Self {
+            task_id: row.task_id,
+            task_status: row.task_status,
+            entry_id: row.entry_id,
+            feed_id: row.feed_id,
+            feed_title: row.feed_title,
+            feed_url: row.feed_url,
+            feed_site_url: row.feed_site_url,
+            fingerprint_sha256: row.fingerprint_sha256,
+            published_at: row.published_at.map(unix_to_rfc3339),
+            discovered_at: unix_to_rfc3339(row.discovered_at),
+            payload_purged,
+            payload_purged_at: row.payload_purged_at.map(unix_to_rfc3339),
+            title: row.title,
+            canonical_url: row.canonical_url,
+            author: row.author,
+            summary_text: row.summary_text,
+            first_sentence: row.first_sentence,
+            content_html: row.content_html,
+            media,
+        }
+    }
 }
 
 /// Global outbox queue state (`GET`/`PUT /api/v1/tasks/queue`).

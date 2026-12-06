@@ -473,13 +473,20 @@ export function RoutesView() {
                         <Badge variant="default">{m.common.disabled}</Badge>
                       )}
                       {targetChannel?.kind === "telegram" && (
-                        <Badge variant="info">
-                          {telegramModeLabel(route.options.telegram_mode, m)}
-                          {route.options.telegram_mode === "compact_card" &&
-                            (route.options.link_preview === false
-                              ? m.routes.previewOff
-                              : m.routes.previewOn)}
-                        </Badge>
+                        <>
+                          <Badge variant="info">
+                            {telegramModeLabel(route.options.telegram_mode, m)}
+                            {route.options.telegram_mode === "compact_card" &&
+                              (route.options.link_preview === false
+                                ? m.routes.previewOff
+                                : m.routes.previewOn)}
+                          </Badge>
+                          {route.options.show_read_original === false && (
+                            <Badge variant="outline">
+                              {m.routes.readOriginalHiddenBadge}
+                            </Badge>
+                          )}
+                        </>
                       )}
                       <Badge variant="outline">
                         <Languages className="h-3 w-3" />
@@ -832,6 +839,9 @@ function RouteEditorModal({
   const [linkPreview, setLinkPreview] = useState<boolean>(
     route?.options.link_preview ?? true,
   );
+  const [showReadOriginal, setShowReadOriginal] = useState<boolean>(
+    route?.options.show_read_original ?? true,
+  );
   const [deliveryLocale, setDeliveryLocale] = useState<SystemLocale>(
     route ? (route.options.locale ?? legacyLocale ?? uiLocale) : uiLocale,
   );
@@ -1097,6 +1107,7 @@ function RouteEditorModal({
               telegram_mode: telegramMode,
               link_preview:
                 telegramMode === "compact_card" ? linkPreview : undefined,
+              show_read_original: showReadOriginal,
             }
           : {}),
         locale: deliveryLocale,
@@ -1427,17 +1438,26 @@ function RouteEditorModal({
               })}
             </div>
 
-            {telegramMode === "compact_card" && (
-              <div className="rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
-                <Switch
-                  id="tg-link-preview"
-                  checked={linkPreview}
-                  onCheckedChange={setLinkPreview}
-                  label={m.routes.editor.linkPreviewLabel}
-                  description={m.routes.editor.linkPreviewDesc}
-                />
-              </div>
-            )}
+            <div className="space-y-3 rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
+              <Switch
+                id="tg-show-read-original"
+                checked={showReadOriginal}
+                onCheckedChange={setShowReadOriginal}
+                label={m.routes.editor.showReadOriginalLabel}
+                description={m.routes.editor.showReadOriginalDesc}
+              />
+              {telegramMode === "compact_card" && (
+                <div className="border-t border-zinc-200/70 pt-3 dark:border-zinc-800">
+                  <Switch
+                    id="tg-link-preview"
+                    checked={linkPreview}
+                    onCheckedChange={setLinkPreview}
+                    label={m.routes.editor.linkPreviewLabel}
+                    description={m.routes.editor.linkPreviewDesc}
+                  />
+                </div>
+              )}
+            </div>
           </div>
         )}
 

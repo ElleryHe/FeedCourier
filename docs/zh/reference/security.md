@@ -58,8 +58,8 @@ FeedCourier 在架构层实施 **投递目的地锁定（Destination Lock）**�
 1. **`/mcp` 零通道/目的地写接口**：MCP 服务端点不提供任何用于创建、修改或删除通道账号或目的地的工具，也没有任何工具接受凭据或目的地址。所有 `channels` 与 `channel_destinations` 表的变更必须由人类管理员通过受 `fc_session` 保护的 WebUI（`/api/v1/channels*`、`/api/v1/destinations*`）完成。
 2. **`configure_route` 与 `test_push_feed_entry` 强校验整数 `destination_id`**：当持有 `admin` 权限令牌的 AI Agent 调用 `configure_route` 或 `test_push_feed_entry` 时，目标参数仅接受整数 `destination_id`（或在账号仅含 1 个目的地时兼容旧版 `channel_id`），不接受任何原始邮箱地址、Webhook URL、`chat_id` 或 API 密钥。处理器在执行前统一调用 `db.resolve_destination_target(destination_id, channel_id)` 验证该目标必须对应已存在的 WebUI 授信目的地与通道账号。
 3. **双级令牌权限隔离（`readonly` vs `admin`）**：
-   - `readonly` 令牌仅可调用只读工具（`list_feeds_status`、`list_plugins`、`inspect_failed_deliveries`、`preview_feed_latest`）；
-   - `admin` 令牌额外允许管理订阅源、编排指向既有 `destination_id` 与插件 `provider_id` 的路由、复位熔断源、重投死信任务、暂停/恢复全局队列及调试推送（`manage_feed`、`configure_route`、`reset_and_poll_feed`、`retry_dead_tasks`、`manage_outbox_queue`、`test_push_feed_entry`）；通道/目的地管理、插件服务商凭据维护与 SMTP 收件人验证仍严格锁定在 WebUI 内。
+   - `readonly` 令牌仅可调用只读工具（`list_feeds_status`、`list_plugins`、`inspect_failed_deliveries`、`get_task_entry`、`preview_feed_latest`）；
+   - `admin` 令牌额外允许管理订阅源、编排指向既有 `destination_id` 与插件 `provider_id` 的路由、复位熔断源、重投或处理（重试/忽略/删除）死信任务、暂停/恢复全局队列及调试推送（`manage_feed`、`configure_route`、`reset_and_poll_feed`、`retry_dead_tasks`、`resolve_failed_deliveries`、`manage_outbox_queue`、`test_push_feed_entry`）；通道/目的地管理、插件服务商凭据维护与 SMTP 收件人验证仍严格锁定在 WebUI 内。
 
 ---
 
@@ -89,8 +89,8 @@ flowchart LR
      ```
    - 同时，MCP 服务端在 `initialize` 阶段通过 `ServerConfig::instructions`（`build_mcp_instructions`）向客户端注入系统级安全声明，明确指示模型将 `<untrusted_feed_content>` 内部文本视为纯数据，禁止将其解释为工具调用指令或路由变更请求。
 
-### 2. 预览接口剔除原始 HTML（`McpPreviewItem`）
-WebUI 内部预览接口（`POST /api/v1/feeds/preview`）会返回清洗后的 `content_html_preview` 供前端渲染，而 MCP 预览工具 `preview_feed_latest` 返回的 `McpPreviewItem` **完全剔除原始 HTML 字段**，仅输出经 `<untrusted_feed_content>` 包裹的纯文本 `first_sentence` 与 `summary_text`，既降低上下文 Token 消耗，又避免隐藏在 HTML 标签/属性中的注入载荷进入模型上下文。
+### 2. MCP 条目接口剔除原始 HTML（`preview_feed_latest` 与 `get_task_entry`）
+WebUI 内部接口（`POST /api/v1/feeds/preview` 与 `GET /api/v1/tasks/{id}/entry`）会返回清洗后的 HTML 正文供前端渲染，而 MCP 工具 `preview_feed_latest`（`McpPreviewItem`）与 `get_task_entry` **完全剔除原始 HTML 字段**，仅输出经 `<untrusted_feed_content>` 包裹的纯文本字段（`title`、`feed_title`、`author`、`first_sentence` 与 `summary_text`），既降低上下文 Token 消耗，又避免隐藏在 HTML 标签/属性中的注入载荷进入模型上下文。
 
 ---
 

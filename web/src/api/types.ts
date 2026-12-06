@@ -1,5 +1,5 @@
 /**
- * Canonical REST API Contract (`/api/v1`) for FeedCourier v0.3.1.
+ * Canonical REST API Contract (`/api/v1`) for FeedCourier v0.3.3.
  *
  * Aligned 1-to-1 with `src/channels/mod.rs`, `src/api/dto.rs`, `src/plugins/mod.rs`,
  * and `src/db/models.rs`:
@@ -49,7 +49,7 @@ export interface ActionAckResponse {
 
 export const DEFAULT_REPO_URL = "https://github.com/ElleryHe/FeedCourier";
 export const DEFAULT_LICENSE = "AGPL-3.0";
-export const DEFAULT_VERSION = "0.3.2";
+export const DEFAULT_VERSION = "0.3.3";
 
 /** `GET /api/v1/auth/status` */
 export interface AuthStatusResponse {
@@ -57,7 +57,7 @@ export interface AuthStatusResponse {
   setup_required: boolean;
   /** True when the current HttpOnly session cookie is valid. */
   authenticated: boolean;
-  /** Build version (e.g. `"0.3.2"`). */
+  /** Build version (e.g. `"0.3.3"`). */
   version: string;
   /** Source repository URL (AGPLv3 Section 13 compliance). */
   repo_url: string;
@@ -163,7 +163,8 @@ export type TaskStatus =
   | "delivered"
   | "retrying"
   | "deferred"
-  | "dead_letter";
+  | "dead_letter"
+  | "ignored";
 
 export interface FeedHealthCounts {
   active: number;
@@ -185,6 +186,7 @@ export interface TaskStatusCounts {
   retrying: number;
   deferred: number;
   dead_letter: number;
+  ignored?: number;
   delivered: number;
 }
 
@@ -319,6 +321,7 @@ export interface ClearFeedCacheResponse {
 export interface DebugPushOptions {
   telegram_mode?: TelegramDeliveryMode;
   link_preview?: boolean;
+  show_read_original?: boolean;
   locale?: SystemLocale;
   timezone?: string | null;
   plugins?: Record<string, Record<string, unknown> | null>;
@@ -820,6 +823,8 @@ export interface RouteOptions {
   telegram_mode?: TelegramDeliveryMode;
   /** Toggle `LinkPreviewOptions` when `telegram_mode === "compact_card"` (default: `true`). */
   link_preview?: boolean;
+  /** Toggle Telegram "Read original" button (Rich/Compact) or trailing Link line (Media). Defaults to `true`. */
+  show_read_original?: boolean;
   /** Delivery language of this route. Legacy routes inherit `settings.locale`. */
   locale?: SystemLocale;
   /** Optional per-route IANA timezone; `null`/omitted inherits the system timezone. */
@@ -960,6 +965,60 @@ export interface RetryTasksRequest {
 
 export interface RetryTasksResponse {
   requeued_count: number;
+}
+
+/** Media attachment extracted for an RSS/Atom/JSON Feed entry. */
+export interface MediaAttachmentDto {
+  url: string;
+  mime_type: string | null;
+  kind: "image" | "video" | "audio" | "document";
+  length_bytes: number | null;
+  caption: string | null;
+  poster_url?: string | null;
+}
+
+/** `GET /api/v1/tasks/:id/entry` */
+export interface TaskEntryInspectorDto {
+  task_id: number;
+  task_status: TaskStatus;
+  entry_id: number;
+  feed_id: number;
+  feed_title: string;
+  feed_url: string;
+  feed_site_url: string | null;
+  fingerprint_sha256: string;
+  published_at: string | null;
+  discovered_at: string;
+  payload_purged: boolean;
+  payload_purged_at: string | null;
+  title: string | null;
+  canonical_url: string | null;
+  author: string | null;
+  summary_text: string | null;
+  first_sentence: string | null;
+  content_html: string | null;
+  media: MediaAttachmentDto[];
+}
+
+/** `POST /api/v1/tasks/ignore` */
+export interface IgnoreTasksRequest {
+  task_ids?: number[];
+  all_dead_letter?: boolean;
+}
+
+export interface IgnoreTasksResponse {
+  ignored_count: number;
+}
+
+/** `POST /api/v1/tasks/delete` */
+export interface DeleteTasksRequest {
+  task_ids?: number[];
+  all_dead_letter?: boolean;
+  include_ignored?: boolean;
+}
+
+export interface DeleteTasksResponse {
+  deleted_count: number;
 }
 
 /** `GET/PUT /api/v1/tasks/queue` */

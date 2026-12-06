@@ -104,6 +104,7 @@ export const en = {
       deferred: "Deferred",
       quotaDeferred: "Quota Deferred",
       dead_letter: "Dead Letter",
+      ignored: "Ignored",
       delivered: "Delivered",
       deliveredWarning: "Delivered (Partial)",
     },
@@ -723,6 +724,7 @@ export const en = {
     createFirst: "Create First Route",
     previewOn: " · Preview ON",
     previewOff: " · Preview OFF",
+    readOriginalHiddenBadge: 'No "Read original"',
     feedFallback: (id: number) => `Feed #${id}`,
     channelFallback: (id: number) => `Channel #${id}`,
     destinationFallback: (id: number) => `Destination #${id}`,
@@ -753,7 +755,7 @@ export const en = {
       compact_card: {
         label: "Compact Card",
         summary:
-          "Sends a concise message card with bold title, source tag, summary excerpt, and article link.",
+          "Sends a concise message card with bold title, structured summary, footer metadata, and an optional Read Original button.",
       },
       media_mode: {
         label: "Media Mode",
@@ -785,6 +787,9 @@ export const en = {
       linkPreviewLabel: "Enable Webpage Link Preview",
       linkPreviewDesc:
         "Allow Telegram to display a webpage preview card below the Compact Card message.",
+      showReadOriginalLabel: 'Show "Read original" button',
+      showReadOriginalDesc:
+        'Turn off to hide the bottom "Read original" button in Rich Message and Compact Card modes, and the trailing Link line in Media Mode.',
       filtersHeading: "Keyword & Regex Filters (Title + Cleaned Body)",
       includeKeywordsLabel: "Include Keywords (Match Any)",
       includeKeywordsPlaceholder: "Leave empty to allow all…",
@@ -1125,28 +1130,36 @@ export const en = {
   tasks: {
     title: "Outbox Queue & Dead-Letter Log",
     subtitle:
-      "Lease-based delivery queue, crash-recovery checkpoints, and failed task diagnostics.",
+      "Lease-based delivery queue, crash-recovery checkpoints, RSS entry inspector, and failed task diagnostics.",
+    selectedSummary: (count: number) => `${count} selected`,
     retrySelected: (count: number) => `Retry Selected (${count})`,
+    ignoreSelected: (count: number) => `Ignore Selected (${count})`,
+    deleteSelected: (count: number) => `Delete Selected (${count})`,
     retryAllDeadLetter: "Retry All Dead-Letter",
+    ignoreAllDeadLetter: "Ignore All Dead-Letter",
+    deleteAllDeadLetter: "Delete All Dead-Letter",
     loading: "Loading outbox tasks…",
     loadError: "Failed to load outbox tasks:",
     emptyTitle: "No delivery tasks in this view",
     emptyDesc:
       "When subscribed feeds publish new articles matching an active route, delivery tasks appear here.",
     colSelect: "Select",
+    selectAllAria: "Select all actionable tasks",
     colEntry: "Entry",
     colRouteChannel: "Route → Destination",
     colStatusTiming: "Status & Timing",
     colDiagnostics: "Diagnostics",
     colActions: "Actions",
     selectTaskAria: (id: number) => `Select task #${id}`,
+    ignoreAction: "Ignore task",
+    deleteAction: "Delete task",
     payloadPurged: (entryId: number) =>
       `Entry #${entryId} (payload cleaned up)`,
     leasePrefix: (rel: string) => `Lease ${rel}`,
     createdPrefix: (rel: string) => `Created: ${rel}`,
     donePrefix: (rel: string) => `Done: ${rel}`,
     nextPrefix: (rel: string) => `Next: ${rel}`,
-    inspectTitle: "Inspect checkpoint & diagnostic log",
+    inspectTitle: "Inspect RSS entry, checkpoint & diagnostic log",
     checkpoints: {
       smtp: "SMTP Msg-ID",
       smtpSent: (count: number) => `SMTP ${count} sent`,
@@ -1161,12 +1174,51 @@ export const en = {
     modal: {
       title: (id: number) => `Task #${id} Diagnostics`,
       requeueBtn: "Requeue Task",
+      requeuePurgedHint:
+        "Cached payload was purged by retention GC and can no longer be requeued.",
+      ignoreBtn: "Ignore",
+      deleteBtn: "Delete",
       status: "Status",
       attempts: "Attempts",
       lastStatusCode: "Last Status Code",
       leaseUntil: "Lease Until",
       nextAttempt: "Next Attempt",
       completedAt: "Completed At",
+      entryHeading: "RSS Entry Metadata",
+      entryIdBadge: (id: number) => `Entry #${id}`,
+      entryLoading: "Loading RSS entry metadata…",
+      entryLoadError: "Unable to load RSS entry metadata:",
+      entryPurgedNotice: (purgedAt: string | null) =>
+        purgedAt
+          ? `Cached article payload (title, summary, HTML, and media) was purged on ${purgedAt}. Feed metadata and the permanent SHA-256 fingerprint remain intact.`
+          : "Cached article payload (title, summary, HTML, and media) has been purged. Feed metadata and the permanent SHA-256 fingerprint remain intact.",
+      entryTitleLabel: "Title",
+      entryUntitled: "(No cached title)",
+      entryOriginalLink: "Original Link",
+      entryFeedLabel: "Feed Source",
+      entryFeedXmlUrl: "Feed XML URL",
+      entryAuthor: "Author",
+      entryPublishedAt: "Published",
+      entryDiscoveredAt: "Discovered",
+      entryFingerprint: "Fingerprint (SHA-256)",
+      entryCopyUrl: "Copy original URL",
+      entryCopyFeedUrl: "Copy feed XML URL",
+      entryCopyFingerprint: "Copy SHA-256 fingerprint",
+      entryCopyHtml: "Copy HTML",
+      entryMediaHeading: (count: number) => `Extracted Media (${count})`,
+      entryMediaKind: {
+        image: "Image",
+        video: "Video",
+        audio: "Audio",
+        document: "Document",
+      },
+      entryMediaPoster: "Poster",
+      entryContentHeading: "Content Preview",
+      entryTabSummary: "Summary",
+      entryTabHtml: "Raw Sanitized HTML",
+      entryNoSummary: "No summary text recorded.",
+      entryNoHtml: "No sanitized HTML body recorded.",
+      entryFirstSentenceLabel: "First sentence:",
       resumeCheckpoint: "Resume Checkpoint",
       noCheckpoint: "// No intermediate checkpoint recorded",
       diagnosticLog: "Downstream Diagnostic Log",
@@ -1176,10 +1228,36 @@ export const en = {
     confirmAllDesc:
       "Requeue every dead-letter task whose article payload is still cached?",
     confirmAllBtn: "Requeue All Dead-Letter",
+    confirmIgnoreAllTitle: "Ignore All Dead-Letter Tasks",
+    confirmIgnoreAllDesc:
+      "Mark every dead-letter task as Ignored? This clears dead-letter alerts while preserving task history; ignored tasks can still be retried before payload retention expires.",
+    confirmIgnoreAllBtn: "Ignore All Dead-Letter",
+    confirmDeleteSingleTitle: "Delete Delivery Task",
+    confirmDeleteSingleDesc: (id: number) =>
+      `Permanently delete delivery task #${id}? Permanent deduplication fingerprints are preserved, so this article will not be re-enqueued on future polls.`,
+    confirmDeleteSelectedTitle: "Delete Selected Tasks",
+    confirmDeleteSelectedDesc: (count: number) =>
+      `Permanently delete ${count} selected ${count === 1 ? "task" : "tasks"}? Permanent deduplication fingerprints are preserved, so these articles will not be re-enqueued on future polls.`,
+    confirmDeleteAllTitle: "Delete All Dead-Letter Tasks",
+    confirmDeleteAllDesc:
+      "Permanently delete all dead-letter tasks from the outbox history? Permanent deduplication fingerprints remain intact so deleted articles are never re-fetched.",
+    confirmDeleteAllIncludeIgnoredLabel: "Also delete ignored tasks",
+    confirmDeleteAllIncludeIgnoredDesc:
+      "Permanently remove tasks with status Ignored alongside dead-letter tasks.",
+    confirmDeleteBtn: "Delete Permanently",
     toastRequeuedTitle: "Tasks requeued",
     toastRequeuedDesc: (count: number) =>
       `Requeued ${count} ${count === 1 ? "task" : "tasks"} into the outbox queue.`,
     toastRetryFailed: "Retry failed",
+    toastIgnoredTitle: "Tasks ignored",
+    toastIgnoredDesc: (count: number) =>
+      `Marked ${count} ${count === 1 ? "task" : "tasks"} as ignored.`,
+    toastIgnoreFailed: "Ignore failed",
+    toastDeletedTitle: "Tasks deleted",
+    toastDeletedDesc: (count: number) =>
+      `Permanently deleted ${count} ${count === 1 ? "task" : "tasks"}.`,
+    toastDeleteFailed: "Delete failed",
+    toastCopied: "Copied to clipboard",
     scheduledPrefix: (rel: string) => `Scheduled ${rel}`,
     queue: {
       title: "Global delivery queue",

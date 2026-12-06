@@ -20,6 +20,8 @@ import type {
   CreateMcpTokenResponse,
   CreatePluginInstanceRequest,
   CreateRouteRequest,
+  DeleteTasksRequest,
+  DeleteTasksResponse,
   DeliveryTaskDto,
   FeedDto,
   FeedPreviewPushRequest,
@@ -27,6 +29,8 @@ import type {
   FeedPreviewRequest,
   FeedPreviewResponse,
   GcResponse,
+  IgnoreTasksRequest,
+  IgnoreTasksResponse,
   InstallMarketPluginRequest,
   JsPluginPreviewResponse,
   ListTasksParams,
@@ -53,6 +57,7 @@ import type {
   SendVerificationResponse,
   SmtpRecipientDto,
   SystemSettingsDto,
+  TaskEntryInspectorDto,
   TestChannelRequest,
   TestChannelResponse,
   TestDestinationRequest,
@@ -670,6 +675,20 @@ export const api = {
       request<QueueStateDto>("/tasks/queue", { method: "PUT", body: payload }),
     retry: (payload: RetryTasksRequest) =>
       request<RetryTasksResponse>("/tasks/retry", {
+        method: "POST",
+        body: payload,
+      }),
+    getEntry: (id: number) =>
+      request<TaskEntryInspectorDto>(`/tasks/${id}/entry`, {
+        method: "GET",
+      }),
+    ignore: (payload: IgnoreTasksRequest) =>
+      request<IgnoreTasksResponse>("/tasks/ignore", {
+        method: "POST",
+        body: payload,
+      }),
+    remove: (payload: DeleteTasksRequest) =>
+      request<DeleteTasksResponse>("/tasks/delete", {
         method: "POST",
         body: payload,
       }),

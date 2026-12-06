@@ -22,14 +22,15 @@ use crate::api::dto::{
     ChannelReferenceDto, ClearFeedCacheRequest, ClearFeedCacheResponse, ClearPluginCacheResponse,
     CreateChannelRequest, CreateDestinationRequest, CreateFeedRequest, CreateMcpTokenRequest,
     CreateMcpTokenResponse, CreatePluginInstanceRequest, CreateRouteRequest, DebugPushRequest,
-    DebugPushResponse, DeleteCascadeQuery, DeliveryTaskDto, FeedDto, FeedPreviewRequest,
-    GcResponse, InstallMarketPluginRequest, JsPluginPreviewResponse, ListTasksQuery,
+    DebugPushResponse, DeleteCascadeQuery, DeleteTasksRequest, DeleteTasksResponse,
+    DeliveryTaskDto, FeedDto, FeedPreviewRequest, GcResponse, IgnoreTasksRequest,
+    IgnoreTasksResponse, InstallMarketPluginRequest, JsPluginPreviewResponse, ListTasksQuery,
     MarketPluginItemDto, MarketPluginVersionDto, MarketQuery, MarketResponse, McpTokenDto,
     OpmlImportRequest, OpmlImportResponse, OverviewResponse, PluginConflictBody, PluginDto,
     PluginInstanceDto, PluginSourceResponse, PollFeedResponse, QueueStateDto,
     ReferencingConflictBody, RetryTasksRequest, RetryTasksResponse, RouteDto, RouteReferenceDto,
-    SendVerificationResponse, SmtpRecipientDto, SystemSettingsDto, TestChannelRequest,
-    TestChannelResponse, TestPluginInstanceResponse, UpdateChannelRequest,
+    SendVerificationResponse, SmtpRecipientDto, SystemSettingsDto, TaskEntryInspectorDto,
+    TestChannelRequest, TestChannelResponse, TestPluginInstanceResponse, UpdateChannelRequest,
     UpdateDestinationRequest, UpdateFeedRequest, UpdatePluginInstanceRequest, UpdatePluginRequest,
     UpdateQueueRequest, UpdateRouteRequest, UpdateSystemSettingsRequest, UploadJsPluginRequest,
     VerifyRecipientCodeRequest, normalize_channel_config_on_create,
@@ -336,6 +337,7 @@ pub async fn debug_push_feed(
     let mut options = RouteOptions {
         telegram_mode: req.options.telegram_mode.unwrap_or_default(),
         link_preview: req.options.link_preview.unwrap_or(true),
+        show_read_original: req.options.show_read_original.unwrap_or(true),
         locale: req.options.locale,
         timezone: req.options.timezone,
         plugins: req.options.plugins.unwrap_or_default(),
@@ -1890,6 +1892,63 @@ pub async fn retry_tasks(
     }
 
     Ok(Json(RetryTasksResponse { requeued_count }))
+}
+
+/// `GET /api/v1/tasks/{id}/entry`
+pub async fn get_task_entry(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<TaskEntryInspectorDto>> {
+    let row = state
+        .db()
+        .get_task_entry_inspection(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("delivery task {id} not found")))?;
+    Ok(Json(TaskEntryInspectorDto::from_row(row)))
+}
+
+/// `POST /api/v1/tasks/ignore`
+pub async fn ignore_tasks(
+    State(state): State<AppState>,
+    Json(req): Json<IgnoreTasksRequest>,
+) -> AppResult<Json<IgnoreTasksResponse>> {
+    let now = now_unix();
+    let ignored_count = if req.all_dead_letter.unwrap_or(false) {
+        state.db().ignore_all_dead_letter_tasks(now).await?
+    } else if let Some(ref ids) = req.task_ids
+        && !ids.is_empty()
+    {
+        state.db().ignore_tasks_by_ids(ids, now).await?
+    } else {
+        return Err(AppError::Validation(
+            "Specify non-empty 'task_ids' or set 'all_dead_letter: true'".to_string(),
+        ));
+    };
+
+    Ok(Json(IgnoreTasksResponse { ignored_count }))
+}
+
+/// `POST /api/v1/tasks/delete`
+pub async fn delete_tasks(
+    State(state): State<AppState>,
+    Json(req): Json<DeleteTasksRequest>,
+) -> AppResult<Json<DeleteTasksResponse>> {
+    let deleted_count = if req.all_dead_letter.unwrap_or(false) {
+        state
+            .db()
+            .delete_all_dead_letter_tasks(req.include_ignored.unwrap_or(false))
+            .await?
+    } else if let Some(ref ids) = req.task_ids
+        && !ids.is_empty()
+    {
+        state.db().delete_tasks_by_ids(ids).await?
+    } else {
+        return Err(AppError::Validation(
+            "Specify non-empty 'task_ids' or set 'all_dead_letter: true'".to_string(),
+        ));
+    };
+
+    Ok(Json(DeleteTasksResponse { deleted_count }))
 }
 
 /// `GET /api/v1/tasks/queue`

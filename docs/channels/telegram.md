@@ -1,5 +1,5 @@
 ---
-description: "Push RSS, Atom, and JSON Feed updates to multiple Telegram private chats, groups, forum topics, and channels from a single Bot Account using Rich, Compact, or Media modes."
+description: "Push RSS, Atom, and JSON Feed updates to multiple Telegram private chats, groups, forum topics, and channels from a single Bot Account using Rich, Compact, or Media modes — with native pure-Rust .m3u8 HLS video remuxing and show_read_original controls."
 ---
 
 # Telegram
@@ -55,31 +55,45 @@ When creating or editing a **Route** that targets a Telegram destination, you ca
 Best for blogs, long-form articles, and technical writing (powered by [`telegram-rich 0.0.2`](https://crates.io/crates/telegram-rich)):
 - **Clean Mobile-Friendly Hierarchy**: Renders the article title as a calm, plain-foreground **`<h3>`** (no oversized `<h1>`/`<h2>` or distracting full-title link blue), places **`Source · Author · Compact Publish Time`** (in the route's timezone, e.g. `2026-11-08 11:00`) in a native Telegram **`<footer>`** directly underneath, and separates header and body with a horizontal divider (`<hr>`).
 - **Automatic Body Heading Demotion**: Original headings inside the article body are demoted by three levels (`h1→h4`, `h2→h5`, `h3+→h6`) so section headings stay visually subordinate to the article title.
-- **Automatic Media Collages & Slideshows**: Two or more consecutive inline images in the article body are automatically grouped into a Telegram **collage** (or a **slideshow** when exceeding collage limits), alongside preserved lists, compact tables, expandable blockquotes, and syntax-highlighted code blocks.
-- **Read Original Button**: Appends a **"Read original"** button at the bottom of the message linking to the source article. Very long articles are cleanly shortened at paragraph/block boundaries with a notice above the button.
+- **Automatic Media Collages, Slideshows & Native HLS (`.m3u8`) Videos**: Two or more consecutive inline images in the article body are automatically grouped into a Telegram **collage** (or a **slideshow** when exceeding collage limits), alongside preserved lists, compact tables, expandable blockquotes, and syntax-highlighted code blocks. Embedded VOD `.m3u8` HLS videos (such as Bluesky `<video poster="..."><source src="...playlist.m3u8" type="application/x-mpegURL">`) are automatically remuxed in pure Rust into Faststart `.mp4` and uploaded natively via `tg://video?id=...` multipart attachments with their poster cover.
+- **Read Original Button (`show_read_original`)**: Appends a **"Read original"** / **"阅读原文"** button at the bottom of the message linking to the source article (default `true`; set `show_read_original: false` on the route to hide it while keeping the title clean plain foreground text). Very long articles are cleanly shortened at paragraph/block boundaries with a notice above the button.
 - **Automatic Fallback on Older Bot API Servers**: If you connect `api_base_url` to an older self-hosted Local Bot API server that does not support Rich Message delivery, FeedCourier automatically falls back to **Compact Card** mode so messages are still delivered without failing.
 
 ### Compact Card Mode (`compact_card`)
 
 Best for high-frequency news feeds, release notes, or group chats where you want short notifications:
-- **Editorial Card Layout**: Renders the **bold article title** at top, wraps the plain-text summary inside a native Telegram **`<blockquote>`** (automatically upgrading to a collapsible **`<blockquote expandable>`** when longer than `300` UTF-16 code units, cleanly word/sentence-boundary truncated at `<= 800` units, and omitting the quote block when the summary duplicates the title), places italic **`Source · Author · YYYY-MM-DD HH:MM`** metadata at the bottom, and attaches a native inline URL button (**"Read original"** / **"阅读原文"**).
-- **Noise-Free Summary Text**: Automatically suppresses false-positive Telegram auto-highlighting on `/commands`, `@scoped/packages`, and code/doc filenames (such as `README.md`, `README.fr.md`, `sku.go`) while preserving real `http(s)://` URLs.
+- **Clean Direct Editorial Layout**: Renders the **bold article title** at top, followed directly by natural structured paragraphs (`\n\n`) and `• ` bullet list items (bounded at `<= 500` UTF-16 code units with sentence/word-boundary truncation, `<video>`/`<audio>` browser fallback text stripping, and automatic title and leading title-prefix deduplication), an italic bottom **`Source · Author · YYYY-MM-DD HH:MM`** footer (in the route timezone), and an optional native inline URL button (**"Read original"** / **"阅读原文"**, controlled by `show_read_original`).
+- **Noise-Free Summary Text**: Automatically inserts invisible zero-width non-joiners (`\u{200C}`) to suppress false-positive Telegram auto-highlighting on `/commands`, `@scoped/packages`, and code/doc filenames (such as `README.md`, `README.fr.md`, `sku.go`) while preserving real `http(s)://` URLs and paragraph breaks.
 - Includes a per-route **Link Preview (`link_preview`)** toggle so you can choose whether Telegram expands webpage preview cards below the message (always targeting the original canonical URL even when Link Rewrite shortens the button URL).
 
 ### Media Mode (`media_mode`)
 
 Best for photography feeds, comics, illustrations, social updates, podcasts, and video feeds:
-- **Media Extraction**: Collects images, videos, and audio attachments from the feed item and article body.
-- **3-Line Caption**: Keeps captions concise with three lines:
+- **Media Extraction**: Collects images, videos (including VOD `.m3u8` HLS playlists and `<video poster="...">` covers), and audio attachments from the feed item and article body.
+- **Concise Caption**: Keeps captions concise with up to three lines:
   1. **Line 1**: Author name (or feed title if no author is listed).
   2. **Line 2**: The first complete sentence of the article text.
-  3. **Line 3**: Hyperlink labeled **`Link`** (`链接` in Simplified Chinese, following the route's delivery language) pointing to the original article.
-  *(If an entry has no media attachments, Media Mode sends the same 3-line HTML message.)*
-- **Multi-Item Batching**: When an article contains more than 10 images or videos, FeedCourier automatically splits them into media-group batches of up to **10 items** (attaching the 3-line caption to the first item). If a rate limit occurs mid-way through a multi-batch post, retries resume from the remaining batches without resending earlier ones.
-- **Inline Video Streaming & Hotlink Protection Relay**: Images and audio try direct URL delivery first and automatically fall back to in-memory upload (`<= 10 MiB` for photos, `<= 50 MiB` for audio/video) if the origin site enforces hotlink (`Referer`) checks. Videos and unlabeled `<enclosure>` attachments are streamed directly in memory so FeedCourier can inspect container magic bytes, extract MP4 dimensions (including portrait rotation) and duration, and upload them with `supports_streaming: true` for inline playback inside Telegram without writing temporary files to disk.
+  3. **Line 3** *(optional — controlled by `show_read_original`, `true` by default)*: Hyperlink labeled **`Link`** (`链接` in Simplified Chinese, following the route's delivery language) pointing to the original article. Setting `show_read_original: false` omits this trailing line.
+  *(If an entry has no media attachments, Media Mode sends the same concise HTML message.)*
+- **Multi-Item Batching**: When an article contains more than 10 images or videos, FeedCourier automatically splits them into media-group batches of up to **10 items** (attaching the caption to the first item). If a rate limit occurs mid-way through a multi-batch post, retries resume from the remaining batches without resending earlier ones.
+- **Inline Video Streaming, Native HLS (`.m3u8`) Remuxing & Hotlink Protection Relay**: Images and audio try direct URL delivery first and automatically fall back to in-memory upload (`<= 10 MiB` for photos, `<= 50 MiB` for audio/video) if the origin site enforces hotlink (`Referer`) checks. Standard MP4 videos and unlabeled `<enclosure>` attachments are streamed in memory so FeedCourier can inspect container magic bytes, extract MP4 dimensions (including portrait rotation) and duration, and upload them with `supports_streaming: true` and optional `<video poster="...">` cover art without writing temporary files to disk.
+
+### Native Pure-Rust HLS (`.m3u8`) Video Support {#native-hls-video}
+
+Starting in `v0.3.3`, FeedCourier natively supports VOD **HLS (`.m3u8`)** video streams in both **`RichMessage`** and **`MediaMode`** with **zero `ffmpeg` dependency**:
+- Automatically resolves master and media VOD HLS playlists (e.g., Bluesky `<video poster="..."><source src="...playlist.m3u8" type="application/x-mpegURL">`, as well as extensionless URLs returning `#EXTM3U` playlists).
+- Selects the best H.264/AAC variant (`<= 1080p`) that fits within Telegram's **50 MiB** upload limit (for example, preferring `1080p`/`720p` and stepping down to `360p` when needed).
+- Fetches playlists and **MPEG-TS (`.ts`)** or **CMAF fMP4 (`.m4s`)** segments through `ProtectedHttpClient` (preserving connect-time DNS-rebinding SSRF protection and per-channel `use_proxy` routing), losslessly remuxes them into a single Faststart `.mp4` (`supports_streaming: true`), and attaches the `<video poster="...">` thumbnail as the video cover.
+- **Graceful Fallback**: Live streams (without `#EXT-X-ENDLIST`), encrypted DRM streams (`#EXT-X-KEY` != `NONE`), or streams exceeding 50 MiB fall back cleanly to the poster thumbnail + link so delivery never fails with HTTP 400.
+
+### Route Option: `show_read_original` {#show-read-original}
+
+Every Telegram route (as well as **Debug push** / MCP `configure_route` and `test_push_feed_entry`) exposes a **`show_read_original`** toggle (enabled / `true` by default):
+- **`true` (default)**: Shows the `"Read original"` / `"阅读原文"` inline button in `RichMessage` and `CompactCard`, and the trailing `Link` / `链接` line in `MediaMode`.
+- **`false`**: Hides the outbound button in `RichMessage` and `CompactCard` and omits the trailing `Link` / `链接` line in `MediaMode`, keeping article titles clean plain foreground text with zero outbound link buttons.
 
 ::: tip Try a Mode Before Saving
-In the **Feed Preview** modal, the **Debug push** bar sends a real item to a Telegram destination with the chosen mode, link preview, language, and timezone without touching the queue. See [Debug Push](/channels/pacing-and-quotas#debug-push-from-the-feed-preview).
+In the **Feed Preview** modal, the **Debug push** bar sends a real item to a Telegram destination with the chosen mode, link preview, `show_read_original`, language, and timezone without touching the queue. See [Debug Push](/channels/pacing-and-quotas#debug-push-from-the-feed-preview).
 :::
 
 ---

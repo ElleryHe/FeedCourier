@@ -9,6 +9,7 @@
 //!    `CheckpointSink` persistence, URL-first -> zero-disk streaming `multipart/form-data`
 //!    anti-hotlink fallback, global concurrency semaphore, and 10 MiB / 50 MiB byte caps).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
@@ -22,12 +23,13 @@ use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use telegram_rich::html::{ParseOptions, normalize, parse as parse_rich_html};
-use telegram_rich::types::InputRichMessage;
-use telegram_rich::{Block, Document, FitOptions, Inline};
+use telegram_rich::types::{InputMedia, InputMediaVideo, InputRichMessage, InputRichMessageMedia};
+use telegram_rich::{Block, Document, FitOptions, Inline, MediaKind};
 use tokio::sync::Semaphore;
 use unicode_segmentation::UnicodeSegmentation;
 use url::Url;
 
+use crate::channels::hls::{fetch_and_remux_hls_to_mp4, looks_like_m3u8_bytes};
 use crate::channels::{
     ChannelConfig, ChannelKind, ChannelSender, DeliveryCheckpoint, DeliveryContext,
     DeliveryOutcome, DestinationConfig, TelegramCapabilities, TelegramChannelConfig,
@@ -35,6 +37,7 @@ use crate::channels::{
 };
 use crate::db::models::{AppLocale, Entry, Feed, MediaAttachment, MediaAttachmentKind, now_unix};
 use crate::error::{AppError, AppResult};
+use crate::ingest::html::{extract_video_posters_from_html, html_to_digest_text, is_hls_media};
 use crate::net::ssrf::{SsrfDnsResolver, SsrfPolicy, find_ssrf_blocked_in_error};
 use crate::schedule::format_local_timestamp_compact;
 
@@ -745,26 +748,56 @@ impl TelegramSender {
                 ctx.channel.use_proxy,
             )
             .await?;
-        let rich_message = build_rich_message_payload_with_overrides(
+
+        let mut doc = build_rich_message_document_with_display_options(
             ctx.feed,
             ctx.entry,
             self.locale,
             ctx.timezone,
             &ctx.overrides,
+            ctx.route_options.show_read_original,
         );
 
-        let mut payload = json!({
-            "chat_id": dest.chat_id.trim(),
-            "rich_message": rich_message,
-        });
-        if let Some(thread_id) = dest.message_thread_id {
-            payload["message_thread_id"] = json!(thread_id);
-        }
+        let (rich_message, multipart_parts) = self.resolve_rich_hls_videos(ctx, &mut doc).await;
 
-        match self
-            .call_json_single_message(&client, cfg, "sendRichMessage", &payload)
-            .await
-        {
+        let call_result = if multipart_parts.is_empty() {
+            let mut payload = json!({
+                "chat_id": dest.chat_id.trim(),
+                "rich_message": rich_message,
+            });
+            if let Some(thread_id) = dest.message_thread_id {
+                payload["message_thread_id"] = json!(thread_id);
+            }
+            self.call_json_single_message(&client, cfg, "sendRichMessage", &payload)
+                .await
+        } else {
+            let rich_json = serde_json::to_string(&rich_message)?;
+            let mut form = Form::new()
+                .text("chat_id", dest.chat_id.trim().to_owned())
+                .text("rich_message", rich_json);
+            if let Some(thread_id) = dest.message_thread_id {
+                form = form.text("message_thread_id", thread_id.to_string());
+            }
+            let mut build_err: Option<TgCallError> = None;
+            for attach in &multipart_parts {
+                match build_raw_multipart_part(&attach.bytes, &attach.filename, &attach.mime_type) {
+                    Ok(part) => form = form.part(attach.field_name.clone(), part),
+                    Err(err) => {
+                        build_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            match build_err {
+                Some(err) => Err(err),
+                None => {
+                    self.call_multipart_single_message(&client, cfg, "sendRichMessage", form)
+                        .await
+                }
+            }
+        };
+
+        match call_result {
             Ok(msg_id) => {
                 let cp = DeliveryCheckpoint::Telegram {
                     next_batch_offset: 1,
@@ -892,8 +925,9 @@ impl TelegramSender {
             "parse_mode": "HTML",
             "link_preview_options": link_preview_options,
         });
-        if let Some(reply_markup) =
-            build_compact_card_reply_markup(ctx.entry, self.locale, &ctx.overrides)
+        if ctx.route_options.show_read_original
+            && let Some(reply_markup) =
+                build_compact_card_reply_markup(ctx.entry, self.locale, &ctx.overrides)
         {
             payload["reply_markup"] = reply_markup;
         }
@@ -974,12 +1008,13 @@ impl TelegramSender {
                 });
             }
 
-            let text = format_media_mode_caption_with_overrides(
+            let text = format_media_mode_caption_with_display_options(
                 ctx.feed,
                 ctx.entry,
                 MAX_MESSAGE_UTF16_UNITS,
                 self.locale,
                 &ctx.overrides,
+                ctx.route_options.show_read_original,
             );
             let msg_id = match self
                 .send_plain_text_fallback(&client, cfg, dest, ctx, &text)
@@ -1023,12 +1058,13 @@ impl TelegramSender {
             });
         }
 
-        let base_caption = format_media_mode_caption_with_overrides(
+        let base_caption = format_media_mode_caption_with_display_options(
             ctx.feed,
             ctx.entry,
             MAX_CAPTION_UTF16_UNITS,
             self.locale,
             &ctx.overrides,
+            ctx.route_options.show_read_original,
         );
 
         for (batch_idx, batch) in batches.iter().enumerate().skip(state.next_batch_offset) {
@@ -1125,6 +1161,7 @@ impl TelegramSender {
                 &degraded_urls,
                 self.locale,
                 &ctx.overrides,
+                ctx.route_options.show_read_original,
             );
             let id = self
                 .send_plain_text_fallback(client, cfg, dest, ctx, &text)
@@ -1163,6 +1200,7 @@ impl TelegramSender {
         }
 
         let mut uploaded: Vec<PreparedUploadItem> = Vec::with_capacity(eligible.len());
+        let html_posters = collect_entry_video_posters(ctx.entry, &ctx.overrides);
 
         for item in eligible {
             let fetch_cap = max_bytes_for_kind(item.kind);
@@ -1172,22 +1210,141 @@ impl TelegramSender {
                 .await
                 .expect("media upload semaphore is never closed");
 
+            let item_url = item.url.trim();
+            let poster_url = item
+                .poster_url
+                .as_deref()
+                .or_else(|| html_posters.get(item_url).map(String::as_str));
+
+            if is_hls_media(item.mime_type.as_deref(), item_url) {
+                match fetch_and_remux_hls_to_mp4(
+                    self.media_fetcher.as_ref(),
+                    item_url,
+                    MAX_MEDIA_BYTES,
+                    ctx.channel.use_proxy,
+                )
+                .await
+                {
+                    Ok(remuxed) if remuxed.mp4_bytes.len() <= MAX_MEDIA_BYTES => {
+                        let cover = self
+                            .fetch_optional_cover(poster_url, ctx.channel.use_proxy)
+                            .await;
+                        let filename = Url::parse(item_url)
+                            .ok()
+                            .map(|u| {
+                                ensure_filename_extension(
+                                    &derive_filename(&u, Some("video/mp4")),
+                                    "mp4",
+                                )
+                            })
+                            .unwrap_or_else(|| "video.mp4".to_owned());
+                        uploaded.push(PreparedUploadItem {
+                            kind: MediaAttachmentKind::Video,
+                            bytes: remuxed.mp4_bytes,
+                            mime_type: "video/mp4".to_owned(),
+                            filename,
+                            video_meta: remuxed.video_meta,
+                            cover,
+                        });
+                        continue;
+                    }
+                    other => {
+                        let reason = match other {
+                            Err(err) => err.to_string(),
+                            Ok(r) => {
+                                format!("remuxed MP4 ({} bytes) exceeded cap", r.mp4_bytes.len())
+                            }
+                        };
+                        tracing::warn!(
+                            task_id = ctx.task.id,
+                            url = item_url,
+                            error = %reason,
+                            "HLS video remux failed in media_mode; falling back to poster/link"
+                        );
+                        if let Some(cover) = self
+                            .fetch_optional_cover(poster_url, ctx.channel.use_proxy)
+                            .await
+                        {
+                            uploaded.push(PreparedUploadItem {
+                                kind: MediaAttachmentKind::Image,
+                                bytes: cover.bytes,
+                                mime_type: cover.mime_type,
+                                filename: cover.filename,
+                                video_meta: VideoMetadata::default(),
+                                cover: None,
+                            });
+                        }
+                        degraded_urls.push(item_url.to_owned());
+                        continue;
+                    }
+                }
+            }
+
             match self
                 .media_fetcher
-                .fetch_media(item.url.trim(), fetch_cap, ctx.channel.use_proxy)
+                .fetch_media(item_url, fetch_cap, ctx.channel.use_proxy)
                 .await
             {
                 Ok(fetched) if !fetched.bytes.is_empty() && fetched.bytes.len() <= fetch_cap => {
-                    let prepared = normalize_and_inspect_media(item, fetched);
+                    // Extensionless URL returning an `#EXTM3U` HLS playlist: remux instead of
+                    // uploading raw M3U8 text as a bogus `.mp4`.
+                    if looks_like_m3u8_bytes(&fetched.bytes) {
+                        match fetch_and_remux_hls_to_mp4(
+                            self.media_fetcher.as_ref(),
+                            item_url,
+                            MAX_MEDIA_BYTES,
+                            ctx.channel.use_proxy,
+                        )
+                        .await
+                        {
+                            Ok(remuxed) if remuxed.mp4_bytes.len() <= MAX_MEDIA_BYTES => {
+                                let cover = self
+                                    .fetch_optional_cover(poster_url, ctx.channel.use_proxy)
+                                    .await;
+                                uploaded.push(PreparedUploadItem {
+                                    kind: MediaAttachmentKind::Video,
+                                    bytes: remuxed.mp4_bytes,
+                                    mime_type: "video/mp4".to_owned(),
+                                    filename: ensure_filename_extension(&fetched.filename, "mp4"),
+                                    video_meta: remuxed.video_meta,
+                                    cover,
+                                });
+                            }
+                            _ => {
+                                if let Some(cover) = self
+                                    .fetch_optional_cover(poster_url, ctx.channel.use_proxy)
+                                    .await
+                                {
+                                    uploaded.push(PreparedUploadItem {
+                                        kind: MediaAttachmentKind::Image,
+                                        bytes: cover.bytes,
+                                        mime_type: cover.mime_type,
+                                        filename: cover.filename,
+                                        video_meta: VideoMetadata::default(),
+                                        cover: None,
+                                    });
+                                }
+                                degraded_urls.push(item_url.to_owned());
+                            }
+                        }
+                        continue;
+                    }
+
+                    let mut prepared = normalize_and_inspect_media(item, fetched);
                     let final_cap = max_bytes_for_kind(prepared.kind);
                     if prepared.bytes.len() <= final_cap {
+                        if prepared.kind == MediaAttachmentKind::Video && poster_url.is_some() {
+                            prepared.cover = self
+                                .fetch_optional_cover(poster_url, ctx.channel.use_proxy)
+                                .await;
+                        }
                         uploaded.push(prepared);
                     } else {
-                        degraded_urls.push(item.url.trim().to_owned());
+                        degraded_urls.push(item_url.to_owned());
                     }
                 }
                 Ok(_) | Err(_) => {
-                    degraded_urls.push(item.url.trim().to_owned());
+                    degraded_urls.push(item_url.to_owned());
                 }
             }
         }
@@ -1200,6 +1357,7 @@ impl TelegramSender {
                 &degraded_urls,
                 self.locale,
                 &ctx.overrides,
+                ctx.route_options.show_read_original,
             );
             let id = self
                 .send_plain_text_fallback(client, cfg, dest, ctx, &text)
@@ -1330,6 +1488,16 @@ impl TelegramSender {
                     if let Some(d) = item.video_meta.duration_secs {
                         form = form.text("duration", d.to_string());
                     }
+                    if let Some(ref cover) = item.cover {
+                        let cover_part = build_raw_multipart_part(
+                            &cover.bytes,
+                            &cover.filename,
+                            &cover.mime_type,
+                        )?;
+                        form = form
+                            .text("cover", "attach://cover0".to_owned())
+                            .part("cover0", cover_part);
+                    }
                 }
                 let part = build_prepared_multipart_part(item)?;
                 form = form.part(field_name, part);
@@ -1361,6 +1529,16 @@ impl TelegramSender {
                         }
                         if let Some(d) = item.video_meta.duration_secs {
                             media_obj["duration"] = json!(d);
+                        }
+                        if let Some(ref cover) = item.cover {
+                            let cover_attach = format!("cover{idx}");
+                            let cover_part = build_raw_multipart_part(
+                                &cover.bytes,
+                                &cover.filename,
+                                &cover.mime_type,
+                            )?;
+                            media_obj["cover"] = json!(format!("attach://{cover_attach}"));
+                            form = form.part(cover_attach, cover_part);
                         }
                     }
                     if idx == 0
@@ -1491,6 +1669,180 @@ impl TelegramSender {
             .await
             .map_err(TgCallError::from_reqwest)?;
         parse_media_group_response(resp).await
+    }
+
+    async fn fetch_optional_cover(
+        &self,
+        poster_url: Option<&str>,
+        use_proxy: bool,
+    ) -> Option<PreparedCover> {
+        let url = poster_url?.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return None;
+        }
+        let fetched = self
+            .media_fetcher
+            .fetch_media(url, MAX_PHOTO_BYTES, use_proxy)
+            .await
+            .ok()?;
+        if fetched.bytes.is_empty() || fetched.bytes.len() > MAX_PHOTO_BYTES {
+            return None;
+        }
+        let (mime_type, ext) = match sniff_media_bytes(&fetched.bytes) {
+            Some((MediaAttachmentKind::Image, m, e)) => (m.to_owned(), e),
+            _ => match fetched.content_type.as_deref() {
+                Some("image/png") => ("image/png".to_owned(), "png"),
+                Some("image/webp") => ("image/webp".to_owned(), "webp"),
+                Some("image/jpeg" | "image/jpg") => ("image/jpeg".to_owned(), "jpg"),
+                _ => return None,
+            },
+        };
+        let filename = ensure_filename_extension(&fetched.filename, ext);
+        Some(PreparedCover {
+            bytes: fetched.bytes,
+            mime_type,
+            filename,
+        })
+    }
+
+    /// Resolve any HLS (`.m3u8`) `<video>` references inside a `RichMessage` [`Document`]:
+    /// - Remuxes each VOD `.m3u8` stream into Faststart `.mp4` and rewrites `<video src="...">`
+    ///   to `tg://video?id=hls_vid_{n}` with an `attach://hls_vid_{n}` multipart part (plus
+    ///   optional `<video poster="...">` cover attachment).
+    /// - If remuxing fails (e.g. live stream or >50 MiB), downgrades that `<video>` block cleanly
+    ///   to its `poster` photo (if available) or a clickable link paragraph so `sendRichMessage`
+    ///   never rejects the whole post with HTTP 400.
+    async fn resolve_rich_hls_videos(
+        &self,
+        ctx: &DeliveryContext<'_>,
+        doc: &mut Document,
+    ) -> (InputRichMessage, Vec<RichMultipartPart>) {
+        let hls_urls: Vec<String> = {
+            let mut seen = Vec::new();
+            for media in doc.media() {
+                if media.kind == MediaKind::Video
+                    && is_hls_media(None, &media.src)
+                    && !seen.iter().any(|u: &String| u == &media.src)
+                {
+                    seen.push(media.src.clone());
+                }
+            }
+            seen
+        };
+
+        if hls_urls.is_empty() {
+            return (doc.to_input_rich_message(), Vec::new());
+        }
+
+        let posters = collect_entry_video_posters(ctx.entry, &ctx.overrides);
+        let mut rich_media_entries: Vec<InputRichMessageMedia> = Vec::new();
+        let mut multipart_parts: Vec<RichMultipartPart> = Vec::new();
+        let mut rewritten_video_ids: HashMap<String, String> = HashMap::new();
+        let mut failed_urls: HashMap<String, Option<String>> = HashMap::new();
+
+        for (idx, url) in hls_urls.iter().enumerate() {
+            let _permit = self
+                .upload_semaphore
+                .acquire()
+                .await
+                .expect("media upload semaphore is never closed");
+            let poster_url = posters.get(url.as_str()).cloned();
+
+            match fetch_and_remux_hls_to_mp4(
+                self.media_fetcher.as_ref(),
+                url,
+                MAX_MEDIA_BYTES,
+                ctx.channel.use_proxy,
+            )
+            .await
+            {
+                Ok(remuxed) if remuxed.mp4_bytes.len() <= MAX_MEDIA_BYTES => {
+                    let vid_id = format!("hls_vid_{idx}");
+                    let mut cover_ref = None;
+                    if let Some(cover) = self
+                        .fetch_optional_cover(poster_url.as_deref(), ctx.channel.use_proxy)
+                        .await
+                    {
+                        let cov_field = format!("hls_cov_{idx}");
+                        cover_ref = Some(format!("attach://{cov_field}"));
+                        multipart_parts.push(RichMultipartPart {
+                            field_name: cov_field,
+                            bytes: cover.bytes,
+                            mime_type: cover.mime_type,
+                            filename: cover.filename,
+                        });
+                    }
+
+                    multipart_parts.push(RichMultipartPart {
+                        field_name: vid_id.clone(),
+                        bytes: remuxed.mp4_bytes,
+                        mime_type: "video/mp4".to_owned(),
+                        filename: format!("video_{idx}.mp4"),
+                    });
+
+                    rich_media_entries.push(InputRichMessageMedia::new(
+                        vid_id.clone(),
+                        InputMedia::Video(InputMediaVideo {
+                            media: format!("attach://{vid_id}"),
+                            thumbnail: None,
+                            cover: cover_ref,
+                            start_timestamp: None,
+                            width: remuxed.video_meta.width,
+                            height: remuxed.video_meta.height,
+                            duration: remuxed.video_meta.duration_secs,
+                            supports_streaming: Some(true),
+                            has_spoiler: None,
+                        }),
+                    ));
+                    rewritten_video_ids.insert(url.clone(), format!("tg://video?id={vid_id}"));
+                }
+                other => {
+                    let reason = match other {
+                        Err(err) => err.to_string(),
+                        Ok(r) => format!("remuxed MP4 ({} bytes) exceeded cap", r.mp4_bytes.len()),
+                    };
+                    tracing::warn!(
+                        task_id = ctx.task.id,
+                        url = %url,
+                        error = %reason,
+                        "HLS video remux failed in rich_message; downgrading video block gracefully"
+                    );
+                    failed_urls.insert(url.clone(), poster_url);
+                }
+            }
+        }
+
+        if !rewritten_video_ids.is_empty() {
+            doc.for_each_media_mut(|m| {
+                if m.kind == MediaKind::Video
+                    && let Some(tg_uri) = rewritten_video_ids.get(&m.src)
+                {
+                    m.src = tg_uri.clone();
+                }
+            });
+        }
+
+        if !failed_urls.is_empty() {
+            let link_label = if self.locale.is_zh() {
+                "查看视频"
+            } else {
+                "Watch video"
+            };
+            let fallback_target = ctx
+                .overrides
+                .effective_primary_link(ctx.entry)
+                .map(ToOwned::to_owned);
+            downgrade_failed_hls_blocks(
+                &mut doc.blocks,
+                &failed_urls,
+                fallback_target.as_deref(),
+                link_label,
+            );
+        }
+
+        let mut rich_message = doc.to_input_rich_message();
+        rich_message.media.extend(rich_media_entries);
+        (rich_message, multipart_parts)
     }
 }
 
@@ -1687,7 +2039,8 @@ pub fn build_rich_message_payload_with_options(
     )
 }
 
-/// Build a Bot API 10.4 `InputRichMessage` honoring any `on_render` plugin HTML/link overrides.
+/// Build a Bot API 10.4 `InputRichMessage` honoring any `on_render` plugin HTML/link overrides
+/// (with `"Read original"` button shown by default).
 pub fn build_rich_message_payload_with_overrides(
     feed: &Feed,
     entry: &Entry,
@@ -1695,6 +2048,38 @@ pub fn build_rich_message_payload_with_overrides(
     tz: Tz,
     overrides: &crate::plugins::RenderOverrides,
 ) -> InputRichMessage {
+    build_rich_message_payload_with_display_options(feed, entry, locale, tz, overrides, true)
+}
+
+/// Build a Bot API 10.4 `InputRichMessage` honoring plugin overrides and route display options.
+pub fn build_rich_message_payload_with_display_options(
+    feed: &Feed,
+    entry: &Entry,
+    locale: AppLocale,
+    tz: Tz,
+    overrides: &crate::plugins::RenderOverrides,
+    show_read_original: bool,
+) -> InputRichMessage {
+    build_rich_message_document_with_display_options(
+        feed,
+        entry,
+        locale,
+        tz,
+        overrides,
+        show_read_original,
+    )
+    .to_input_rich_message()
+}
+
+/// Build a fitted `telegram-rich` [`Document`] prior to rendering/media-upload rewriting.
+pub fn build_rich_message_document_with_display_options(
+    feed: &Feed,
+    entry: &Entry,
+    locale: AppLocale,
+    tz: Tz,
+    overrides: &crate::plugins::RenderOverrides,
+    show_read_original: bool,
+) -> Document {
     let default_title = if locale.is_zh() {
         "无标题"
     } else {
@@ -1776,18 +2161,23 @@ pub fn build_rich_message_payload_with_overrides(
         blocks.extend(body_blocks);
     }
 
-    let (read_original_label, truncation_text) = if locale.is_zh() {
-        ("阅读原文", "文章较长已截断，点击下方按钮阅读全文。")
-    } else {
-        (
+    let (read_original_label, truncation_text) = match (locale.is_zh(), show_read_original) {
+        (true, true) => ("阅读原文", "文章较长已截断，点击下方按钮阅读全文。"),
+        (true, false) => ("阅读原文", "文章较长已截断。"),
+        (false, true) => (
             "Read original",
             "Article truncated — tap below to read the full post.",
-        )
+        ),
+        (false, false) => ("Read original", "Article truncated."),
     };
 
-    let tail = match fallback_url {
-        Some(url) => vec![Block::link_button(read_original_label, url)],
-        None => Vec::new(),
+    let tail = if show_read_original {
+        match fallback_url {
+            Some(url) => vec![Block::link_button(read_original_label, url)],
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
 
     let fit_opts = FitOptions {
@@ -1798,15 +2188,11 @@ pub fn build_rich_message_payload_with_overrides(
 
     let mut doc = Document::new(blocks);
     doc.fit(&fit_opts);
-    doc.to_input_rich_message()
+    doc
 }
 
-/// UTF-16 threshold above which Compact Card summaries automatically upgrade from
-/// `<blockquote>` to Telegram's native collapsible `<blockquote expandable>`.
-pub const COMPACT_SUMMARY_EXPANDABLE_UNITS: usize = 300;
-
-/// Maximum UTF-16 length for Compact Card summaries before word/sentence-boundary truncation.
-pub const COMPACT_SUMMARY_MAX_UNITS: usize = 800;
+/// Maximum UTF-16 length for Compact Card summaries before paragraph/word-boundary truncation.
+pub const COMPACT_SUMMARY_MAX_UNITS: usize = 500;
 
 /// Build the optional `reply_markup` inline keyboard URL button for `CompactCard` messages.
 pub fn build_compact_card_reply_markup(
@@ -1868,18 +2254,20 @@ pub fn format_compact_card_html_with_overrides(
 
 /// Format `TelegramDeliveryMode::CompactCard` HTML localized to `locale` and route timezone `tz`:
 /// - Bold article title at top (`<b>...</b>`)
-/// - Optional summary in `<blockquote>` (`<blockquote expandable>` when `> 300` UTF-16 units,
-///   word/sentence-boundary truncated at `<= 800` units, with zero-width suppression against
-///   false-positive `/cmd`, `@pkg`, and filename-TLD highlights)
-/// - Bottom italic metadata line (`<i>Source · Author · YYYY-MM-DD HH:MM</i>`)
+/// - Clean direct structured summary paragraphs & `• ` bullet list items (no outer `<blockquote>`
+///   wrapper, duplicate title / title prefix stripped, word/sentence-boundary truncated at
+///   `<= 500` UTF-16 units, with zero-width suppression against false-positive `/cmd`, `@pkg`,
+///   and filename-TLD highlights)
+/// - Bottom italic metadata line (`<i>Source · Author · MM-DD HH:MM</i>`)
 ///
-/// The original article link is attached separately via [`build_compact_card_reply_markup`].
+/// The optional original article link button is attached separately via
+/// [`build_compact_card_reply_markup`] when `RouteOptions.show_read_original` is enabled.
 pub fn format_compact_card_html_with_options(
     feed: &Feed,
     entry: &Entry,
     locale: AppLocale,
     tz: Tz,
-    _overrides: &crate::plugins::RenderOverrides,
+    overrides: &crate::plugins::RenderOverrides,
 ) -> String {
     let default_title = if locale.is_zh() {
         "无标题"
@@ -1903,10 +2291,8 @@ pub fn format_compact_card_html_with_options(
         format!("\n\n<i>{}</i>", escape_html(&meta))
     };
 
-    let raw_summary = extract_plain_summary(entry);
-    let summary_is_duplicate = !raw_summary.is_empty()
-        && collapse_single_line(&raw_summary).eq_ignore_ascii_case(&raw_title);
-    if raw_summary.is_empty() || summary_is_duplicate {
+    let raw_summary = extract_compact_digest(entry, overrides, &raw_title);
+    if raw_summary.is_empty() {
         let combined = format!("{header}{meta_footer}");
         if utf16_len(&combined) <= MAX_MESSAGE_UTF16_UNITS {
             return combined;
@@ -1914,9 +2300,7 @@ pub fn format_compact_card_html_with_options(
         return format!("<b>{}</b>", escape_html(&truncate_utf16(&title, 256, "…")));
     }
 
-    // Reserve wrapper budget (`\n\n<blockquote expandable>...</blockquote>`).
-    let wrapper_units = utf16_len("\n\n<blockquote expandable></blockquote>");
-    let fixed_units = utf16_len(&header) + wrapper_units + utf16_len(&meta_footer);
+    let fixed_units = utf16_len(&header) + 2 + utf16_len(&meta_footer);
     let max_fit_budget = MAX_MESSAGE_UTF16_UNITS.saturating_sub(fixed_units + 16);
     let mut summary_budget = COMPACT_SUMMARY_MAX_UNITS.min(max_fit_budget);
 
@@ -1925,17 +2309,12 @@ pub fn format_compact_card_html_with_options(
             break;
         }
         let clipped_summary = truncate_utf16_word_boundary(&raw_summary, summary_budget, "…");
-        let is_expandable = utf16_len(&clipped_summary) > COMPACT_SUMMARY_EXPANDABLE_UNITS;
-        let suppressed = suppress_telegram_auto_entities(&clipped_summary);
+        let suppressed = suppress_digest_auto_entities(&clipped_summary);
         let escaped_summary = escape_html(&suppressed);
         let candidate = if escaped_summary.is_empty() {
             format!("{header}{meta_footer}")
-        } else if is_expandable {
-            format!(
-                "{header}\n\n<blockquote expandable>{escaped_summary}</blockquote>{meta_footer}"
-            )
         } else {
-            format!("{header}\n\n<blockquote>{escaped_summary}</blockquote>{meta_footer}")
+            format!("{header}\n\n{escaped_summary}{meta_footer}")
         };
         if utf16_len(&candidate) <= MAX_MESSAGE_UTF16_UNITS
             && candidate.chars().count() <= MAX_MESSAGE_UTF16_UNITS
@@ -1979,13 +2358,34 @@ pub fn format_media_mode_caption_with_locale(
     )
 }
 
-/// Format `TelegramDeliveryMode::MediaMode` 3-line minimalist HTML caption with plugin overrides.
+/// Format `TelegramDeliveryMode::MediaMode` 3-line minimalist HTML caption with plugin overrides
+/// (with trailing `"Link"` / `"链接"` line shown by default).
 pub fn format_media_mode_caption_with_overrides(
     feed: &Feed,
     entry: &Entry,
     max_utf16_units: usize,
     locale: AppLocale,
     overrides: &crate::plugins::RenderOverrides,
+) -> String {
+    format_media_mode_caption_with_display_options(
+        feed,
+        entry,
+        max_utf16_units,
+        locale,
+        overrides,
+        true,
+    )
+}
+
+/// Format `TelegramDeliveryMode::MediaMode` minimalist HTML caption honoring plugin overrides
+/// and `RouteOptions.show_read_original`.
+pub fn format_media_mode_caption_with_display_options(
+    feed: &Feed,
+    entry: &Entry,
+    max_utf16_units: usize,
+    locale: AppLocale,
+    overrides: &crate::plugins::RenderOverrides,
+    show_read_original: bool,
 ) -> String {
     let line1_raw = entry
         .author
@@ -2016,7 +2416,11 @@ pub fn format_media_mode_caption_with_overrides(
         })
         .unwrap_or_else(|| "Update".to_owned());
 
-    let canonical_url = overrides.effective_primary_link(entry);
+    let canonical_url = if show_read_original {
+        overrides.effective_primary_link(entry)
+    } else {
+        None
+    };
 
     let link_label = if locale.is_zh() { "链接" } else { "Link" };
     let line3_html =
@@ -2104,12 +2508,28 @@ fn partition_compatible_media<'a>(items: &[&'a MediaAttachment]) -> Vec<Vec<&'a 
 }
 
 #[derive(Debug, Clone)]
+struct PreparedCover {
+    bytes: Bytes,
+    mime_type: String,
+    filename: String,
+}
+
+#[derive(Debug, Clone)]
+struct RichMultipartPart {
+    field_name: String,
+    bytes: Bytes,
+    mime_type: String,
+    filename: String,
+}
+
+#[derive(Debug, Clone)]
 struct PreparedUploadItem {
     kind: MediaAttachmentKind,
     bytes: Bytes,
     mime_type: String,
     filename: String,
     video_meta: VideoMetadata,
+    cover: Option<PreparedCover>,
 }
 
 fn can_try_direct_url_pass(item: &MediaAttachment) -> bool {
@@ -2252,6 +2672,7 @@ fn normalize_and_inspect_media(
         mime_type,
         filename,
         video_meta,
+        cover: None,
     }
 }
 
@@ -2565,6 +2986,116 @@ fn partition_compatible_uploaded<'a>(
     groups
 }
 
+fn build_raw_multipart_part(
+    bytes: &Bytes,
+    filename: &str,
+    mime_type: &str,
+) -> Result<Part, TgCallError> {
+    let len = bytes.len() as u64;
+    let part = Part::stream_with_length(reqwest::Body::from(bytes.clone()), len)
+        .file_name(filename.to_owned());
+    part.mime_str(mime_type)
+        .or_else(|_| {
+            Part::stream_with_length(reqwest::Body::from(bytes.clone()), len)
+                .file_name(filename.to_owned())
+                .mime_str("application/octet-stream")
+        })
+        .map_err(|err| TgCallError {
+            status_code: None,
+            description: format!("invalid multipart MIME type: {err}"),
+            retry_after_secs: None,
+            network_error: false,
+            ssrf_blocked: None,
+        })
+}
+
+fn collect_entry_video_posters(
+    entry: &Entry,
+    overrides: &crate::plugins::RenderOverrides,
+) -> HashMap<String, String> {
+    let mut posters = HashMap::new();
+    if let Some(html) = overrides.effective_content_html(entry) {
+        posters.extend(extract_video_posters_from_html(html));
+    }
+    for m in entry.media() {
+        if let Some(ref p) = m.poster_url {
+            posters.entry(m.url.clone()).or_insert_with(|| p.clone());
+        }
+    }
+    posters
+}
+
+fn downgrade_failed_hls_blocks(
+    blocks: &mut Vec<Block>,
+    failed_urls: &HashMap<String, Option<String>>,
+    fallback_target: Option<&str>,
+    link_label: &str,
+) {
+    let mut idx = 0;
+    while idx < blocks.len() {
+        match &mut blocks[idx] {
+            Block::Media(m) => {
+                if m.kind == MediaKind::Video
+                    && let Some(poster_opt) = failed_urls.get(&m.src)
+                {
+                    let link_href = fallback_target
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| m.src.clone());
+                    if let Some(poster) = poster_opt {
+                        m.kind = MediaKind::Photo;
+                        m.src = poster.clone();
+                        idx += 1;
+                        blocks.insert(
+                            idx,
+                            Block::Paragraph(vec![Inline::Link {
+                                href: link_href,
+                                content: vec![Inline::Text(link_label.to_owned())],
+                            }]),
+                        );
+                    } else {
+                        blocks[idx] = Block::Paragraph(vec![Inline::Link {
+                            href: link_href,
+                            content: vec![Inline::Text(link_label.to_owned())],
+                        }]);
+                    }
+                }
+            }
+            Block::Collage { media, .. } | Block::Slideshow { media, .. } => {
+                media.retain_mut(|m| {
+                    if m.kind == MediaKind::Video
+                        && let Some(poster_opt) = failed_urls.get(&m.src)
+                    {
+                        if let Some(poster) = poster_opt {
+                            m.kind = MediaKind::Photo;
+                            m.src = poster.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                });
+            }
+            Block::List { items, .. } => {
+                for it in items {
+                    downgrade_failed_hls_blocks(
+                        &mut it.blocks,
+                        failed_urls,
+                        fallback_target,
+                        link_label,
+                    );
+                }
+            }
+            Block::Quote { blocks: inner, .. } | Block::Details { blocks: inner, .. } => {
+                downgrade_failed_hls_blocks(inner, failed_urls, fallback_target, link_label);
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+}
+
 fn build_prepared_multipart_part(item: &PreparedUploadItem) -> Result<Part, TgCallError> {
     let len = item.bytes.len() as u64;
     let part = Part::stream_with_length(reqwest::Body::from(item.bytes.clone()), len)
@@ -2738,16 +3269,18 @@ fn compose_degraded_text_message(
     degraded_urls: &[String],
     locale: AppLocale,
     overrides: &crate::plugins::RenderOverrides,
+    show_read_original: bool,
 ) -> String {
     let canonical = entry.canonical_url.as_deref().map(str::trim);
     let primary = overrides.effective_primary_link(entry);
     let mut out = if batch_idx == 0 {
-        format_media_mode_caption_with_overrides(
+        format_media_mode_caption_with_display_options(
             feed,
             entry,
             MAX_MESSAGE_UTF16_UNITS,
             locale,
             overrides,
+            show_read_original,
         )
     } else {
         String::new()
@@ -3452,34 +3985,123 @@ pub fn suppress_telegram_auto_entities(text: &str) -> String {
     out
 }
 
-fn extract_plain_summary(entry: &Entry) -> String {
-    if let Some(summary) = entry
+fn extract_compact_digest(
+    entry: &Entry,
+    overrides: &crate::plugins::RenderOverrides,
+    raw_title: &str,
+) -> String {
+    let raw = if let Some(html) = overrides
+        .effective_content_html(entry)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        html_to_digest_text(html)
+    } else if let Some(summary) = entry
         .summary_text
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return collapse_paragraphs(summary);
+        normalize_digest_paragraphs(summary)
+    } else {
+        entry
+            .first_sentence
+            .as_deref()
+            .map(collapse_single_line)
+            .unwrap_or_default()
+    };
+
+    strip_duplicate_title_from_digest(&raw, raw_title)
+}
+
+fn normalize_digest_paragraphs(s: &str) -> String {
+    let mut paragraphs = Vec::new();
+    let mut current = Vec::new();
+    for line in s.lines() {
+        let collapsed = collapse_single_line(line);
+        if collapsed.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(current.join("\n"));
+                current.clear();
+            }
+        } else {
+            current.push(collapsed);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current.join("\n"));
+    }
+    paragraphs.join("\n\n")
+}
+
+fn strip_duplicate_title_from_digest(digest: &str, raw_title: &str) -> String {
+    let trimmed = digest.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let norm_title = collapse_single_line(raw_title);
+    if norm_title.is_empty() {
+        return trimmed.to_owned();
     }
 
-    if let Some(html) = entry
-        .content_html
-        .as_deref()
+    // 1. Entire digest equals title (typical for Bluesky/Mastodon/Twitter microblog posts).
+    if collapse_single_line(trimmed).eq_ignore_ascii_case(&norm_title) {
+        return String::new();
+    }
+
+    // 2. Check the first paragraph for exact equality or leading title prefix repetition.
+    let mut blocks: Vec<&str> = trimmed
+        .split("\n\n")
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Ok(rendered) = html2text::from_read(html.as_bytes(), 120)
-    {
-        let cleaned = collapse_paragraphs(&rendered);
-        if !cleaned.is_empty() {
-            return cleaned;
+        .filter(|b| !b.is_empty())
+        .collect();
+    if blocks.is_empty() {
+        return String::new();
+    }
+
+    let first_norm = collapse_single_line(blocks[0]);
+    if first_norm.eq_ignore_ascii_case(&norm_title) {
+        blocks.remove(0);
+        return blocks.join("\n\n");
+    }
+
+    let first_lower = first_norm.to_lowercase();
+    let title_lower = norm_title.to_lowercase();
+    if first_lower.starts_with(&title_lower) && norm_title.chars().count() >= 12 {
+        // Compute character-aligned prefix byte length safely (case-folding safe for ASCII/CJK).
+        let title_chars = norm_title.chars().count();
+        if let Some((byte_idx, _)) = first_norm.char_indices().nth(title_chars) {
+            let remainder = first_norm[byte_idx..]
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | '：' | '-' | '—' | '–' | '|' | '·')
+                })
+                .trim();
+            if remainder.is_empty() {
+                blocks.remove(0);
+                return blocks.join("\n\n");
+            }
+            let mut owned_blocks: Vec<String> = Vec::with_capacity(blocks.len());
+            owned_blocks.push(remainder.to_owned());
+            owned_blocks.extend(blocks[1..].iter().map(|s| (*s).to_owned()));
+            return owned_blocks.join("\n\n");
         }
     }
 
-    entry
-        .first_sentence
-        .as_deref()
-        .map(collapse_single_line)
-        .unwrap_or_default()
+    blocks.join("\n\n")
+}
+
+/// Apply Telegram auto-entity suppression line-by-line while preserving `\n` and `\n\n` breaks.
+fn suppress_digest_auto_entities(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                suppress_telegram_auto_entities(line)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn collapse_single_line(s: &str) -> String {
@@ -3497,14 +4119,6 @@ fn collapse_single_line(s: &str) -> String {
         }
     }
     out.trim().to_owned()
-}
-
-fn collapse_paragraphs(s: &str) -> String {
-    s.lines()
-        .map(collapse_single_line)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn escape_html(s: &str) -> String {

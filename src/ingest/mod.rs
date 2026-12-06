@@ -1148,6 +1148,11 @@ fn extract_feed_entry_media(entry: &feed_rs::model::Entry, base_url: &Url) -> Ve
                     .and_then(|s| non_empty_string(&s))
             });
 
+        let first_thumb_url = obj
+            .thumbnails
+            .first()
+            .and_then(|t| resolve_http_url(&t.image.uri, base_url));
+
         let mut pushed_content = false;
         for mc in &obj.content {
             if let Some(url) = &mc.url
@@ -1156,12 +1161,18 @@ fn extract_feed_entry_media(entry: &feed_rs::model::Entry, base_url: &Url) -> Ve
                 let url_str = url.to_string();
                 let mime = mc.content_type.as_ref().map(ToString::to_string);
                 let kind = classify_media_kind(mime.as_deref(), &url_str);
+                let poster_url = if kind == MediaAttachmentKind::Video {
+                    first_thumb_url.clone()
+                } else {
+                    None
+                };
                 media.push(MediaAttachment {
                     url: url_str,
                     mime_type: mime,
                     kind,
                     length_bytes: mc.size,
                     caption: obj_caption.clone(),
+                    poster_url,
                 });
                 pushed_content = true;
             }
@@ -1181,6 +1192,7 @@ fn extract_feed_entry_media(entry: &feed_rs::model::Entry, base_url: &Url) -> Ve
                             .as_deref()
                             .and_then(non_empty_string)
                             .or_else(|| obj_caption.clone()),
+                        poster_url: None,
                     });
                 }
             }
@@ -1203,6 +1215,7 @@ fn extract_feed_entry_media(entry: &feed_rs::model::Entry, base_url: &Url) -> Ve
                 kind,
                 length_bytes: link.length,
                 caption: link.title.as_deref().and_then(non_empty_string),
+                poster_url: None,
             });
         }
     }
