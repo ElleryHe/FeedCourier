@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Telegram Compact Card (`compact_card`) Layout Redesign (`src/channels/telegram.rs`, `src/ingest/html.rs`)**:
   - Removed the cramped outer `<blockquote>` / `<blockquote expandable>` wrapper in favor of clean direct editorial formatting: bold title, natural paragraph spacing (`\n\n`) and `• ` bullet list items (`<= 500` UTF-16 units with clean sentence/word-boundary truncation and auto-entity suppression), and bottom italic `Source · Author · Time` metadata.
   - Preserved paragraph breaks in `extract_summary_text`, stripped `<video>`/`<audio>` fallback boilerplate (e.g., `"Your browser does not support HTML5 video playback."`) from `html_to_plain_text` and digest extraction, and added automatic title / leading-title-prefix deduplication so social microblog posts (Bluesky, Mastodon, etc.) no longer repeat their title in the body.
+- **Rust Dependency Upgrades (`Cargo.toml`, `Cargo.lock`)**:
+  - Upgraded 12 Rust crates (`http 1.6.0`, `bytes 1.12.2`, `sqlx 0.9.1`, `hickory-resolver 0.26.4`, `url 2.5.9`, `ipnet 2.12.3`, `html-escape 0.3.1`, `htmd 0.7.0`, `sha2 0.11.3`, `qrcode 0.15.0`, `rmcp 3.12.1`, and `anyhow 1.0.105`).
 
 ## [0.3.2] - 2026-12-06
 
