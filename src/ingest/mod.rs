@@ -930,7 +930,11 @@ fn prepare_candidates(
         let author = extract_first_person(&entry.authors).or_else(|| meta.feed_author.clone());
 
         // Strictly use ONLY explicit feed-supplied timestamps; NEVER substitute `Utc::now()`.
-        let published_at = entry.published.or(entry.updated).map(|dt| dt.timestamp());
+        let published_at = entry
+            .published
+            .as_ref()
+            .or(entry.updated.as_ref())
+            .map(|dt| dt.timestamp().as_second());
 
         let raw_body_html = extract_entry_raw_html(entry);
         let sanitized = sanitize_and_extract_html(&raw_body_html, Some(&effective_base));

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-06
+
+### Changed
+
+- **Feed Parser & Rust Dependency Upgrades (`Cargo.toml`, `src/ingest/mod.rs`)**:
+  - Upgraded `feed-rs` (`3.0 -> 3.1.0`, adapting entry timestamp extraction to `dt.timestamp().as_second()` for `jiff` so both locked and fresh source builds compile cleanly), `dom_smoothie` (`0.19 -> 0.20.0`), `htmd` (`0.5 -> 0.6.1`), `lettre` (`0.11.25`), and `rand` (`0.10.4`).
+- **WebUI & Documentation Dependency Upgrades (`web/package.json`, `docs/package.json`)**:
+  - Upgraded WebUI dependencies (`vite` `8.4.1`, `lucide-react` `1.88.0`, `@tanstack/react-query` `5.108.5`, `tailwind-merge` `3.7.3`, `@types/react` `19.3.3`) and documentation toolchain (`vue` `3.5.47`, `wrangler` `4.171.0`).
+- **Documentation Site Name SEO & Maintenance Automation (`docs/.vitepress/config.mts`, `.github/dependabot.yml`)**:
+  - Added Schema.org `WebSite` structured data (`@graph` alongside `SoftwareApplication`), `<meta name="application-name" content="FeedCourier">`, and PNG/Apple Touch icon links on the documentation homepage so search engines consistently display **FeedCourier** as the site name for `feedcourier.ellery.me`.
+  - Grouped monthly Dependabot version updates per ecosystem (`cargo`, `web`, `docs`, `github-actions`) to prevent lockfile merge conflicts across concurrent bot PRs.
+
 ## [0.3.1] - 2026-11-25
 
 ### Added
@@ -274,7 +286,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Encrypted Credential Vault & Scoped Auth**: Channel credentials are encrypted at rest with `ChaCha20-Poly1305` AEAD (`master.key`, `0600`); WebUI administrator passwords use `Argon2id` PHC hashing with `HttpOnly` session cookies (`fc_session`); and `/mcp` Bearer tokens are stored exclusively as `SHA-256` hashes.
 - **MCP Trust Boundaries & Untrusted Content Framing**: Channel secrets and recipient targets (email addresses, `chat_id`, `data_source_id`) are strictly locked to the WebUI and opaque to `/mcp` tools, while untrusted external feed text surfaced to AI agents is sanitized, truncated, and isolated inside `<untrusted_feed_content>` XML boundary tags (`src/mcp/sanitize.rs`), complemented by `ammonia` HTML sanitization across ingest and delivery pipelines.
 
-[Unreleased]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ElleryHe/FeedCourier/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ElleryHe/FeedCourier/compare/v0.1.6...v0.2.0
 [0.1.6]: https://github.com/ElleryHe/FeedCourier/compare/v0.1.5...v0.1.6
