@@ -130,10 +130,19 @@ On the **Tasks** page, status badges, HTTP/SMTP status codes, attempt counters, 
 | **Delivered** / HTTP `2xx` (excluding `202`) / SMTP `2xx` | **Green** |
 | **Retrying** / **Deferred** / `202 Accepted` (async) / `429` or other recoverable responses | **Amber (Yellow)** |
 | **Dead Letter** / permanent `4xx` / `5xx` | **Red** |
-| **Queued** | **Gray** |
+| **Queued** / **Ignored** | **Gray** (muted for archived `ignored` tasks) |
 | **Attempt Count**: `1` / `≥ 2` / reached max (`6`) | **Neutral** / **Amber** / **Red** |
 
 Diagnostic log lines inherit the color of their task status, so informational delivery logs on succeeded tasks render in green rather than red.
+
+### Inspecting & Resolving Dead-Letter Tasks
+
+Starting in `v0.3.3`, unresolved **`dead_letter`** tasks block entry payload garbage collection so full RSS metadata and retry capability remain intact **past `RETENTION_HOURS`** until you explicitly resolve them:
+
+- **RSS Entry Metadata Inspector**: Click any task on the **Tasks** page to open the **Task Inspector** and view its **RSS Entry Metadata** panel (`GET /api/v1/tasks/{id}/entry` or MCP [`get_task_entry`](/mcp/tools)) — displaying feed title/URL, canonical link, author, publish time, summary text, media attachments (including video `poster_url`), and payload retention state (`payload_purged`).
+- **Retry**: Requeue specific failed/dead-letter/ignored tasks or all `dead_letter` tasks (`POST /api/v1/tasks/retry` or MCP `resolve_failed_deliveries` with `action: "retry"`).
+- **Ignore (`ignored` status)**: Archive specific failed tasks or all `dead_letter` tasks (`POST /api/v1/tasks/ignore` or MCP `resolve_failed_deliveries` with `action: "ignore"`). Ignoring preserves audit history, clears red dead-letter alerts, and releases the underlying entry payload for normal `RETENTION_HOURS` GC (and can still be retried by ID if the payload has not been purged yet).
+- **Delete**: Permanently remove failed, dead-letter, or ignored task rows (`POST /api/v1/tasks/delete` or MCP `resolve_failed_deliveries` with `action: "delete"`, with optional `include_ignored: true` for bulk cleanup). Deleting tasks **preserves permanent `entries.fingerprint_sha256` deduplication**, so future feed polls will never re-enqueue deleted articles.
 
 ---
 
@@ -196,7 +205,7 @@ FeedCourier emits redacted, structured logs to **stdout** (`docker logs`, switch
 
 A background task runs every **1 hour** and performs four maintenance tasks:
 
-1. **Delivered Content Cleanup**: Once an article is older than `RETENTION_HOURS` (default `24` hours) and has no pending or retrying delivery tasks, its cached HTML body, text summary, and media attachment list are cleared. The compact SHA-256 content hash is kept permanently so the article will not be delivered again.
+1. **Delivered Content Cleanup**: Once an article is older than `RETENTION_HOURS` (default `24` hours) and has no active (`queued`, `delivering`, `retrying`, `deferred`) or unresolved **`dead_letter`** delivery tasks, its cached metadata, HTML body, text summary, and media attachment list are cleared. Unresolved `dead_letter` tasks hold payload retention past `RETENTION_HOURS` until retried, ignored (`ignored`), or deleted. The compact SHA-256 content hash (`entries.fingerprint_sha256`) is kept permanently so the article will not be delivered again.
 2. **Quota Ledger Pruning**: Removes `delivery_quota_ledger` rows older than 24 hours (`86,400` seconds), keeping rolling 1-hour and 24-hour quota counts compact while preserving quota usage across feed/route/destination deletions and Clear cache.
 3. **Expired Session Cleanup**: Removes expired WebUI login sessions.
 4. **Database Statistics Update**: Runs `PRAGMA optimize` to keep SQLite query planner statistics up to date.

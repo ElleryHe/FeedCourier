@@ -1,10 +1,10 @@
 ---
-description: "Reference for FeedCourier's 10 MCP tools covering feed status inspection, secret-free plugin discovery (list_plugins), article preview, failed delivery diagnostics, feed management, route and plugin configuration, global queue control, and debug push."
+description: "Reference for FeedCourier's 12 MCP tools covering feed status inspection, secret-free plugin discovery (list_plugins), failed delivery and RSS entry metadata diagnostics (get_task_entry), dead-letter resolution (resolve_failed_deliveries), article preview, feed management, route and plugin configuration, global queue control, and debug push."
 ---
 
 # Tools Overview
 
-FeedCourier exposes **10 structured MCP tools** across two permission scopes (`readonly` and `admin`). All tools return structured JSON responses.
+FeedCourier exposes **12 structured MCP tools** across two permission scopes (**5 `readonly`** and **7 `admin`**). All tools return structured JSON responses.
 
 ---
 
@@ -12,16 +12,18 @@ FeedCourier exposes **10 structured MCP tools** across two permission scopes (`r
 
 | Tool Name | Minimum Scope | Modifies State? | Purpose |
 | :--- | :--- | :--- | :--- |
-| [`list_feeds_status`](#1-list-feeds-status) | `readonly` | No | View system overview counters, redacted channel accounts and destinations (ID, name, kind, enabled only), active routes (including `plugins`), and feed health. |
+| [`list_feeds_status`](#1-list-feeds-status) | `readonly` | No | View system overview counters, redacted channel accounts and destinations (ID, name, kind, enabled only), active routes (including `plugins` and `show_read_original`), and feed health. |
 | [`list_plugins`](#2-list-plugins) | `readonly` | No | List installed plugins and their provider instances (IDs, names, hooks, enabled status only — strictly zero secrets or API URLs). |
-| [`inspect_failed_deliveries`](#3-inspect-failed-deliveries) | `readonly` | No | Inspect delivery tasks in `dead_letter`, `retrying`, `deferred`, `queued`, or `all` states. |
-| [`preview_feed_latest`](#4-preview-feed-latest) | `readonly` | No | Fetch up to 10 recent entries from a URL or `feed_id` to test full-text extraction and content filters. |
-| [`manage_feed`](#5-manage-feed) | `admin` | Yes | Add, update, pause, resume, clear cache, or delete a feed subscription. |
-| [`configure_route`](#6-configure-route) | `admin` | Yes | Create, update, or delete a delivery route linked to an existing trusted `destination_id` (or legacy single-destination `channel_id`), including per-route `plugins` bindings. |
-| [`reset_and_poll_feed`](#7-reset-and-poll-feed) | `admin` | Yes | Reset failure counters on a feed and trigger an immediate poll. |
-| [`retry_dead_tasks`](#8-retry-dead-tasks) | `admin` | Yes | Requeue failed delivery tasks by `task_ids` or `all_dead_letter: true`. |
-| [`manage_outbox_queue`](#9-manage-outbox-queue) | `admin` | Yes | Check, pause, or resume the global delivery queue (optionally with a scheduled resume). |
-| [`test_push_feed_entry`](#10-test-push-feed-entry) | `admin` | No (stateless) | Debug push of one feed entry to a trusted `destination_id` (or legacy single-destination `channel_id`) without fingerprints, queue, or quota. |
+| [`inspect_failed_deliveries`](#3-inspect-failed-deliveries) | `readonly` | No | Inspect delivery tasks in `dead_letter`, `ignored`, `retrying`, `deferred`, `queued`, or `all` states. |
+| [`get_task_entry`](#4-get-task-entry) | `readonly` | No | Inspect full underlying RSS entry and feed metadata (`title`, `canonical_url`, `feed_title`, `feed_url`, `author`, `published_at`, `summary_text`, `media`, `payload_purged`) for a delivery task ID. |
+| [`preview_feed_latest`](#5-preview-feed-latest) | `readonly` | No | Fetch up to 10 recent entries from a URL or `feed_id` to test full-text extraction and content filters. |
+| [`manage_feed`](#6-manage-feed) | `admin` | Yes | Add, update, pause, resume, clear cache, or delete a feed subscription. |
+| [`configure_route`](#7-configure-route) | `admin` | Yes | Create, update, or delete a delivery route linked to an existing trusted `destination_id` (or legacy single-destination `channel_id`), including per-route `plugins` bindings and `show_read_original`. |
+| [`reset_and_poll_feed`](#8-reset-and-poll-feed) | `admin` | Yes | Reset failure counters on a feed and trigger an immediate poll. |
+| [`retry_dead_tasks`](#9-retry-dead-tasks) | `admin` | Yes | Requeue failed delivery tasks by `task_ids` (including retained `ignored` tasks) or `all_dead_letter: true`. |
+| [`resolve_failed_deliveries`](#10-resolve-failed-deliveries) | `admin` | Yes | Resolve failed or dead-letter delivery tasks via `action: "retry"`, `"ignore"` (archive & release payload GC), or `"delete"` (remove task rows while preserving permanent deduplication). |
+| [`manage_outbox_queue`](#11-manage-outbox-queue) | `admin` | Yes | Check, pause, or resume the global delivery queue (optionally with a scheduled resume). |
+| [`test_push_feed_entry`](#12-test-push-feed-entry) | `admin` | No (stateless) | Debug push of one feed entry to a trusted `destination_id` (or legacy single-destination `channel_id`) without fingerprints, queue, or quota. |
 
 ::: info WebUI-Only Security Boundaries
 Channel account/destination creation, plugin provider credentials (such as YOURLS API URLs and tokens), and SMTP recipient verification/unsubscription are **WebUI-only** and cannot be mutated over `/mcp`.
@@ -59,7 +61,7 @@ Returns system-wide counters (`overview`), redacted channel accounts (`channels`
 
 ### 2. `list_plugins` {#2-list-plugins}
 
-Returns a secret-free catalog of all installed plugins and their configured provider instances so AI assistants can discover valid `plugin_id` and `provider_id` integers for [`configure_route`](#6-configure-route) without ever seeing provider URLs, signature tokens, usernames, or passwords.
+Returns a secret-free catalog of all installed plugins and their configured provider instances so AI assistants can discover valid `plugin_id` and `provider_id` integers for [`configure_route`](#7-configure-route) without ever seeing provider URLs, signature tokens, usernames, or passwords.
 
 #### Input Parameters
 Takes an empty object `{}` (no parameters).
@@ -71,7 +73,7 @@ Takes an empty object `{}` (no parameters).
     {
       "id": "link-rewrite",
       "name": "Link Rewrite (YOURLS)",
-      "version": "0.3.1",
+      "version": "0.3.3",
       "api_version": "1",
       "kind": "processor",
       "runtime": "builtin",
@@ -101,7 +103,7 @@ Retrieves delivery tasks along with their route, channel account, destination (`
 #### Input Parameters
 | Parameter | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `status` | `string?` | Optional | Filter by `"dead_letter"` (default), `"retrying"`, `"deferred"`, `"queued"`, or `"all"`. |
+| `status` | `string?` | Optional | Filter by `"dead_letter"` (default), `"ignored"`, `"retrying"`, `"deferred"`, `"queued"`, or `"all"`. |
 | `limit` | `u32?` | Optional | Maximum number of tasks to return (default `20`, range `1..=100`). |
 
 #### Example Call
@@ -120,7 +122,31 @@ Retrieves delivery tasks along with their route, channel account, destination (`
 
 ---
 
-### 4. `preview_feed_latest` {#4-preview-feed-latest}
+### 4. `get_task_entry` {#4-get-task-entry}
+
+Returns full RSS entry and feed metadata (`task_id`, `task_status`, `entry_id`, `feed_id`, `feed_title`, `feed_url`, `feed_site_url`, `fingerprint_sha256`, `published_at`, `discovered_at`, `payload_purged`, `payload_purged_at`, `title`, `canonical_url`, `author`, `summary_text`, `first_sentence`, and `media` including optional `poster_url`) for a given delivery task ID so assistants can troubleshoot dead-letter or failed deliveries. External untrusted text fields (`feed_title`, `title`, `author`, `summary_text`, `first_sentence`) are sanitized and wrapped in `<untrusted_feed_content>`, and raw HTML is omitted.
+
+#### Input Parameters
+| Parameter | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `task_id` | `i64` | **Yes** | Delivery task ID whose associated RSS entry metadata should be inspected. |
+
+#### Example Call
+```json
+{
+  "name": "get_task_entry",
+  "arguments": {
+    "task_id": 42
+  }
+}
+```
+
+#### Example Prompt
+> *"Inspect the RSS entry metadata for dead-letter task #42 and check its media attachments and canonical link."*
+
+---
+
+### 5. `preview_feed_latest` {#5-preview-feed-latest}
 
 Fetches and parses a feed live without writing to the database. Returns up to `10` latest entries, optionally runs full-text extraction on up to the top `3` entries when `fetch_full_content: true`, and tests optional keyword or regex filters.
 
@@ -157,10 +183,10 @@ Fetches and parses a feed live without writing to the database. Returns up to `1
 ## Configuration & Operational Tools (`admin` Scope Only)
 
 ::: warning Requires `admin` Token Scope
-Calling any of the six tools below with a `readonly` token returns an `"insufficient_scope"` error without making changes.
+Calling any of the seven tools below with a `readonly` token returns an `"insufficient_scope"` error without making changes.
 :::
 
-### 5. `manage_feed` {#5-manage-feed}
+### 6. `manage_feed` {#6-manage-feed}
 
 Adds, updates, pauses, resumes, clears the cache of, or deletes a feed subscription. On `"add"`, FeedCourier performs an initial poll right away (with `silent_init: true` enabled by default so existing historical articles are recorded without flooding your channels). If the initial request is blocked by private network protection, the new feed record is rolled back automatically.
 
@@ -214,7 +240,7 @@ Adds, updates, pauses, resumes, clears the cache of, or deletes a feed subscript
 
 ---
 
-### 6. `configure_route` {#6-configure-route}
+### 7. `configure_route` {#7-configure-route}
 
 Creates, updates, or deletes a delivery route that connects feeds/tags and content filters to an existing trusted `destination_id` created in the WebUI (discoverable via `list_feeds_status`). For backward compatibility, `channel_id` is still accepted if that channel account owns **exactly one** destination; if the account has multiple destinations, an error is returned asking for `destination_id`.
 
@@ -234,6 +260,7 @@ Creates, updates, or deletes a delivery route that connects feeds/tags and conte
 | `exclude_regex` | `string?` | Optional | Regular expression that excludes matching entries (`""` clears on `"update"`). |
 | `telegram_mode` | `string?` | Optional | Telegram mode: `"rich_message"` (default), `"compact_card"`, or `"media_mode"`. |
 | `link_preview` | `bool?` | Optional | Enable link preview in compact/text Telegram messages (`true` by default). |
+| `show_read_original` | `bool?` | Optional | Show outbound `"Read original"` / `"阅读原文"` inline button (`rich_message` & `compact_card`) and trailing `Link` / `链接` line (`media_mode`) on Telegram (`true` by default). |
 | `locale` | `string?` | Optional | Delivery language of this route: `"en"` or `"zh-CN"`. |
 | `timezone` | `string?` | Optional | Optional per-route IANA timezone override (e.g., `"Asia/Shanghai"`; `""` clears on `"update"` to inherit the system timezone). Governs delivery windows, SMTP article timestamps, and Telegram rich-message footer timestamps. |
 | `active_windows` | `{start, end}[]?` | Optional | Daily delivery windows in the **route timezone** (inheriting system timezone) with DST-safe boundaries, e.g. `[{"start":"08:00","end":"22:00"}]`. `end` earlier than `start` wraps midnight; only `00:00`–`00:00` (or `[]`) means all day—other `start == end` windows are rejected with a validation error. |
@@ -252,6 +279,7 @@ Creates, updates, or deletes a delivery route that connects feeds/tags and conte
     "match_tags": ["rust"],
     "telegram_mode": "rich_message",
     "link_preview": true,
+    "show_read_original": true,
     "locale": "en",
     "timezone": "America/New_York",
     "active_windows": [{ "start": "08:00", "end": "22:00" }],
@@ -270,7 +298,7 @@ Tasks outside a route's window or weekdays are still queued and are delivered at
 
 ---
 
-### 7. `reset_and_poll_feed` {#7-reset-and-poll-feed}
+### 8. `reset_and_poll_feed` {#8-reset-and-poll-feed}
 
 Resets a feed's consecutive failure counter, restores a `circuit_open` or `backoff` feed back to `active`, and runs an immediate poll.
 
@@ -294,9 +322,9 @@ Resets a feed's consecutive failure counter, restores a `circuit_open` or `backo
 
 ---
 
-### 8. `retry_dead_tasks` {#8-retry-dead-tasks}
+### 9. `retry_dead_tasks` {#9-retry-dead-tasks}
 
-Requeues specific failed tasks (`task_ids`) or all `dead_letter` tasks whose article bodies are still within the retention window (`all_dead_letter: true`), setting their status back to `queued` for immediate delivery.
+Requeues specific failed tasks (`task_ids`, supporting `dead_letter`, `retrying`, `deferred`, or `ignored` tasks whose payloads remain retained) or all `dead_letter` tasks whose article bodies are still retained (`all_dead_letter: true`), setting their status back to `queued` for immediate delivery. For ignoring or deleting failed tasks as well, see [`resolve_failed_deliveries`](#10-resolve-failed-deliveries).
 
 #### Input Parameters
 | Parameter | Type | Required | Description |
@@ -319,7 +347,46 @@ Requeues specific failed tasks (`task_ids`) or all `dead_letter` tasks whose art
 
 ---
 
-### 9. `manage_outbox_queue` {#9-manage-outbox-queue}
+### 10. `resolve_failed_deliveries` {#10-resolve-failed-deliveries}
+
+Resolves failed or dead-letter delivery tasks in one unified tool:
+- **`"retry"`**: Requeues specific tasks (`task_ids`) or all `dead_letter` tasks (`all_dead_letter: true`) whose payloads are still retained and wakes the outbox dispatcher immediately.
+- **`"ignore"`**: Marks specific failed tasks or all `dead_letter` tasks as `ignored` — archiving task history, clearing red dead-letter alerts, and releasing entry payload GC once `RETENTION_HOURS` elapses.
+- **`"delete"`**: Permanently deletes failed/dead-letter/ignored task rows (optionally including `ignored` tasks when `all_dead_letter: true` and `include_ignored: true`) while **preserving permanent `entries.fingerprint_sha256` deduplication** so re-polling never re-enqueues deleted items.
+
+#### Input Parameters
+| Parameter | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `action` | `string` | **Yes** | Operation to perform: `"retry"`, `"ignore"`, or `"delete"`. |
+| `task_ids` | `i64[]?` | Conditional | Specific task IDs to act on (required unless `all_dead_letter: true`). |
+| `all_dead_letter` | `bool?` | Conditional | Set `true` to apply `action` to all `dead_letter` tasks. |
+| `include_ignored` | `bool?` | Optional | For `action: "delete"` with `all_dead_letter: true`, also delete `ignored` tasks (`false` by default). |
+
+#### Example Call
+```json
+{
+  "name": "resolve_failed_deliveries",
+  "arguments": {
+    "action": "ignore",
+    "task_ids": [42, 43]
+  }
+}
+```
+
+#### Example Response
+```json
+{
+  "action": "ignore",
+  "affected_count": 2
+}
+```
+
+#### Example Prompt
+> *"Ignore dead-letter tasks #42 and #43 so their alerts clear and their entry payloads can be garbage-collected."*
+
+---
+
+### 11. `manage_outbox_queue` {#11-manage-outbox-queue}
 
 Reads or changes the global delivery queue state. While paused, feeds are still polled and tasks accumulate; on resume all due tasks across feeds are delivered oldest-first by article publish time (falling back to discovery time).
 
@@ -348,7 +415,7 @@ Without `resume_in_minutes` or `resume_at`, a pause lasts until `"resume"` is ca
 
 ---
 
-### 10. `test_push_feed_entry` {#10-test-push-feed-entry}
+### 12. `test_push_feed_entry` {#12-test-push-feed-entry}
 
 Debug push: fetches a feed entry live and delivers it to a trusted destination once. It is **stateless**: it creates no fingerprints, does not enter the queue, and does not use route filters, time windows, or quotas. Notion pages use a `test-` prefixed `FC-ID`. Downstream failures are returned as a diagnostic result instead of an error.
 
@@ -364,6 +431,7 @@ Debug push: fetches a feed entry live and delivers it to a trusted destination o
 | `use_proxy` | `bool?` | Optional | Use the configured outbound proxy when fetching. |
 | `telegram_mode` | `string?` | Optional | `"rich_message"`, `"compact_card"`, or `"media_mode"` (Telegram destinations). |
 | `link_preview` | `bool?` | Optional | Telegram link preview toggle. |
+| `show_read_original` | `bool?` | Optional | Show outbound `"Read original"` button / MediaMode link line on Telegram (`true` by default). |
 | `locale` | `string?` | Optional | Delivery language: `"en"` or `"zh-CN"`. |
 | `timezone` | `string?` | Optional | Optional IANA timezone for article timestamps (inherits system timezone when omitted). |
 

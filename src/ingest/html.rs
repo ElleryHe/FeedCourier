@@ -3,7 +3,7 @@
 //! (`feedcourier.md` Sections 二.1, 四.1, 五.2).
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ammonia::{Builder, UrlRelative};
 use unicode_segmentation::UnicodeSegmentation;
@@ -597,11 +597,133 @@ fn push_escaped_attr(out: &mut String, val: &str) {
     }
 }
 
+/// Returns `true` if the MIME type or URL path looks like an HLS (`.m3u8`) playlist.
+pub fn is_hls_media(mime_type: Option<&str>, url: &str) -> bool {
+    if let Some(mime) = mime_type {
+        let lower = mime.trim().to_ascii_lowercase();
+        let essence = lower.split(';').next().unwrap_or(&lower).trim();
+        if matches!(
+            essence,
+            "application/vnd.apple.mpegurl"
+                | "application/x-mpegurl"
+                | "audio/mpegurl"
+                | "audio/x-mpegurl"
+        ) {
+            return true;
+        }
+    }
+    let path = Url::parse(url)
+        .ok()
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|| url.to_ascii_lowercase());
+    path.ends_with(".m3u8") || path.ends_with(".m3u")
+}
+
+fn flush_pending_video_sources(
+    pending: &mut Vec<(String, Option<String>)>,
+    video_poster: &Option<String>,
+    video_caption: &Option<String>,
+    seen_urls: &mut HashSet<String>,
+    media: &mut Vec<MediaAttachment>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    // Prefer a direct non-HLS video `<source>` (e.g. MP4/WebM) when the same `<video>` offers
+    // multiple `<source>` encodings; otherwise fall back to the first HLS `.m3u8` source.
+    let chosen_idx = pending
+        .iter()
+        .position(|(url, mime)| !is_hls_media(mime.as_deref(), url))
+        .unwrap_or(0);
+    let (src, mime) = pending.swap_remove(chosen_idx);
+    pending.clear();
+    if seen_urls.insert(src.clone()) {
+        media.push(MediaAttachment {
+            url: src,
+            mime_type: mime,
+            kind: MediaAttachmentKind::Video,
+            length_bytes: None,
+            caption: video_caption.clone(),
+            poster_url: video_poster.clone(),
+        });
+    }
+}
+
+/// Extract a map of `<video>`/`<source>` URL → `poster` thumbnail URL from HTML so delivery
+/// adapters (such as Telegram `RichMessage` and `MediaMode`) can attach cover thumbnails even
+/// for entries persisted before `poster_url` existed in `entries.media_json`.
+pub fn extract_video_posters_from_html(html: &str) -> HashMap<String, String> {
+    let mut posters = HashMap::new();
+    let mut active_poster: Option<String> = None;
+
+    let bytes = html.as_bytes();
+    let mut idx = 0;
+
+    while idx < bytes.len() {
+        let Some(rel_lt) = html[idx..].find('<') else {
+            break;
+        };
+        let lt = idx + rel_lt;
+        let Some(tag_end) = find_html_tag_end(&html[lt..]) else {
+            break;
+        };
+        let full_tag = &html[lt + 1..lt + tag_end];
+        idx = lt + tag_end + 1;
+
+        let trimmed = full_tag.trim_start();
+        if let Some(closing) = trimmed.strip_prefix('/') {
+            if closing.trim().eq_ignore_ascii_case("video") {
+                active_poster = None;
+            }
+            continue;
+        }
+
+        let (tag_name, attr_str) = split_tag_name_and_attrs(trimmed);
+        let tag_lower = tag_name.to_ascii_lowercase();
+        let (attrs, self_closing) = parse_tag_attrs_and_self_closing(attr_str);
+
+        let attr_val = |key: &str| -> Option<String> {
+            attrs
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(key))
+                .and_then(|a| a.value.as_deref())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
+        match tag_lower.as_str() {
+            "video" => {
+                let poster = attr_val("poster").filter(|p| is_http_or_https(p));
+                if let Some(ref p) = poster
+                    && let Some(src) = attr_val("src").filter(|u| is_http_or_https(u))
+                {
+                    posters.entry(src).or_insert_with(|| p.clone());
+                }
+                active_poster = if self_closing { None } else { poster };
+            }
+            "source" => {
+                if let Some(ref p) = active_poster
+                    && let Some(src) = attr_val("src").filter(|u| is_http_or_https(u))
+                {
+                    posters.entry(src).or_insert_with(|| p.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    posters
+}
+
 /// Extract inline `<img>`, `<video>`, `<audio>`, and `<source>` media attachments from sanitized HTML.
 pub fn extract_inline_media_from_html(sanitized_html: &str) -> Vec<MediaAttachment> {
     let mut media = Vec::new();
     let mut seen_urls = HashSet::new();
     let mut media_context: Option<MediaAttachmentKind> = None;
+    let mut video_poster: Option<String> = None;
+    let mut video_caption: Option<String> = None;
+    let mut video_has_direct_src = false;
+    let mut pending_video_sources: Vec<(String, Option<String>)> = Vec::new();
 
     let bytes = sanitized_html.as_bytes();
     let mut idx = 0;
@@ -620,7 +742,23 @@ pub fn extract_inline_media_from_html(sanitized_html: &str) -> Vec<MediaAttachme
         let trimmed = full_tag.trim_start();
         if let Some(closing) = trimmed.strip_prefix('/') {
             let close_name = closing.trim().to_ascii_lowercase();
-            if matches!(close_name.as_str(), "video" | "audio" | "picture") {
+            if close_name == "video" {
+                if !video_has_direct_src {
+                    flush_pending_video_sources(
+                        &mut pending_video_sources,
+                        &video_poster,
+                        &video_caption,
+                        &mut seen_urls,
+                        &mut media,
+                    );
+                } else {
+                    pending_video_sources.clear();
+                }
+                video_poster = None;
+                video_caption = None;
+                video_has_direct_src = false;
+                media_context = None;
+            } else if matches!(close_name.as_str(), "audio" | "picture") {
                 media_context = None;
             }
             continue;
@@ -652,14 +790,25 @@ pub fn extract_inline_media_from_html(sanitized_html: &str) -> Vec<MediaAttachme
                         kind: MediaAttachmentKind::Image,
                         length_bytes: None,
                         caption,
+                        poster_url: None,
                     });
                 }
             }
             "video" => {
-                if !self_closing {
-                    media_context = Some(MediaAttachmentKind::Video);
+                if !pending_video_sources.is_empty() && !video_has_direct_src {
+                    flush_pending_video_sources(
+                        &mut pending_video_sources,
+                        &video_poster,
+                        &video_caption,
+                        &mut seen_urls,
+                        &mut media,
+                    );
                 }
-                if let Some(src) = attr_val("src")
+                pending_video_sources.clear();
+
+                let poster = attr_val("poster").filter(|p| is_http_or_https(p));
+                let title = attr_val("title");
+                let has_direct_src = if let Some(src) = attr_val("src")
                     && is_http_or_https(&src)
                     && seen_urls.insert(src.clone())
                 {
@@ -668,8 +817,23 @@ pub fn extract_inline_media_from_html(sanitized_html: &str) -> Vec<MediaAttachme
                         url: src,
                         kind: MediaAttachmentKind::Video,
                         length_bytes: None,
-                        caption: attr_val("title"),
+                        caption: title.clone(),
+                        poster_url: poster.clone(),
                     });
+                    true
+                } else {
+                    false
+                };
+
+                if !self_closing {
+                    media_context = Some(MediaAttachmentKind::Video);
+                    video_poster = poster;
+                    video_caption = title;
+                    video_has_direct_src = has_direct_src;
+                } else {
+                    video_poster = None;
+                    video_caption = None;
+                    video_has_direct_src = false;
                 }
             }
             "audio" => {
@@ -686,6 +850,7 @@ pub fn extract_inline_media_from_html(sanitized_html: &str) -> Vec<MediaAttachme
                         kind: MediaAttachmentKind::Audio,
                         length_bytes: None,
                         caption: attr_val("title"),
+                        poster_url: None,
                     });
                 }
             }
@@ -701,22 +866,38 @@ pub fn extract_inline_media_from_html(sanitized_html: &str) -> Vec<MediaAttachme
                 }
                 if let Some(src) = attr_val("src")
                     && is_http_or_https(&src)
-                    && seen_urls.insert(src.clone())
                 {
                     let mime = attr_val("type").or_else(|| guess_mime_from_url(&src));
-                    let kind =
-                        media_context.unwrap_or_else(|| classify_media_kind(mime.as_deref(), &src));
-                    media.push(MediaAttachment {
-                        url: src,
-                        mime_type: mime,
-                        kind,
-                        length_bytes: None,
-                        caption: None,
-                    });
+                    if media_context == Some(MediaAttachmentKind::Video) {
+                        if !video_has_direct_src {
+                            pending_video_sources.push((src, mime));
+                        }
+                    } else if seen_urls.insert(src.clone()) {
+                        let kind = media_context
+                            .unwrap_or_else(|| classify_media_kind(mime.as_deref(), &src));
+                        media.push(MediaAttachment {
+                            url: src,
+                            mime_type: mime,
+                            kind,
+                            length_bytes: None,
+                            caption: None,
+                            poster_url: None,
+                        });
+                    }
                 }
             }
             _ => {}
         }
+    }
+
+    if !video_has_direct_src {
+        flush_pending_video_sources(
+            &mut pending_video_sources,
+            &video_poster,
+            &video_caption,
+            &mut seen_urls,
+            &mut media,
+        );
     }
 
     media
@@ -724,6 +905,10 @@ pub fn extract_inline_media_from_html(sanitized_html: &str) -> Vec<MediaAttachme
 
 /// Classify [`MediaAttachmentKind`] from optional MIME type and URL file extension.
 pub fn classify_media_kind(mime_type: Option<&str>, url: &str) -> MediaAttachmentKind {
+    if is_hls_media(mime_type, url) {
+        return MediaAttachmentKind::Video;
+    }
+
     if let Some(mime) = mime_type {
         let lower = mime.trim().to_ascii_lowercase();
         let essence = lower.split(';').next().unwrap_or(&lower).trim();
@@ -887,6 +1072,18 @@ pub fn html_to_plain_text(html: &str) -> String {
                     skip_until_close = Some("style");
                     continue;
                 }
+                // Strip fallback text inside `<video>`/`<audio>` (e.g. "Your browser does not
+                // support HTML5 video playback.") so it never pollutes summaries or captions.
+                "video" => {
+                    skip_until_close = Some("video");
+                    raw_text.push('\n');
+                    continue;
+                }
+                "audio" => {
+                    skip_until_close = Some("audio");
+                    raw_text.push('\n');
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -914,17 +1111,194 @@ pub fn html_to_plain_text(html: &str) -> String {
     paragraphs.join("\n")
 }
 
-/// Produce a bounded plain-text summary (`<= MAX_SUMMARY_CHARS`).
+/// Convert HTML into clean structured digest paragraphs suitable for Telegram Compact Card and
+/// plain-text readers: preserves paragraph boundaries (`\n\n`), prefixes `<li>` entries with
+/// `• `, and strips `<script>`, `<style>`, `<video>`, and `<audio>` fallback boilerplate.
+pub fn html_to_digest_text(html: &str) -> String {
+    if html.trim().is_empty() {
+        return String::new();
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlockKind {
+        Paragraph,
+        ListItem,
+    }
+
+    let mut blocks: Vec<(BlockKind, String)> = Vec::new();
+    let mut current_kind = BlockKind::Paragraph;
+    let mut current = String::new();
+    let mut in_li = false;
+
+    let flush = |blocks: &mut Vec<(BlockKind, String)>, kind: BlockKind, buf: &mut String| {
+        let collapsed: String = buf.split_whitespace().collect::<Vec<_>>().join(" ");
+        buf.clear();
+        if !collapsed.is_empty() {
+            blocks.push((kind, collapsed));
+        }
+    };
+
+    let bytes = html.as_bytes();
+    let mut idx = 0;
+    let mut skip_until_close: Option<&'static str> = None;
+
+    while idx < bytes.len() {
+        if let Some(close_tag) = skip_until_close {
+            let pat = format!("</{close_tag}");
+            let mut scan = idx;
+            let mut closed_at = None;
+            while let Some(pos) = find_ascii_case_insensitive(&html[scan..], &pat) {
+                let close_start = scan + pos;
+                let after_name = close_start + pat.len();
+                let valid_boundary = after_name >= bytes.len()
+                    || bytes[after_name] == b'>'
+                    || bytes[after_name] == b'/'
+                    || bytes[after_name].is_ascii_whitespace();
+                if valid_boundary && let Some(end_gt) = html[after_name..].find('>') {
+                    closed_at = Some(after_name + end_gt + 1);
+                    break;
+                }
+                scan = after_name;
+            }
+            if let Some(next_idx) = closed_at {
+                idx = next_idx;
+                skip_until_close = None;
+                continue;
+            }
+            break;
+        }
+
+        let Some(rel_lt) = html[idx..].find('<') else {
+            current.push_str(&decode_basic_html_entities(&html[idx..]));
+            break;
+        };
+        let lt = idx + rel_lt;
+        if lt > idx {
+            current.push_str(&decode_basic_html_entities(&html[idx..lt]));
+        }
+
+        if html[lt..].starts_with("<!--") {
+            if let Some(end_comment) = html[lt + 4..].find("-->") {
+                idx = lt + 4 + end_comment + 3;
+                continue;
+            }
+            break;
+        }
+
+        let Some(tag_end) = find_html_tag_end(&html[lt..]) else {
+            break;
+        };
+        let tag_content = html[lt + 1..lt + tag_end].trim();
+        idx = lt + tag_end + 1;
+
+        let is_closing = tag_content.starts_with('/');
+        let clean = tag_content
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .trim();
+        let name_end = clean
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(clean.len());
+        let tag_lower = clean[..name_end].to_ascii_lowercase();
+
+        if !is_closing && !tag_content.ends_with('/') {
+            match tag_lower.as_str() {
+                "script" => {
+                    skip_until_close = Some("script");
+                    continue;
+                }
+                "style" => {
+                    skip_until_close = Some("style");
+                    continue;
+                }
+                "video" => {
+                    flush(&mut blocks, current_kind, &mut current);
+                    skip_until_close = Some("video");
+                    continue;
+                }
+                "audio" => {
+                    flush(&mut blocks, current_kind, &mut current);
+                    skip_until_close = Some("audio");
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        match tag_lower.as_str() {
+            "li" => {
+                flush(&mut blocks, current_kind, &mut current);
+                if is_closing {
+                    in_li = false;
+                    current_kind = BlockKind::Paragraph;
+                } else {
+                    in_li = true;
+                    current_kind = BlockKind::ListItem;
+                }
+            }
+            "ul" | "ol" => {
+                flush(&mut blocks, current_kind, &mut current);
+                if is_closing {
+                    in_li = false;
+                    current_kind = BlockKind::Paragraph;
+                }
+            }
+            "p" | "br" | "div" | "article" | "section" | "header" | "footer" | "blockquote"
+            | "pre" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr" | "figcaption"
+            | "figure" => {
+                flush(&mut blocks, current_kind, &mut current);
+                current_kind = if in_li {
+                    BlockKind::ListItem
+                } else {
+                    BlockKind::Paragraph
+                };
+            }
+            "td" | "th" => {
+                current.push(' ');
+            }
+            _ => {}
+        }
+    }
+    flush(&mut blocks, current_kind, &mut current);
+
+    let mut out = String::new();
+    let mut prev_kind: Option<BlockKind> = None;
+    for (kind, text) in blocks {
+        if let Some(pk) = prev_kind {
+            if pk == BlockKind::ListItem && kind == BlockKind::ListItem {
+                out.push('\n');
+            } else {
+                out.push_str("\n\n");
+            }
+        }
+        if kind == BlockKind::ListItem {
+            let trimmed = text.trim_start_matches(['•', '-', '*', ' ']);
+            out.push_str("• ");
+            out.push_str(if trimmed.is_empty() { &text } else { trimmed });
+        } else {
+            out.push_str(&text);
+        }
+        prev_kind = Some(kind);
+    }
+    out
+}
+
+/// Produce a bounded plain-text summary (`<= MAX_SUMMARY_CHARS`) while preserving paragraph breaks.
 pub fn extract_summary_text(plain_text: &str) -> Option<String> {
-    let collapsed = plain_text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
+    let paragraphs: Vec<String> = plain_text
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect();
+    if paragraphs.is_empty() {
         return None;
     }
-    let char_count = collapsed.chars().count();
+    let joined = paragraphs.join("\n\n");
+    let char_count = joined.chars().count();
     if char_count <= MAX_SUMMARY_CHARS {
-        return Some(collapsed);
+        return Some(joined);
     }
-    let truncated: String = collapsed.chars().take(MAX_SUMMARY_CHARS - 1).collect();
+    let truncated: String = joined.chars().take(MAX_SUMMARY_CHARS - 1).collect();
     Some(format!("{}…", truncated.trim_end()))
 }
 

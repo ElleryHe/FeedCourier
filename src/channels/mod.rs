@@ -2,6 +2,7 @@
 //! (Channel Account credentials + Destination targets), route presentation options, checkpoints,
 //! and the `ChannelSender` trait.
 
+pub mod hls;
 pub mod notion;
 pub mod smtp;
 pub mod telegram;
@@ -762,6 +763,10 @@ pub struct RouteOptions {
     pub telegram_mode: TelegramDeliveryMode,
     #[serde(default = "default_true")]
     pub link_preview: bool,
+    /// Show the outbound `"Read original"` / `"阅读原文"` link button (or MediaMode `Link` line)
+    /// on Telegram deliveries (`true` by default).
+    #[serde(default = "default_true")]
+    pub show_read_original: bool,
     /// Delivery template language of this route. `None` inherits the legacy system locale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<AppLocale>,
@@ -794,6 +799,7 @@ impl Default for RouteOptions {
         Self {
             telegram_mode: TelegramDeliveryMode::RichMessage,
             link_preview: true,
+            show_read_original: true,
             locale: None,
             timezone: None,
             active_windows: Vec::new(),

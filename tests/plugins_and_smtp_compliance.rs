@@ -801,6 +801,7 @@ async fn plugin_framework_and_link_rewrite_yourls_end_to_end() {
                 kind: MediaAttachmentKind::Image,
                 length_bytes: None,
                 caption: None,
+                poster_url: None,
             }],
         })
         .await

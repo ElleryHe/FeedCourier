@@ -434,8 +434,8 @@ async fn hidden_debug_mcp_tools_scope_isolation_and_framing() {
     let ro_names: Vec<&str> = ro_tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert_eq!(
         ro_names.len(),
-        10,
-        "readonly tools/list must expose strictly the 10 public tools: {ro_names:?}"
+        12,
+        "readonly tools/list must expose strictly the 12 public tools: {ro_names:?}"
     );
     assert!(
         !ro_names.iter().any(|n| n.starts_with("debug_")),
@@ -478,7 +478,7 @@ async fn hidden_debug_mcp_tools_scope_isolation_and_framing() {
         );
     }
 
-    // 3. Admin token `tools/list` includes the 3 debug_* tools (13 total).
+    // 3. Admin token `tools/list` includes the 3 debug_* tools (15 total).
     let (admin_sid, _) = h.init_session(&h.admin_token).await;
     let (st, _, admin_list) = h
         .mcp_post(
@@ -494,7 +494,7 @@ async fn hidden_debug_mcp_tools_scope_isolation_and_framing() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(admin_names.len(), 13);
+    assert_eq!(admin_names.len(), 15);
     assert!(admin_names.contains(&"debug_query_logs"));
     assert!(admin_names.contains(&"debug_runtime_snapshot"));
     assert!(admin_names.contains(&"debug_trace_task"));

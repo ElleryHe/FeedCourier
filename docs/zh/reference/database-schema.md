@@ -4,12 +4,13 @@ description: "FeedCourier SQLite WAL 数据库表结构参考：涵盖 feedcouri
 
 # SQLite 数据库表结构参考
 
-FeedCourier 的全部业务持久化状态存储于单文件 SQLite WAL 数据库（`<DATA_DIR>/feedcourier.db`）中，而结构化运行日志独立写入运维日志库（`<DATA_DIR>/logs.db` 或可选 ClickHouse，详见[第 9 节](#_9-独立运维日志存储-logs-db-与可选-clickhouse)）。编译期迁移脚本位于仓库 [`migrations/0001_init.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0001_init.sql)、[`migrations/0002_channel_destinations.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0002_channel_destinations.sql)、[`migrations/0003_plugins_and_smtp_compliance.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0003_plugins_and_smtp_compliance.sql) 与 [`migrations/0004_js_plugins.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0004_js_plugins.sql)。
+FeedCourier 的全部业务持久化状态存储于单文件 SQLite WAL 数据库（`<DATA_DIR>/feedcourier.db`）中，而结构化运行日志独立写入运维日志库（`<DATA_DIR>/logs.db` 或可选 ClickHouse，详见[第 9 节](#_9-独立运维日志存储-logs-db-与可选-clickhouse)）。编译期迁移脚本位于仓库 [`migrations/0001_init.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0001_init.sql)、[`migrations/0002_channel_destinations.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0002_channel_destinations.sql)、[`migrations/0003_plugins_and_smtp_compliance.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0003_plugins_and_smtp_compliance.sql)、[`migrations/0004_js_plugins.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0004_js_plugins.sql) 与 [`migrations/0005_dead_letter_management.sql`](https://github.com/ElleryHe/FeedCourier/blob/main/migrations/0005_dead_letter_management.sql)。
 
 对存量数据库执行重大 DDL 迁移前，`Database::connect` 会**先于 SQL 迁移执行** `VACUUM INTO` 生成在线热备快照，并在检测目标文件或伴生 `-wal` / `-shm` 文件冲突时自动追加 UTC 时间戳与序号后缀、备份完成后清理残留 sidecar 文件：
 - 升级 `v0.1.x` → `v0.2.0+`：先生成 `<DATA_DIR>/pre-v0.2.0-backup.db`，再执行 `0002_channel_destinations.sql` 与单事务迁移钩子 `Database::migrate_channels_to_v2`。
 - 升级 `v0.2.x` → `v0.3.0`：只要存量数据库已应用迁移 `0002`、待执行 `0003` 且**任意业务表（`feeds`、`channels` 或 `channel_destinations`）非空**，先生成 `<DATA_DIR>/pre-v0.3.0-backup.db`（若 `VACUUM INTO` 失败则主动清理半截备份文件与 `-wal`/`-shm` sidecar），再执行 `0003_plugins_and_smtp_compliance.sql` 与幂等启动回填 `Database::backfill_legacy_smtp_recipients`。
 - 升级 `v0.3.0` → `v0.3.1`：只要存量数据库已应用迁移 `0003`、待执行 `0004` 且 **`feeds` 或 `channels` 非空**，先经在线 `VACUUM INTO` 生成 `<DATA_DIR>/pre-v0.3.1-backup.db`，再执行 `0004_js_plugins.sql`（扩展 `plugins` 表以持久化进程内 JS 脚本与 SHA-256、重建 `channels` 表以放行 `kind = 'plugin'` 并保留 `sqlite_sequence`、创建 `plugin_events` 持久化事件出队表）。
+- 升级 `v0.3.1` / `v0.3.2` → `v0.3.3`：只要存量数据库已应用迁移 `0004`、待执行 `0005` 且 **`feeds`、`channels` 或 `delivery_tasks` 非空**，先经在线 `VACUUM INTO` 生成 `<DATA_DIR>/pre-v0.3.3-backup.db`，再执行 `0005_dead_letter_management.sql`（重建 `delivery_tasks` 表以扩展 `'ignored'` 状态，同时保留 `sqlite_sequence` 自增水位、全部记录、外键与索引）。
 
 所有时间戳字段均采用 **UTC Unix 纪元秒（`INTEGER`，`unixepoch()`）** 存储，业务表外键关联均启用 **`ON DELETE CASCADE`** 级联清理（`delivery_quota_ledger` 刻意不设外键，确保删除操作不会清空配额计数）。
 
@@ -139,7 +140,7 @@ erDiagram
 
 ## 2. `entries`（去重指纹与条目载荷表）
 
-保存每篇文章的 64 位 SHA-256 指纹以防止重复投递；正文与媒体载荷字段在投递完成且超过 `RETENTION_HOURS` 保留窗口后，由 `NOT EXISTS` 垃圾回收任务置为 `NULL`（详见[系统架构总览](/zh/reference/architecture)）。
+保存每篇文章的 64 位 SHA-256 指纹以防止重复投递；正文、标题与媒体载荷字段在所有关联投递任务脱离活跃及未处理状态（`'queued'`、`'delivering'`、`'retrying'`、`'deferred'`、`'dead_letter'`）且超过 `RETENTION_HOURS` 保留窗口后，由 `NOT EXISTS` 垃圾回收任务置为 `NULL`（详见[系统架构总览](/zh/reference/architecture)）。
 
 | 字段名 | 类型 | 生命周期 | 约束与默认值 | 说明 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -149,13 +150,13 @@ erDiagram
 | `published_at` | `INTEGER` | **持久保留** | `NULL` | 源报文显式声明的原始发布时间戳。 |
 | `discovered_at` | `INTEGER` | **持久保留** | `NOT NULL DEFAULT (unixepoch())` | 首次拉取发现该条目的时间戳（作为 GC 保留窗口起算点）。 |
 | `payload_purged_at` | `INTEGER` | **持久保留** | `NULL` | 正文载荷字段被 GC 回收的时间戳（未回收时为 `NULL`）。 |
-| `title` | `TEXT` | *保留或按需回收* | `NULL` | 清洗后的纯文本文章标题。 |
-| `canonical_url` | `TEXT` | *保留或按需回收* | `NULL` | 剥离营销追踪参数并补全相对路径后的规范化原文链接。 |
-| `author` | `TEXT` | *保留或按需回收* | `NULL` | 文章作者名称。 |
+| `title` | `TEXT` | *临时载荷（GC 回收）* | `NULL` | 清洗后的纯文本文章标题（未处理 `dead_letter` 任务存在期间保留以便排查，待处理并超过 `RETENTION_HOURS` 后回收）。 |
+| `canonical_url` | `TEXT` | *临时载荷（GC 回收）* | `NULL` | 剥离营销追踪参数并补全相对路径后的规范化原文链接。 |
+| `author` | `TEXT` | *临时载荷（GC 回收）* | `NULL` | 文章作者名称。 |
 | `content_html` | `TEXT` | *临时载荷（GC 回收）* | `NULL` | 经 `ammonia` 白名单清洗并补全绝对链接后的 HTML 正文。 |
 | `first_sentence` | `TEXT` | *临时载荷（GC 回收）* | `NULL` | 按 Unicode 句子边界提取的正文首句（用于 Telegram `media_mode` 三行文案）。 |
 | `summary_text` | `TEXT` | *临时载荷（GC 回收）* | `NULL` | 纯文本摘要（用于 Telegram `compact_card`、内容过滤与 MCP 预览）。 |
-| `media_json` | `TEXT` | *临时载荷（GC 回收）* | `NULL` | 媒体资源数组 JSON（汇总 `<enclosure>`、`media:content` 与正文图片/音视频）。 |
+| `media_json` | `TEXT` | *临时载荷（GC 回收）* | `NULL` | 媒体资源 `MediaAttachment` 数组 JSON（汇总 `<enclosure>`、`media:content` 与正文图片/音视频，包含 `url`、`mime_type`、`kind`、`length_bytes`、`caption` 以及可选 `poster_url`，提取自 `<video poster="...">` 或 `<media:thumbnail>`）。 |
 
 - **索引**：
   - `UNIQUE (feed_id, fingerprint_sha256)` —— 幂等插入冲突检测（`INSERT INTO entries ... ON CONFLICT DO NOTHING`）。
@@ -223,7 +224,7 @@ erDiagram
 | `exclude_keywords_json` | `TEXT` | `NOT NULL DEFAULT '[]'` | 排除关键词数组 JSON（命中任意一词即排除）。 |
 | `include_regex` | `TEXT` | `NULL` | 包含正则表达式（非空时必须匹配）。 |
 | `exclude_regex` | `TEXT` | `NULL` | 排除正则表达式（匹配即排除）。 |
-| `options_json` | `TEXT` | `NOT NULL DEFAULT '{}'` | 路由选项 JSON（`RouteOptions`）：`telegram_mode`、`link_preview`、`locale`（路由投递语言）、`timezone`（可选路由级 IANA 时区覆盖，留空继承 `system_settings.timezone`）、`active_windows`（`[{start, end}]`，路由时区下的 `HH:MM` 区间）、`active_weekdays`（`1` = 周一 … `7` = 周日）、`plugin_order`（可选处理器插件执行顺序数组，最多 64 项）以及 `plugins`（`{ "<plugin_id>": { ... } }`）。 |
+| `options_json` | `TEXT` | `NOT NULL DEFAULT '{}'` | 路由选项 JSON（`RouteOptions`）：`telegram_mode`、`link_preview`、`show_read_original`（默认 `true`，控制 Telegram 的「阅读原文」内联按钮 / `media_mode` 末行链接）、`locale`（路由投递语言）、`timezone`（可选路由级 IANA 时区覆盖，留空继承 `system_settings.timezone`）、`active_windows`（`[{start, end}]`，路由时区下的 `HH:MM` 区间）、`active_weekdays`（`1` = 周一 … `7` = 周日）、`plugin_order`（可选处理器插件执行顺序数组，最多 64 项）以及 `plugins`（`{ "<plugin_id>": { ... } }`）。 |
 | `enabled` | `INTEGER` | `NOT NULL DEFAULT 1 CHECK (IN (0, 1))` | 路由启用开关。 |
 | `created_at` / `updated_at` | `INTEGER` | `NOT NULL DEFAULT (unixepoch())` | 创建与更新时间戳。 |
 
@@ -242,14 +243,14 @@ erDiagram
 | `channel_id` | `INTEGER` | `NOT NULL REFERENCES channels(id) ON DELETE CASCADE` | 所属父通道账号 ID（保留用于账号/凭据组级配额统计）。 |
 | `destination_id` | `INTEGER` | `REFERENCES channel_destinations(id) ON DELETE CASCADE` | 目标授信目的地 ID。 |
 | `entry_id` | `INTEGER` | `NOT NULL REFERENCES entries(id) ON DELETE CASCADE` | 关联的条目 ID。受 `UNIQUE (route_id, entry_id)` 唯一约束保护。 |
-| `status` | `TEXT` | `NOT NULL DEFAULT 'queued'` | 状态机枚举：`'queued'`（待处理）、`'delivering'`（租约投递中）、`'delivered'`（已送达）、`'retrying'`（失败重试中）、`'deferred'`（流控/配额延后）、`'dead_letter'`（死信）。 |
+| `status` | `TEXT` | `NOT NULL DEFAULT 'queued'` | 状态机枚举：`'queued'`（待处理）、`'delivering'`（租约投递中）、`'delivered'`（已送达）、`'retrying'`（失败重试中）、`'deferred'`（流控/配额延后）、`'dead_letter'`（死信）、`'ignored'`（已忽略，由 `0005_dead_letter_management.sql` 引入；归档已确认的失败任务、消除红色死信告警并释放正文载荷 GC）。 |
 | `lease_until` | `INTEGER` | `NULL` | 当 `status = 'delivering'` 时的 Worker 租约过期时间戳（过期后允许被重新领取）。 |
 | `checkpoint_json` | `TEXT` | `NULL` | `DeliveryCheckpoint` 序列化 JSON（保存 SMTP `message_id` / `sent_recipients`、Telegram `next_batch_offset` 或 Notion `create_initiated` / `async_task_id` / `page_id`）。 |
 | `attempt_count` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (>= 0)` | 已尝试发送次数（默认达到 6 次临时错误后转入 `'dead_letter'`）。 |
 | `next_attempt_at` | `INTEGER` | `NOT NULL DEFAULT (unixepoch())` | 下次可被调度领取的时间戳。 |
 | `last_status_code` | `INTEGER` | `NULL` | 下游最近一次返回的 HTTP 状态码或 SMTP 响应码。 |
 | `diagnostic_log` | `TEXT` | `NULL` | 最近一次投递结果或错误诊断摘要（收件人邮箱自动脱敏，防止明文 PII 落盘）。 |
-| `completed_at` | `INTEGER` | `NULL` | 任务进入 `'delivered'` 或 `'dead_letter'` 终态的时间戳。 |
+| `completed_at` | `INTEGER` | `NULL` | 任务进入 `'delivered'`、`'dead_letter'` 或 `'ignored'` 终态的时间戳。 |
 | `created_at` | `INTEGER` | `NOT NULL DEFAULT (unixepoch())` | 任务入队时间戳。 |
 
 - **复合索引**：

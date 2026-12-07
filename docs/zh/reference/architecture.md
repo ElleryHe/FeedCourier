@@ -108,13 +108,16 @@ flowchart TD
 
 ### 2. `NOT EXISTS` 载荷垃圾回收（`purge_expired_entry_payloads`）
 
-FeedCourier 长期保留 `entries.fingerprint_sha256` 用于去重，而将体积较大的 HTML 正文与媒体列表作为临时载荷管理。系统不维护易因路由删除或通道禁用而失步的引用计数，而是由后台维护协程每小时（或通过 `POST /api/v1/maintenance/gc`）执行一条 `NOT EXISTS` 更新语句：
+FeedCourier 长期保留 `entries.fingerprint_sha256` 用于去重，而将文章标题、原文链接、作者、HTML 正文与媒体列表作为临时载荷管理。系统不维护易因路由删除或通道禁用而失步的引用计数，而是由后台维护协程每小时（或通过 `POST /api/v1/maintenance/gc`）执行一条 `NOT EXISTS` 更新语句：
 
 ```sql
 UPDATE entries
-SET content_html = NULL,
-    summary_text = NULL,
+SET title = NULL,
+    canonical_url = NULL,
+    author = NULL,
+    content_html = NULL,
     first_sentence = NULL,
+    summary_text = NULL,
     media_json = NULL,
     payload_purged_at = ?1
 WHERE payload_purged_at IS NULL
@@ -123,12 +126,12 @@ WHERE payload_purged_at IS NULL
       SELECT 1
       FROM delivery_tasks dt
       WHERE dt.entry_id = entries.id
-        AND dt.status IN ('queued', 'delivering', 'retrying', 'deferred')
+        AND dt.status IN ('queued', 'delivering', 'retrying', 'deferred', 'dead_letter')
   );
 ```
 
-- **保留窗口（`RETENTION_HOURS`）**：参数 `?2` 对应 `now - RETENTION_HOURS * 3600`（默认 `24` 小时）。在保留窗口内，即使任务已完成或进入 `dead_letter`，其正文与媒体载荷仍保留在库中，支持管理员重投；
-- **条件回收**：当条目超过 `RETENTION_HOURS` 且不存在任何处于活跃状态（`queued`、`delivering`、`retrying`、`deferred`）的关联任务时，`content_html`、`summary_text`、`first_sentence` 与 `media_json` 被置为 `NULL`，并记录 `payload_purged_at`；
+- **死信任务载荷保护**：自 `v0.3.3` 起，尚未处理的 **`dead_letter`** 任务与活跃状态（`queued`、`delivering`、`retrying`、`deferred`）同样会**阻止条目正文载荷被 GC 回收**。因此即使停留时间超过 `RETENTION_HOURS`，完整的 RSS 元数据（`title`、`canonical_url`、`author`、`summary_text`、`content_html`、`media_json`）与重投能力依然完好无损，直至运维人员显式执行**重试**、**忽略（`ignored`）**或**删除**操作；
+- **保留窗口与条件回收（`RETENTION_HOURS`）**：参数 `?2` 对应 `now - RETENTION_HOURS * 3600`（默认 `24` 小时）。当条目超过 `RETENTION_HOURS` 且所有关联任务均已结束或解决（`delivered`、`ignored` 或已删除，或未命中任何路由）时，临时载荷列被置为 `NULL` 并记录 `payload_purged_at`，同时永久保留 `entries.fingerprint_sha256` 防止重复投递；
 - **部分索引加速**：`idx_entries_gc_candidates ON entries (discovered_at) WHERE payload_purged_at IS NULL` 确保 GC 仅扫描尚未回收载荷的行。
 
 ---
@@ -146,7 +149,8 @@ WHERE payload_purged_at IS NULL
 - **流控/配额延后（`deferred`）**：通道处于共享凭据步进间隔、触发小时/每日配额上限，或等待 Notion 异步任务（`202 Accepted`）完成时，推迟 `next_attempt_at` 且**不扣减**失败重试次数。
 - **退避重试（`failed` / SQL `'retrying'`）**：遇到临时网络错误、上游 `5xx` 或 `429 Too Many Requests` 时，按指数退避（或 `Retry-After`）计算 `next_attempt_at`，在未达最大尝试次数（`DEFAULT_MAX_DELIVERY_ATTEMPTS = 6`）前等待重试。
 - **投递成功（`delivered`）**：下游通道确认接收，记录 `completed_at`。
-- **死信队列（`dead_letter`）**：连续尝试满 `6` 次仍失败，或遇到不可恢复的 `4xx` 配置/鉴权错误时转入死信，等待人工排查后通过 WebUI 或 MCP `retry_dead_tasks` 重新入队。
+- **死信队列（`dead_letter`）**：连续尝试满 `6` 次仍失败，或遇到不可恢复的 `4xx` 配置/鉴权错误时转入死信。未处理的 `dead_letter` 任务会阻止正文载荷被 GC 清理，便于运维人员在 WebUI 任务检查器（`GET /api/v1/tasks/{id}/entry`）或通过 MCP `get_task_entry` 查看完整 RSS 条目元数据，再按需执行**重投**（`POST /api/v1/tasks/retry` / MCP `resolve_failed_deliveries`）、**忽略**（`POST /api/v1/tasks/ignore`）或**删除**（`POST /api/v1/tasks/delete`，仅删除任务行而保留 `entries.fingerprint_sha256` 永久去重记录，后续轮询绝不会重新入队）。
+- **已忽略（`ignored`）**：于 `0005_dead_letter_management.sql` 引入的运维归档终态。用于确认并归档不再需要投递的失败任务、消除红色死信告警，并释放对应条目的正文载荷 GC（在载荷尚未被回收前仍支持按 ID 手动重投）。
 
 ```mermaid
 stateDiagram-v2
@@ -158,9 +162,12 @@ stateDiagram-v2
     delivering --> delivered: "下游确认成功"
     delivering --> retrying: "临时故障 / 429 (attempt_count < 6)"
     delivering --> deferred: "触达配额 / 步进冷却 / Notion 异步轮询 (回退 attempt_count)"
-    delivering --> dead_letter: "达到最大尝试次数 (6 次) 或永久 4xx 错误"
-    dead_letter --> queued: "WebUI / MCP retry_dead_tasks 重投"
+    delivering --> dead_letter: "达到最大尝试次数 (6 次) 或永久 4xx 错误 (阻止载荷 GC)"
+    dead_letter --> queued: "重试 (WebUI / REST / MCP resolve_failed_deliveries)"
+    dead_letter --> ignored: "忽略 (归档历史并释放载荷 GC)"
+    ignored --> queued: "按 ID 手动重投 (载荷尚未回收时)"
     delivered --> [*]
+    ignored --> [*]
 ```
 
 ### 2. `lease_until` 过期租约自动接管

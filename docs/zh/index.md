@@ -37,15 +37,15 @@ features:
     link: /zh/channels/pacing-and-quotas
     linkText: 查看频率、配额与过滤
   - title: Telegram 多模式投递
-    details: 单个 Bot 账号可挂载多个私聊、群组、话题或频道目的地；按路由选择富文本（原生页脚、标题降级、连图拼贴/幻灯片）、快讯或媒体模式，支持防盗链代传与 Local Bot API 降级。
+    details: 单个 Bot 账号可挂载多个私聊、群组、话题或频道目的地；按路由选择富文本（原生页脚、标题降级、连图拼贴/幻灯片）、快讯或媒体模式，支持纯 Rust .m3u8 HLS 视频无损封装、防盗链代传与 Local Bot API 降级。
     link: /zh/channels/telegram
     linkText: 配置 Telegram 通道
   - title: Notion 数据库同步
     details: 单个 Notion 集成可同步至多个数据库目的地，支持一键初始化 8 列标准数据库（含可选 Short URL）或绑定已有数据源、404 自动回写 data_source_id、Markdown v2 转换与长文异步创建。
     link: /zh/channels/notion
     linkText: 配置 Notion 通道
-  - title: 内置 Web 控制台与 10 个 MCP 工具
-    details: 单二进制内嵌 React 管理界面与 Streamable HTTP /mcp 端点（含零凭据 list_plugins 共 10 个工具），支持 ChaCha20-Poly1305 凭据加密、目的地锁定、TOTP 两步验证与连接层防 SSRF。
+  - title: 内置 Web 控制台与 12 个 MCP 工具
+    details: 单二进制内嵌 React 管理界面与 Streamable HTTP /mcp 端点（含零凭据 list_plugins、get_task_entry 与 resolve_failed_deliveries 共 12 个工具），支持 ChaCha20-Poly1305 凭据加密、目的地锁定、TOTP 两步验证与连接层防 SSRF。
     link: /zh/mcp/setup
     linkText: 配置 MCP 客户端
 ---

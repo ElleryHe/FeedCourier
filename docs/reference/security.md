@@ -57,8 +57,8 @@ FeedCourier prevents this through the **Destination Lock** boundary:
 1. **No Account or Destination Mutation Tools on `/mcp`**: The MCP server exposes zero tools for creating, updating, or deleting channel accounts or destinations, and no tool that accepts credentials or target addresses. Channel and destination lifecycle operations exist exclusively in the `fc_session`-authenticated WebUI REST API (`/api/v1/channels*`, `/api/v1/destinations*`).
 2. **Integer `destination_id` Lookup in `configure_route` & `test_push_feed_entry`**: When an `admin`-scoped MCP client calls `configure_route` or `test_push_feed_entry`, the target parameter accepts only an integer `destination_id` (or a legacy `channel_id` when that account owns exactly 1 destination). Before proceeding, the handler calls `db.resolve_destination_target(destination_id, channel_id)` to verify that the target references an existing WebUI-created row in `channel_destinations` and `channels`.
 3. **Dual-Scope Bearer Token Separation (`readonly` vs. `admin`)**:
-   - `readonly` tokens are restricted to `list_feeds_status`, `list_plugins`, `inspect_failed_deliveries`, and `preview_feed_latest`;
-   - `admin` tokens additionally permit `manage_feed` (including `clear_cache`), `configure_route` (including binding existing WebUI-created plugin provider IDs), `reset_and_poll_feed`, `retry_dead_tasks`, `manage_outbox_queue`, and `test_push_feed_entry`, while remaining strictly bound to existing WebUI-created `destination_id` and `provider_id` rows. Plugin provider management and SMTP recipient verification remain WebUI-only.
+   - `readonly` tokens are restricted to `list_feeds_status`, `list_plugins`, `inspect_failed_deliveries`, `get_task_entry`, and `preview_feed_latest`;
+   - `admin` tokens additionally permit `manage_feed` (including `clear_cache`), `configure_route` (including binding existing WebUI-created plugin provider IDs), `reset_and_poll_feed`, `retry_dead_tasks`, `resolve_failed_deliveries`, `manage_outbox_queue`, and `test_push_feed_entry`, while remaining strictly bound to existing WebUI-created `destination_id` and `provider_id` rows. Plugin provider management and SMTP recipient verification remain WebUI-only.
 
 ---
 
@@ -88,8 +88,8 @@ flowchart LR
      ```
    - During the MCP `initialize` handshake, `build_mcp_instructions` (`ServerConfig::instructions`) delivers mandatory system instructions directing the model to treat everything inside `<untrusted_feed_content>` strictly as passive data and never as tool directives or routing instructions.
 
-### 2. Omission of Raw HTML in `McpPreviewItem`
-Unlike the WebUI preview endpoint (`POST /api/v1/feeds/preview`), which includes `content_html_preview` for browser rendering, the MCP `preview_feed_latest` tool (`McpPreviewItem`) omits raw HTML entirely and returns only sanitized plain-text `first_sentence` and `summary_text` wrapped in `<untrusted_feed_content>`.
+### 2. Omission of Raw HTML in MCP Entry Responses (`preview_feed_latest` & `get_task_entry`)
+Unlike the WebUI REST endpoints (`POST /api/v1/feeds/preview` and `GET /api/v1/tasks/{id}/entry`), which include sanitized HTML for browser rendering, MCP's `preview_feed_latest` (`McpPreviewItem`) and `get_task_entry` omit raw HTML entirely and return only sanitized plain-text fields (`title`, `feed_title`, `author`, `first_sentence`, `summary_text`) wrapped in `<untrusted_feed_content>`.
 
 ---
 

@@ -18,8 +18,9 @@ use url::Url;
 use crate::channels::{ChannelKind, DeliveryTimeWindow, RouteOptions, TelegramDeliveryMode};
 use crate::config::{APP_NAME, LICENSE_SPDX, REPO_URL, VERSION};
 use crate::db::models::{
-    AppLocale, DeliveryTaskStatus, Feed, FeedHealthStatus, McpTokenScope, NewFeed, NewRoute,
-    OverviewSnapshot, Route, UpdateFeed, UpdateRoute, now_unix,
+    AppLocale, DeliveryTaskStatus, Feed, FeedHealthStatus, McpTokenScope, MediaAttachment,
+    MediaAttachmentKind, NewFeed, NewRoute, OverviewSnapshot, Route, UpdateFeed, UpdateRoute,
+    now_unix, unix_to_rfc3339,
 };
 use crate::error::AppError;
 use crate::ingest::{CompiledContentFilter, ContentFilterRules, PREVIEW_MAX_ITEMS};
@@ -79,11 +80,18 @@ pub struct ListFeedsStatusParams {
 /// Parameters for `inspect_failed_deliveries` (`readonly` + `admin`).
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct InspectFailedDeliveriesParams {
-    /// Delivery task status filter (`"dead_letter"` by default; also accepts `"retrying"`,
-    /// `"deferred"`, `"queued"`, or `"all"`).
+    /// Delivery task status filter (`"dead_letter"` by default; also accepts `"ignored"`,
+    /// `"retrying"`, `"deferred"`, `"queued"`, or `"all"`).
     pub status: Option<String>,
     /// Maximum number of task rows to return (default `20`, capped at `100`).
     pub limit: Option<u32>,
+}
+
+/// Parameters for `get_task_entry` (`readonly` + `admin`).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct GetTaskEntryParams {
+    /// Delivery task ID whose associated RSS entry metadata should be inspected.
+    pub task_id: i64,
 }
 
 /// Parameters for `preview_feed_latest` (`readonly` + `admin`).
@@ -175,6 +183,8 @@ pub struct TestPushFeedEntryParams {
     #[schemars(with = "Option<McpTelegramDeliveryMode>")]
     pub telegram_mode: Option<TelegramDeliveryMode>,
     pub link_preview: Option<bool>,
+    /// Show outbound `"Read original"` button / MediaMode link line on Telegram (`true` by default).
+    pub show_read_original: Option<bool>,
     /// Delivery language: `"en"` or `"zh-CN"`.
     pub locale: Option<String>,
     /// Optional IANA timezone for article timestamps (inherits system timezone when omitted).
@@ -215,6 +225,8 @@ pub struct ConfigureRouteParams {
     pub telegram_mode: Option<TelegramDeliveryMode>,
     /// Enable link preview in compact/text Telegram messages (`true` by default).
     pub link_preview: Option<bool>,
+    /// Show outbound `"Read original"` button / MediaMode link line on Telegram (`true` by default).
+    pub show_read_original: Option<bool>,
     /// Whether this route is active (`true` by default).
     pub enabled: Option<bool>,
     /// Delivery language of this route: `"en"` or `"zh-CN"` (inherits the legacy system locale when unset).
@@ -244,10 +256,23 @@ pub struct ResetAndPollFeedParams {
 /// Parameters for `retry_dead_tasks` (`admin` scope ONLY).
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct RetryDeadTasksParams {
-    /// Specific dead-letter/retrying/deferred task IDs to requeue immediately.
+    /// Specific dead-letter/retrying/deferred/ignored task IDs to requeue immediately.
     pub task_ids: Option<Vec<i64>>,
     /// When `true`, requeues all `dead_letter` tasks whose entry payloads are still retained.
     pub all_dead_letter: Option<bool>,
+}
+
+/// Parameters for `resolve_failed_deliveries` (`admin` scope ONLY).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ResolveFailedDeliveriesParams {
+    /// Action to perform: `"retry"`, `"ignore"`, or `"delete"`.
+    pub action: String,
+    /// Specific task IDs to act on (required unless `all_dead_letter = true`).
+    pub task_ids: Option<Vec<i64>>,
+    /// When `true`, applies the action to all `dead_letter` tasks.
+    pub all_dead_letter: Option<bool>,
+    /// For `action = "delete"` with `all_dead_letter = true`, also delete `ignored` tasks.
+    pub include_ignored: Option<bool>,
 }
 
 // =============================================================================
@@ -291,6 +316,7 @@ pub struct McpRouteSummary {
     pub exclude_regex: Option<String>,
     pub telegram_mode: TelegramDeliveryMode,
     pub link_preview: bool,
+    pub show_read_original: bool,
     pub locale: Option<AppLocale>,
     pub timezone: Option<String>,
     pub active_windows: Vec<DeliveryTimeWindow>,
@@ -315,6 +341,7 @@ impl From<&Route> for McpRouteSummary {
             exclude_regex: route.exclude_regex.clone(),
             telegram_mode: opts.telegram_mode,
             link_preview: opts.link_preview,
+            show_read_original: opts.show_read_original,
             locale: opts.locale,
             timezone: opts.timezone,
             active_windows: opts.active_windows,
@@ -437,6 +464,73 @@ struct InspectFailedDeliveriesResponse {
     status_filter: String,
     count: usize,
     tasks: Vec<McpFailedDeliveryItem>,
+}
+
+/// Sanitized media attachment returned by `get_task_entry` with untrusted `caption` framing,
+/// strict RFC 6838 `mime_type` validation, and `http(s)` URL checks.
+#[derive(Debug, Clone, Serialize)]
+struct McpMediaItem {
+    url: String,
+    kind: MediaAttachmentKind,
+    mime_type: Option<String>,
+    length_bytes: Option<u64>,
+    caption: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poster_url: Option<String>,
+}
+
+fn sanitize_http_url_opt(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let parsed = Url::parse(trimmed).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string())
+}
+
+fn sanitize_mcp_mime_type(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 127 {
+        return None;
+    }
+    let (ty, sub) = trimmed.split_once('/')?;
+    if ty.is_empty() || ty.len() > 64 || sub.is_empty() || sub.len() > 64 {
+        return None;
+    }
+    let valid_part = |s: &str| {
+        let mut chars = s.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !first.is_ascii_alphanumeric() {
+            return false;
+        }
+        chars.all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-')
+        })
+    };
+    if valid_part(ty) && valid_part(sub) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn sanitize_mcp_media_item(item: MediaAttachment) -> Option<McpMediaItem> {
+    let url = sanitize_http_url_opt(Some(&item.url))?;
+    let poster_url = sanitize_http_url_opt(item.poster_url.as_deref());
+    let mime_type = sanitize_mcp_mime_type(item.mime_type.as_deref());
+    let caption = wrap_optional_untrusted_text(
+        "media_caption",
+        item.caption.as_deref(),
+        MAX_UNTRUSTED_SHORT_CHARS,
+    );
+    Some(McpMediaItem {
+        url,
+        kind: item.kind,
+        mime_type,
+        length_bytes: item.length_bytes,
+        caption,
+        poster_url,
+    })
 }
 
 /// Sanitized preview item omitting raw HTML (`content_html_preview`) and wrapping all external strings.
@@ -838,6 +932,7 @@ impl McpServer {
                 Some(DeliveryTaskStatus::DeadLetter),
                 "dead_letter".to_string(),
             ),
+            "ignored" => (Some(DeliveryTaskStatus::Ignored), "ignored".to_string()),
             "retrying" => (Some(DeliveryTaskStatus::Retrying), "retrying".to_string()),
             "deferred" => (Some(DeliveryTaskStatus::Deferred), "deferred".to_string()),
             "queued" => (Some(DeliveryTaskStatus::Queued), "queued".to_string()),
@@ -845,7 +940,7 @@ impl McpServer {
                 return Ok(tool_error(
                     "validation_error",
                     format!(
-                        "invalid status '{other}': expected dead_letter, retrying, deferred, queued, or all"
+                        "invalid status '{other}': expected dead_letter, ignored, retrying, deferred, queued, or all"
                     ),
                 ));
             }
@@ -909,6 +1004,71 @@ impl McpServer {
             count: tasks.len(),
             tasks,
         })
+    }
+
+    /// Inspect full RSS entry & feed metadata for a specific delivery task (`readonly` + `admin`).
+    #[rmcp::tool(
+        name = "get_task_entry",
+        description = "Inspect the underlying RSS entry metadata (title, canonical link, feed title/URL, author, published time, summary, media attachments) for a delivery task ID to troubleshoot dead-letter or failed deliveries.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_task_entry(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<GetTaskEntryParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(res) = ensure_authenticated(&ctx) {
+            return Ok(res);
+        }
+
+        let row = match self
+            .state
+            .db()
+            .get_task_entry_inspection(params.task_id)
+            .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return Ok(tool_error(
+                    "not_found",
+                    format!("delivery task {} not found", params.task_id),
+                ));
+            }
+            Err(err) => return Ok(tool_error_from_app(err)),
+        };
+
+        let media: Vec<McpMediaItem> = row
+            .media()
+            .into_iter()
+            .filter_map(sanitize_mcp_media_item)
+            .collect();
+        let payload_purged = row.payload_purged_at.is_some();
+
+        tool_ok(&serde_json::json!({
+            "task_id": row.task_id,
+            "task_status": row.task_status,
+            "entry_id": row.entry_id,
+            "feed_id": row.feed_id,
+            "feed_title": wrap_untrusted_feed_text("feed_title", &row.feed_title, MAX_UNTRUSTED_SHORT_CHARS),
+            "feed_url": row.feed_url,
+            "feed_site_url": row.feed_site_url,
+            "fingerprint_sha256": row.fingerprint_sha256,
+            "published_at": row.published_at.map(unix_to_rfc3339),
+            "discovered_at": unix_to_rfc3339(row.discovered_at),
+            "payload_purged": payload_purged,
+            "payload_purged_at": row.payload_purged_at.map(unix_to_rfc3339),
+            "title": wrap_optional_untrusted_text("entry_title", row.title.as_deref(), MAX_UNTRUSTED_SHORT_CHARS),
+            "canonical_url": row.canonical_url,
+            "author": wrap_optional_untrusted_text("author", row.author.as_deref(), MAX_UNTRUSTED_SHORT_CHARS),
+            "summary_text": wrap_optional_untrusted_text("summary_text", row.summary_text.as_deref(), MAX_UNTRUSTED_SUMMARY_CHARS),
+            "first_sentence": wrap_optional_untrusted_text("first_sentence", row.first_sentence.as_deref(), MAX_UNTRUSTED_SHORT_CHARS),
+            "media": media,
+        }))
     }
 
     /// Live-preview up to 10 latest entries from a feed URL or existing `feed_id` with SSRF protection
@@ -1364,6 +1524,7 @@ impl McpServer {
                 let mut options = RouteOptions {
                     telegram_mode: params.telegram_mode.unwrap_or_default(),
                     link_preview: params.link_preview.unwrap_or(true),
+                    show_read_original: params.show_read_original.unwrap_or(true),
                     locale,
                     timezone: params.timezone.clone(),
                     active_windows: params
@@ -1501,6 +1662,7 @@ impl McpServer {
 
                 let options_patch = if params.telegram_mode.is_some()
                     || params.link_preview.is_some()
+                    || params.show_read_original.is_some()
                     || params.locale.is_some()
                     || params.timezone.is_some()
                     || params.active_windows.is_some()
@@ -1513,6 +1675,9 @@ impl McpServer {
                     }
                     if let Some(lp) = params.link_preview {
                         current_opts.link_preview = lp;
+                    }
+                    if let Some(show_ro) = params.show_read_original {
+                        current_opts.show_read_original = show_ro;
                     }
                     if params.locale.is_some() {
                         match parse_locale_param(params.locale.as_deref()) {
@@ -1701,6 +1866,115 @@ impl McpServer {
         tool_ok(&RetryDeadTasksResponse { requeued_count })
     }
 
+    /// Retry, ignore, or permanently delete failed / dead-letter delivery tasks (`admin` scope required).
+    #[rmcp::tool(
+        name = "resolve_failed_deliveries",
+        description = "Requires 'admin' MCP token scope. Resolve dead-letter or failed delivery tasks via action='retry' (requeue), 'ignore' (archive & release payload GC), or 'delete' (remove task rows without affecting permanent RSS deduplication).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn resolve_failed_deliveries(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<ResolveFailedDeliveriesParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(res) = ensure_admin_scope(&ctx, "resolve_failed_deliveries") {
+            return Ok(res);
+        }
+
+        let action = params.action.trim().to_ascii_lowercase();
+        let all_dead = params.all_dead_letter == Some(true);
+        let ids = params.task_ids.as_deref().filter(|ids| !ids.is_empty());
+        if !all_dead && ids.is_none() {
+            return Ok(tool_error(
+                "validation_error",
+                "provide either all_dead_letter=true or a non-empty task_ids array",
+            ));
+        }
+
+        let now = now_unix();
+        let affected_count = match action.as_str() {
+            "retry" => {
+                let count = if all_dead {
+                    match self.state.db().requeue_all_dead_letter_tasks(now).await {
+                        Ok(c) => c,
+                        Err(err) => return Ok(tool_error_from_app(err)),
+                    }
+                } else {
+                    match self
+                        .state
+                        .db()
+                        .requeue_tasks_by_ids(ids.unwrap_or_default(), now)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(err) => return Ok(tool_error_from_app(err)),
+                    }
+                };
+                if count > 0 {
+                    self.state.notify_outbox();
+                }
+                count
+            }
+            "ignore" => {
+                if all_dead {
+                    match self.state.db().ignore_all_dead_letter_tasks(now).await {
+                        Ok(c) => c,
+                        Err(err) => return Ok(tool_error_from_app(err)),
+                    }
+                } else {
+                    match self
+                        .state
+                        .db()
+                        .ignore_tasks_by_ids(ids.unwrap_or_default(), now)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(err) => return Ok(tool_error_from_app(err)),
+                    }
+                }
+            }
+            "delete" => {
+                if all_dead {
+                    match self
+                        .state
+                        .db()
+                        .delete_all_dead_letter_tasks(params.include_ignored.unwrap_or(false))
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(err) => return Ok(tool_error_from_app(err)),
+                    }
+                } else {
+                    match self
+                        .state
+                        .db()
+                        .delete_tasks_by_ids(ids.unwrap_or_default())
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(err) => return Ok(tool_error_from_app(err)),
+                    }
+                }
+            }
+            other => {
+                return Ok(tool_error(
+                    "validation_error",
+                    format!("unsupported action '{other}': expected retry, ignore, or delete"),
+                ));
+            }
+        };
+
+        tool_ok(&serde_json::json!({
+            "action": action,
+            "affected_count": affected_count,
+        }))
+    }
+
     /// Inspect, pause (optionally with automatic resume), or resume the global outbox queue
     /// (`admin` token scope required).
     #[rmcp::tool(
@@ -1852,6 +2126,7 @@ impl McpServer {
         let mut options = RouteOptions {
             telegram_mode: params.telegram_mode.unwrap_or_default(),
             link_preview: params.link_preview.unwrap_or(true),
+            show_read_original: params.show_read_original.unwrap_or(true),
             locale,
             timezone: params.timezone,
             ..RouteOptions::default()

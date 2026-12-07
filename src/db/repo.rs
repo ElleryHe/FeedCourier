@@ -24,7 +24,7 @@ use crate::db::models::{
     SETTING_CHANNEL_MODEL_VERSION, SETTING_OUTBOX_QUEUE, SETTING_PUBLIC_URL,
     SETTING_SMTP_RECIPIENT_MODEL_VERSION, SETTING_TIMEZONE, SMTP_RECIPIENT_MODEL_VERSION_V1,
     Session, SmtpRecipientRow, SmtpRecipientStatus, SmtpRecipientSummary, SystemSetting,
-    UpdateChannel, UpdateDestination, UpdateFeed, UpdateRoute, now_unix,
+    TaskEntryInspection, UpdateChannel, UpdateDestination, UpdateFeed, UpdateRoute, now_unix,
 };
 use crate::db::{Database, choose_pre_v2_backup_path, remove_sqlite_sidecars};
 use crate::error::{AppError, AppResult};
@@ -2150,7 +2150,7 @@ impl Database {
                     next_attempt_at = ?1,
                     completed_at = NULL
                 WHERE id = ?2
-                  AND status IN ('dead_letter', 'retrying', 'deferred')
+                  AND status IN ('dead_letter', 'retrying', 'deferred', 'ignored')
                   AND EXISTS (
                       SELECT 1 FROM entries e
                       WHERE e.id = delivery_tasks.entry_id
@@ -2220,6 +2220,138 @@ impl Database {
         .bind(now)
         .execute(&self.write_pool)
         .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Fetch full RSS entry + feed metadata for a specific delivery task (for WebUI & MCP
+    /// dead-letter troubleshooting).
+    pub async fn get_task_entry_inspection(
+        &self,
+        task_id: i64,
+    ) -> AppResult<Option<TaskEntryInspection>> {
+        let row = sqlx::query_as::<_, TaskEntryInspection>(
+            r#"
+            SELECT
+                dt.id AS task_id,
+                dt.status AS task_status,
+                e.id AS entry_id,
+                e.feed_id AS feed_id,
+                f.title AS feed_title,
+                f.url AS feed_url,
+                f.site_url AS feed_site_url,
+                e.fingerprint_sha256,
+                e.published_at,
+                e.discovered_at,
+                e.payload_purged_at,
+                e.title,
+                e.canonical_url,
+                e.author,
+                e.summary_text,
+                e.first_sentence,
+                e.content_html,
+                e.media_json
+            FROM delivery_tasks dt
+            JOIN entries e ON e.id = dt.entry_id
+            JOIN feeds f ON f.id = e.feed_id
+            WHERE dt.id = ?1
+            "#,
+        )
+        .bind(task_id)
+        .fetch_optional(&self.read_pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Mark specific failed/dead-letter tasks as `ignored`, preserving history while clearing red
+    /// dead-letter alerts and allowing entry payload GC once retention elapses.
+    pub async fn ignore_tasks_by_ids(&self, task_ids: &[i64], now: i64) -> AppResult<u64> {
+        if task_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut total = 0u64;
+        for &task_id in task_ids {
+            let res = sqlx::query(
+                r#"
+                UPDATE delivery_tasks
+                SET status = 'ignored',
+                    lease_until = NULL,
+                    completed_at = COALESCE(completed_at, ?1)
+                WHERE id = ?2
+                  AND status IN ('dead_letter', 'retrying', 'deferred')
+                "#,
+            )
+            .bind(now)
+            .bind(task_id)
+            .execute(&self.write_pool)
+            .await?;
+            total += res.rows_affected();
+        }
+        Ok(total)
+    }
+
+    /// Mark all `dead_letter` tasks as `ignored`.
+    pub async fn ignore_all_dead_letter_tasks(&self, now: i64) -> AppResult<u64> {
+        let res = sqlx::query(
+            r#"
+            UPDATE delivery_tasks
+            SET status = 'ignored',
+                lease_until = NULL,
+                completed_at = COALESCE(completed_at, ?1)
+            WHERE status = 'dead_letter'
+            "#,
+        )
+        .bind(now)
+        .execute(&self.write_pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Permanently delete specific failed/dead-letter/ignored delivery tasks.
+    ///
+    /// Active `delivering` tasks are never deleted; permanent `entries.fingerprint_sha256` rows
+    /// remain intact so deleting a task will never cause RSS polling to re-enqueue the entry.
+    pub async fn delete_tasks_by_ids(&self, task_ids: &[i64]) -> AppResult<u64> {
+        if task_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut total = 0u64;
+        for &task_id in task_ids {
+            let res = sqlx::query(
+                r#"
+                DELETE FROM delivery_tasks
+                WHERE id = ?1
+                  AND status IN ('dead_letter', 'ignored', 'retrying', 'deferred')
+                "#,
+            )
+            .bind(task_id)
+            .execute(&self.write_pool)
+            .await?;
+            total += res.rows_affected();
+        }
+        Ok(total)
+    }
+
+    /// Permanently delete all `dead_letter` tasks (and optionally `ignored` tasks as well).
+    pub async fn delete_all_dead_letter_tasks(&self, include_ignored: bool) -> AppResult<u64> {
+        let res = if include_ignored {
+            sqlx::query(
+                r#"
+                DELETE FROM delivery_tasks
+                WHERE status IN ('dead_letter', 'ignored')
+                "#,
+            )
+            .execute(&self.write_pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                DELETE FROM delivery_tasks
+                WHERE status = 'dead_letter'
+                "#,
+            )
+            .execute(&self.write_pool)
+            .await?
+        };
         Ok(res.rows_affected())
     }
 
@@ -2364,10 +2496,11 @@ impl Database {
     /// the lightweight `(feed_id, fingerprint_sha256)` row for entries where:
     /// 1. `payload_purged_at IS NULL`,
     /// 2. `discovered_at <= now - retention_secs`, AND
-    /// 3. `NOT EXISTS` any associated `delivery_tasks` in non-terminal states
-    ///    (`queued`, `delivering`, `retrying`, `deferred`).
+    /// 3. `NOT EXISTS` any associated `delivery_tasks` in active/unresolved states
+    ///    (`queued`, `delivering`, `retrying`, `deferred`, `dead_letter`).
     ///
-    /// Naturally covers delivered tasks, unrouted entries, and entries whose routes were deleted.
+    /// Naturally covers delivered/ignored tasks, unrouted entries, and entries whose routes or
+    /// dead-letter tasks were deleted.
     pub async fn purge_expired_entry_payloads(
         &self,
         now: i64,
@@ -2392,7 +2525,7 @@ impl Database {
                   SELECT 1
                   FROM delivery_tasks dt
                   WHERE dt.entry_id = entries.id
-                    AND dt.status IN ('queued', 'delivering', 'retrying', 'deferred')
+                    AND dt.status IN ('queued', 'delivering', 'retrying', 'deferred', 'dead_letter')
               )
             "#,
         )
@@ -2500,6 +2633,7 @@ impl Database {
                 "retrying" => snap.tasks_retrying = count,
                 "deferred" => snap.tasks_deferred = count,
                 "dead_letter" => snap.tasks_dead_letter = count,
+                "ignored" => snap.tasks_ignored = count,
                 "delivered" => snap.tasks_delivered = count,
                 _ => {}
             }

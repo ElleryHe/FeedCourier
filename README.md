@@ -23,10 +23,10 @@
 
 - **Article Deduplication & Automatic Cleanup** — Stores SHA-256 article fingerprints in SQLite to prevent duplicate deliveries while automatically cleaning up sanitized HTML bodies and media metadata after the retention window (24 hours by default). Anti-hotlink media is relayed in memory.
 - **In-Process JS Plugin Engine (`boa_engine`) & One-Click Marketplace** — Pure-Rust sandboxed single-file `plugin.js` execution with **zero sidecar containers**, SHA-256 verified one-click WebUI Marketplace install/update for official **`ntfy`** and **`Bark`** push channels (plus custom `.js` upload, source viewer, and `allowed_hosts` network isolation), alongside the built-in **Link Rewrite (YOURLS)** processor (`on_render` hook chain, 90-day SQLite cache) powered by [`ElleryHe/FeedCourier-Plugins`](https://github.com/ElleryHe/FeedCourier-Plugins).
-- **Multi-Channel Accounts, Destinations & SMTP Compliance (SMTP / Telegram / Notion)** — Organizes delivery into **Channel Accounts** (credentials, proxy, pacing, quotas) with multiple **Destinations** per account: **SMTP Email** (per-recipient sending, manual-trigger double opt-in verification, RFC 8058 one-click unsubscribe `/u/{token}`, CAN-SPAM `sender_identity` footer, synchronous 5xx hard-bounce handling, responsive Outlook-safe templates, `Force-From`), **Telegram** (Rich Message via `telegram-rich 0.0.2` with native footers and image collages, Compact Card, and Media Mode, with Local Bot API support), and **Notion** (8-column database auto-init with optional `Short URL`, automatic `404` `data_source_id` writeback, Markdown v2 conversion, and asynchronous long-page creation).
+- **Multi-Channel Accounts, Destinations & SMTP Compliance (SMTP / Telegram / Notion)** — Organizes delivery into **Channel Accounts** (credentials, proxy, pacing, quotas) with multiple **Destinations** per account: **SMTP Email** (per-recipient sending, manual-trigger double opt-in verification, RFC 8058 one-click unsubscribe `/u/{token}`, CAN-SPAM `sender_identity` footer, synchronous 5xx hard-bounce handling, responsive Outlook-safe templates, `Force-From`), **Telegram** (Rich Message via `telegram-rich 0.0.2` with native footers and image collages, clean editorial Compact Card, Media Mode, pure-Rust `.m3u8` HLS video remuxing to Faststart MP4 with poster covers, per-route `show_read_original` control, and Local Bot API support), and **Notion** (8-column database auto-init with optional `Short URL`, automatic `404` `data_source_id` writeback, Markdown v2 conversion, and asynchronous long-page creation).
 - **Rate Pacing, Per-Route Timezones & Crash Recovery** — Enqueues an independent task per matched article and route (`1 Task = 1 Entry × 1 Route`), sharing minimum intervals, per-delivery random jitter, hourly/daily quotas, and `429` cooldowns across all destinations of an account, with lease recovery across restarts. Routes support their own delivery language, IANA timezone override (governing delivery windows and localized article timestamps), weekdays, and plugin bindings; the global queue can be paused or scheduled to resume, delivering backlogs chronologically.
 - **Connect-Time DNS SSRF Protection & Per-Resource Proxy** — Validates resolved IPs before TCP connection and re-validates every `30x` redirect hop across feeds, Telegram Bot API, plugins, and marketplace fetches; supports `SSRF_ALLOWLIST`, response size caps, optional Readability full-text extraction, and per-feed/account/provider HTTP / SOCKS5 proxy routing.
-- **Embedded Web Console & `/mcp` Endpoint** — Ships the React management console (with Plugins & Marketplace, SMTP recipient verification management, Feeds tag filtering/sorting/pagination, cascading Routes filters, and semantic Outbox status colors) and a Streamable HTTP `/mcp` server in a single binary, supporting `readonly` and `admin` Bearer tokens, encrypted credentials & destinations, username/password + optional TOTP 2FA, and **10 MCP tools** (including secret-free `list_plugins` and redacted destination discovery).
+- **Embedded Web Console & `/mcp` Endpoint** — Ships the React management console (with Plugins & Marketplace, SMTP recipient verification management, Feeds tag filtering/sorting/pagination, cascading Routes filters, Outbox dead-letter inspection & Ignore/Delete lifecycle actions, and semantic status colors) and a Streamable HTTP `/mcp` server in a single binary, supporting `readonly` and `admin` Bearer tokens, encrypted credentials & destinations, username/password + optional TOTP 2FA, and **12 MCP tools** (including secret-free `list_plugins`, `get_task_entry`, `resolve_failed_deliveries`, and redacted destination discovery).
 
 ```mermaid
 flowchart LR
@@ -53,7 +53,7 @@ docker run -d \
   -v "$(pwd)/data:/data" \
   -e TZ=America/Los_Angeles \
   elleryhe/feedcourier:latest
-  # Or pin an exact release: elleryhe/feedcourier:0.3.2
+  # Or pin an exact release: elleryhe/feedcourier:0.3.3
 ```
 
 ### Docker Compose
@@ -61,7 +61,7 @@ docker run -d \
 ```yaml
 services:
   feedcourier:
-    image: elleryhe/feedcourier:latest # or elleryhe/feedcourier:0.3.2
+    image: elleryhe/feedcourier:latest # or elleryhe/feedcourier:0.3.3
     container_name: feedcourier
     restart: unless-stopped
     ports:

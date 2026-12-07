@@ -1056,6 +1056,7 @@ async fn hourly_quota_and_pacing_defer_without_burning_attempt_count() {
                     kind: MediaAttachmentKind::Image,
                     length_bytes: None,
                     caption: None,
+                    poster_url: None,
                 }],
             })
             .await
@@ -3625,5 +3626,434 @@ async fn v031_outbox_reclaim_orphaned_deliveries_and_cancellable_drain() {
             .status,
         DeliveryTaskStatus::Queued,
         "task #3 must remain queued after cancellation"
+    );
+}
+
+#[tokio::test]
+async fn api_dead_letter_ignore_delete_and_entry_inspector_endpoints() {
+    let h = TestHarness::new().await;
+    let cookie = h.setup_admin_and_cookie().await;
+    let now = now_unix();
+
+    let feed =
+        h.db.create_feed(&NewFeed {
+            url: "https://api-dl.example.com/feed.xml".to_string(),
+            title: "API Dead-Letter Feed".to_string(),
+            site_url: Some("https://api-dl.example.com".to_string()),
+            favicon_url: None,
+            tags: vec![],
+            poll_interval_secs: 1800,
+            fetch_full_content: false,
+            use_proxy: false,
+            silent_init: false,
+            next_poll_at: None,
+        })
+        .await
+        .unwrap();
+    let cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "123:api_dl".to_string(),
+        api_base_url: None,
+    });
+    let ch =
+        h.db.create_channel(&NewChannel {
+            name: "TG".to_string(),
+            kind: ChannelKind::Telegram,
+            encrypted_config: h.master_key.encrypt_json(&cfg).unwrap(),
+            credential_group_key: cfg.credential_group_key(),
+            capabilities_json: "{}".to_string(),
+            min_interval_secs: 0,
+            jitter_max_secs: 0,
+            hourly_quota: None,
+            daily_quota: None,
+            use_proxy: false,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let dest =
+        h.db.create_destination(&NewDestination {
+            channel_id: ch.id,
+            name: "Main Chat".to_string(),
+            encrypted_config: h
+                .master_key
+                .encrypt_json(&DestinationConfig::Telegram(TelegramDestinationConfig {
+                    chat_id: "-1001".to_string(),
+                    message_thread_id: None,
+                }))
+                .unwrap(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let route =
+        h.db.create_route(&NewRoute {
+            name: "Route A".to_string(),
+            feed_ids: vec![feed.id],
+            match_tags: vec![],
+            channel_id: ch.id,
+            destination_id: dest.id,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            include_regex: None,
+            exclude_regex: None,
+            options: RouteOptions::default(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    let mut task_ids = Vec::new();
+    for idx in 1..=3 {
+        let entry = match h
+            .db
+            .insert_entry_if_new(&NewEntry {
+                feed_id: feed.id,
+                fingerprint_sha256: sha256_hex(format!("api-dl-{idx}").as_bytes()),
+                published_at: Some(now - 120),
+                discovered_at: now - 60,
+                title: Some(format!("Dead Post #{idx}")),
+                canonical_url: Some(format!("https://api-dl.example.com/posts/{idx}")),
+                author: Some("Jane Doe".to_string()),
+                content_html: Some(format!("<p>Detailed HTML body #{idx}</p>")),
+                first_sentence: Some(format!("Detailed HTML body #{idx}")),
+                summary_text: Some(format!("Summary #{idx}")),
+                media: vec![MediaAttachment {
+                    url: format!("https://video.example.com/{idx}/playlist.m3u8"),
+                    mime_type: Some("application/x-mpegURL".to_string()),
+                    kind: MediaAttachmentKind::Video,
+                    length_bytes: None,
+                    caption: None,
+                    poster_url: Some(format!("https://video.example.com/{idx}/poster.jpg")),
+                }],
+            })
+            .await
+            .unwrap()
+        {
+            feedcourier::db::models::EntryInsertOutcome::Inserted(e) => *e,
+            _ => unreachable!(),
+        };
+        let t =
+            h.db.enqueue_delivery_task(route.id, ch.id, dest.id, entry.id, now)
+                .await
+                .unwrap()
+                .unwrap();
+        h.db.mark_task_dead_letter(t.id, now, Some(400), None, "simulated 400")
+            .await
+            .unwrap();
+        task_ids.push(t.id);
+    }
+
+    // 1. Inspect RSS entry metadata for task #1
+    let (st, _, raw) = h
+        .send(
+            Method::GET,
+            &format!("/api/v1/tasks/{}/entry", task_ids[0]),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    let insp = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK, "{insp}");
+    assert_eq!(insp["title"], "Dead Post #1");
+    assert_eq!(insp["author"], "Jane Doe");
+    assert_eq!(insp["feed_title"], "API Dead-Letter Feed");
+    assert_eq!(insp["feed_url"], "https://api-dl.example.com/feed.xml");
+    assert_eq!(insp["payload_purged"], false);
+    assert_eq!(
+        insp["media"][0]["poster_url"],
+        "https://video.example.com/1/poster.jpg"
+    );
+
+    // 2. Ignore task #1 by ID
+    let (st, _, raw) = h
+        .send(
+            Method::POST,
+            "/api/v1/tasks/ignore",
+            Some(&cookie),
+            Some(json!({ "task_ids": [task_ids[0]] })),
+        )
+        .await;
+    let ig = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK, "{ig}");
+    assert_eq!(ig["ignored_count"], 1);
+
+    let (st, _, raw) = h
+        .send(
+            Method::GET,
+            "/api/v1/tasks?status=ignored",
+            Some(&cookie),
+            None,
+        )
+        .await;
+    let ignored_list = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ignored_list.as_array().unwrap().len(), 1);
+    assert_eq!(ignored_list[0]["id"], task_ids[0]);
+
+    // 3. Delete remaining dead_letter tasks via `all_dead_letter: true` (keeping ignored task #1)
+    let (st, _, raw) = h
+        .send(
+            Method::POST,
+            "/api/v1/tasks/delete",
+            Some(&cookie),
+            Some(json!({ "all_dead_letter": true })),
+        )
+        .await;
+    let del1 = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK, "{del1}");
+    assert_eq!(del1["deleted_count"], 2);
+
+    // 4. Delete ignored task #1 via `include_ignored: true`
+    let (st, _, raw) = h
+        .send(
+            Method::POST,
+            "/api/v1/tasks/delete",
+            Some(&cookie),
+            Some(json!({ "all_dead_letter": true, "include_ignored": true })),
+        )
+        .await;
+    let del2 = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK, "{del2}");
+    assert_eq!(del2["deleted_count"], 1);
+
+    let (st, _, raw) = h
+        .send(Method::GET, "/api/v1/tasks", Some(&cookie), None)
+        .await;
+    let remaining = parse_json(&raw);
+    assert_eq!(st, StatusCode::OK);
+    assert!(remaining.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn poison_task_guards_isolate_delivery_panics_and_break_restart_crash_loops() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use feedcourier::channels::telegram::{FetchedMedia, MediaStreamFetcher, TelegramSender};
+    use feedcourier::error::AppResult;
+
+    struct PanickingMediaFetcher {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl MediaStreamFetcher for PanickingMediaFetcher {
+        async fn fetch_media(
+            &self,
+            _url: &str,
+            _max_bytes: usize,
+            _use_proxy: bool,
+        ) -> AppResult<FetchedMedia> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("simulated internal panic during media delivery");
+        }
+    }
+
+    let mock_tg = MockServer::start().await;
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = Arc::new(PanickingMediaFetcher {
+        calls: Arc::clone(&fetch_calls),
+    });
+
+    let h = TestHarness::with_builder(|d| {
+        d.with_max_delivery_attempts(2).with_telegram_sender(
+            TelegramSender::with_media_fetcher(fetcher)
+                .with_ssrf_allowlist(&["127.0.0.1/32"])
+                .expect("allowlist"),
+        )
+    })
+    .await;
+
+    let feed =
+        h.db.create_feed(&NewFeed {
+            url: "https://poison.example.com/rss".to_string(),
+            title: "Poison Feed".to_string(),
+            site_url: None,
+            favicon_url: None,
+            tags: vec![],
+            poll_interval_secs: 900,
+            fetch_full_content: false,
+            use_proxy: false,
+            silent_init: false,
+            next_poll_at: None,
+        })
+        .await
+        .unwrap();
+
+    let ch_cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "123456:poison_guard_token".to_string(),
+        api_base_url: Some(mock_tg.uri()),
+    });
+    let ch =
+        h.db.create_channel(&NewChannel {
+            name: "Poison TG".to_string(),
+            kind: ChannelKind::Telegram,
+            encrypted_config: h.master_key.encrypt_json(&ch_cfg).unwrap(),
+            credential_group_key: ch_cfg.credential_group_key(),
+            capabilities_json: "{}".to_string(),
+            min_interval_secs: 0,
+            jitter_max_secs: 0,
+            hourly_quota: None,
+            daily_quota: None,
+            use_proxy: false,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let dest =
+        h.db.create_destination(&NewDestination {
+            channel_id: ch.id,
+            name: "Poison Chat".to_string(),
+            encrypted_config: h
+                .master_key
+                .encrypt_json(&DestinationConfig::Telegram(TelegramDestinationConfig {
+                    chat_id: "-100999".to_string(),
+                    message_thread_id: None,
+                }))
+                .unwrap(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let route =
+        h.db.create_route(&NewRoute {
+            name: "Poison Media Route".to_string(),
+            feed_ids: vec![feed.id],
+            match_tags: vec![],
+            channel_id: ch.id,
+            destination_id: dest.id,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            include_regex: None,
+            exclude_regex: None,
+            options: RouteOptions {
+                telegram_mode: TelegramDeliveryMode::MediaMode,
+                ..RouteOptions::default()
+            },
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    let now = now_unix();
+    let make_hls_entry = |slug: &str| NewEntry {
+        feed_id: feed.id,
+        fingerprint_sha256: sha256_hex(slug.as_bytes()),
+        published_at: Some(now - 60),
+        discovered_at: now - 30,
+        title: Some(format!("HLS Entry {slug}")),
+        canonical_url: Some(format!("https://poison.example.com/{slug}")),
+        author: None,
+        content_html: Some("<p>Body</p>".to_string()),
+        first_sentence: Some("Body".to_string()),
+        summary_text: Some("Body".to_string()),
+        media: vec![MediaAttachment {
+            url: format!("https://video.example.com/{slug}/playlist.m3u8"),
+            mime_type: Some("application/x-mpegURL".to_string()),
+            kind: MediaAttachmentKind::Video,
+            length_bytes: None,
+            caption: None,
+            poster_url: None,
+        }],
+    };
+
+    // Part A: Per-task catch_unwind converts delivery panics into `retrying` then `dead_letter`.
+    let e_panic = match h
+        .db
+        .insert_entry_if_new(&make_hls_entry("panic-1"))
+        .await
+        .unwrap()
+    {
+        feedcourier::db::models::EntryInsertOutcome::Inserted(e) => *e,
+        _ => unreachable!(),
+    };
+    let t_panic =
+        h.db.enqueue_delivery_task(route.id, ch.id, dest.id, e_panic.id, now - 10)
+            .await
+            .unwrap()
+            .unwrap();
+
+    assert!(
+        h.dispatcher
+            .process_next_outbox_task()
+            .await
+            .expect("panic must be caught without failing outbox worker")
+    );
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(h.dispatcher.panic_counts().1, 1);
+
+    let after_first = h.db.get_delivery_task(t_panic.id).await.unwrap().unwrap();
+    assert_eq!(after_first.status, DeliveryTaskStatus::Retrying);
+    assert_eq!(after_first.attempt_count, 1);
+    assert_eq!(
+        after_first.diagnostic_log.as_deref(),
+        Some("internal panic during delivery")
+    );
+
+    // Fast-forward retry delay and verify second panic exhausts `max_delivery_attempts` -> `dead_letter`.
+    sqlx::query("UPDATE delivery_tasks SET next_attempt_at = ?1 WHERE id = ?2")
+        .bind(now - 5)
+        .bind(t_panic.id)
+        .execute(h.db.write_pool())
+        .await
+        .unwrap();
+
+    assert!(h.dispatcher.process_next_outbox_task().await.unwrap());
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(h.dispatcher.panic_counts().1, 2);
+
+    let after_second = h.db.get_delivery_task(t_panic.id).await.unwrap().unwrap();
+    assert_eq!(after_second.status, DeliveryTaskStatus::DeadLetter);
+    assert_eq!(after_second.attempt_count, 2);
+    assert_eq!(
+        after_second.diagnostic_log.as_deref(),
+        Some("internal panic during delivery")
+    );
+
+    // Part B: Claim-time circuit breaker stops repeated abnormal abort / OOM restart loops
+    // (`attempt_count > max_delivery_attempts` immediately after lease reclaim) WITHOUT invoking any sender.
+    let e_abort = match h
+        .db
+        .insert_entry_if_new(&make_hls_entry("abort-loop"))
+        .await
+        .unwrap()
+    {
+        feedcourier::db::models::EntryInsertOutcome::Inserted(e) => *e,
+        _ => unreachable!(),
+    };
+    let t_abort =
+        h.db.enqueue_delivery_task(route.id, ch.id, dest.id, e_abort.id, now - 10)
+            .await
+            .unwrap()
+            .unwrap();
+    sqlx::query(
+        "UPDATE delivery_tasks SET status = 'delivering', attempt_count = 2, lease_until = ?1 WHERE id = ?2",
+    )
+    .bind(now - 60)
+    .bind(t_abort.id)
+    .execute(h.db.write_pool())
+    .await
+    .unwrap();
+
+    assert!(h.dispatcher.process_next_outbox_task().await.unwrap());
+    assert_eq!(
+        fetch_calls.load(Ordering::SeqCst),
+        2,
+        "claim-time poison breaker must skip sender invocation completely"
+    );
+    assert_eq!(h.dispatcher.panic_counts().1, 2);
+
+    let broken = h.db.get_delivery_task(t_abort.id).await.unwrap().unwrap();
+    assert_eq!(broken.status, DeliveryTaskStatus::DeadLetter);
+    assert_eq!(broken.attempt_count, 3);
+    assert!(
+        broken
+            .diagnostic_log
+            .as_deref()
+            .unwrap_or_default()
+            .contains("crash loop"),
+        "expected crash-loop diagnostic, got: {:?}",
+        broken.diagnostic_log
     );
 }

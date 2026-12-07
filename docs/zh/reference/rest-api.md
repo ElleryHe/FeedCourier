@@ -42,7 +42,7 @@ FeedCourier 的内嵌 React 19 管理面板通过挂载于 `/api/v1/*` 的 JSON 
   ```json
   {
     "name": "FeedCourier",
-    "version": "0.3.1",
+    "version": "0.3.3",
     "license": "AGPL-3.0",
     "repo_url": "https://github.com/ElleryHe/FeedCourier",
     "status": "ok"
@@ -56,7 +56,7 @@ FeedCourier 的内嵌 React 19 管理面板通过挂载于 `/api/v1/*` 的 JSON 
   {
     "setup_required": false,
     "authenticated": true,
-    "version": "0.3.1",
+    "version": "0.3.3",
     "repo_url": "https://github.com/ElleryHe/FeedCourier",
     "license": "AGPL-3.0"
   }
@@ -90,6 +90,7 @@ FeedCourier 的内嵌 React 19 管理面板通过挂载于 `/api/v1/*` 的 JSON 
       "retrying": 0,
       "deferred": 1,
       "dead_letter": 0,
+      "ignored": 0,
       "delivered": 1980
     },
     "active_cooldowns": []
@@ -158,6 +159,7 @@ FeedCourier 的内嵌 React 19 管理面板通过挂载于 `/api/v1/*` 的 JSON 
   "options": {
     "telegram_mode": "rich_message",
     "link_preview": true,
+    "show_read_original": true,
     "locale": "zh-CN",
     "timezone": "Asia/Shanghai",
     "plugins": {
@@ -305,6 +307,7 @@ FeedCourier 的内嵌 React 19 管理面板通过挂载于 `/api/v1/*` 的 JSON 
   "options": {
     "telegram_mode": "rich_message",
     "link_preview": true,
+    "show_read_original": true,
     "locale": "zh-CN",
     "timezone": "Asia/Shanghai",
     "active_windows": [{ "start": "08:00", "end": "22:00" }],
@@ -326,6 +329,7 @@ FeedCourier 的内嵌 React 19 管理面板通过挂载于 `/api/v1/*` 的 JSON 
 | :--- | :--- |
 | `telegram_mode` | `"rich_message"`（默认）、`"compact_card"` 或 `"media_mode"`。 |
 | `link_preview` | Telegram 网页链接预览开关。 |
+| `show_read_original` | Telegram 开关（默认 `true`）。设为 `false` 时隐藏 `rich_message` 与 `compact_card` 中的外链「阅读原文」/「Read original」按钮，以及 `media_mode` 末行的「链接」/「Link」（标题保持简洁纯文本）。 |
 | `locale` | 该路由的投递语言（`"en"` 或 `"zh-CN"`）。WebUI 默认填入当前界面语言；未设置的旧路由回退到旧版 `settings.locale`。 |
 | `timezone` | 可选的路由级 IANA 时区（如 `"Asia/Shanghai"`；省略或传 `""` 继承 `settings.timezone`），同时控制 `active_windows` / `active_weekdays`、SMTP 邮件文章时间与 Telegram 富文本 `<footer>` 时间（`YYYY-MM-DD HH:MM (UTC±HH:MM)`）。 |
 | `active_windows` | **路由时区**（默认继承系统时区）下的每日投递窗口（`HH:MM`），支持夏令时（DST）安全边界计算。`end` 早于 `start` 表示跨午夜；仅 `00:00`–`00:00`（或空列表 `[]`）表示全天，其余 `start == end` 的非零等值窗口将返回 **`400 Bad Request`**。 |
@@ -341,8 +345,11 @@ FeedCourier 的内嵌 React 19 管理面板通过挂载于 `/api/v1/*` 的 JSON 
 
 | 方法 | 路径 | 说明 |
 | :---: | :--- | :--- |
-| `GET` | `/api/v1/tasks` | 查询发件箱投递任务列表（`DeliveryTaskDto[]`，含 `destination_id`、`destination_name` 以及标识已送达任务是否存在非致命告警的 `has_warnings: bool`）。支持 Query 参数 `status`（`queued` / `delivering` / `retrying` / `deferred` / `dead_letter` / `delivered`）与 `limit`（默认 `100`，最大 `500`）。 |
-| `POST` | `/api/v1/tasks/retry` | 批量重投失败任务：请求体传入 `{ "task_ids": [12, 15] }` 或 `{ "all_dead_letter": true }`，唤醒发件箱 Worker 并返回 `{ "requeued_count": 2 }`。 |
+| `GET` | `/api/v1/tasks` | 查询发件箱投递任务列表（`DeliveryTaskDto[]`，含 `destination_id`、`destination_name` 以及标识已送达任务是否存在非致命告警的 `has_warnings: bool`）。支持 Query 参数 `status`（`queued` / `delivering` / `retrying` / `deferred` / `dead_letter` / `ignored` / `delivered`，省略则返回全部）与 `limit`（默认 `100`，最大 `500`）。 |
+| `GET` | `/api/v1/tasks/{id}/entry` | 查看指定投递任务关联的完整 RSS 条目与订阅源元数据（`TaskEntryInspectorDto`：含 `task_id`、`task_status`、`entry_id`、`feed_id`、`feed_title`、`feed_url`、`feed_site_url`、`fingerprint_sha256`、`published_at`、`discovered_at`、`payload_purged`、`payload_purged_at`、`title`、`canonical_url`、`author`、`summary_text`、`first_sentence`、`content_html`、`media`），用于排查失败与死信任务。 |
+| `POST` | `/api/v1/tasks/retry` | 批量重投失败任务：请求体传入 `{ "task_ids": [12, 15] }`（支持载荷尚未回收的 `dead_letter` / `retrying` / `deferred` / `ignored` 任务）或 `{ "all_dead_letter": true }`，唤醒发件箱 Worker 并返回 `{ "requeued_count": 2 }`。 |
+| `POST` | `/api/v1/tasks/ignore` | 将指定失败任务（`{ "task_ids": [12, 15] }`）或全部死信任务（`{ "all_dead_letter": true }`）标记为 `ignored`（返回 `{ "ignored_count": N }`），归档历史记录、清除红色死信告警并释放条目载荷 GC。 |
+| `POST` | `/api/v1/tasks/delete` | 永久删除指定的失败/死信/已忽略任务行（`{ "task_ids": [12, 15] }`）或全部死信任务（`{ "all_dead_letter": true, "include_ignored"?: false }`），返回 `{ "deleted_count": N }`。操作保留 `entries.fingerprint_sha256` 永久去重指纹，后续轮询绝不会重新入队已删条目。 |
 | `GET` | `/api/v1/tasks/queue` | 查询全局发件箱状态：`{ "paused": false, "resume_at": null }`。已自动恢复的暂停会返回 `paused: false`。 |
 | `PUT` | `/api/v1/tasks/queue` | 请求体 `{ "action": "pause", "resume_in_secs"?: 3600, "resume_at"?: "2026-01-01T08:00:00Z" }` 或 `{ "action": "resume" }`，返回与 `GET` 相同的结构。暂停期间订阅源仍会轮询、任务持续累积；恢复后所有订阅源中到期的任务按 `COALESCE(published_at, discovered_at)` 从旧到新依次投递。 |
 

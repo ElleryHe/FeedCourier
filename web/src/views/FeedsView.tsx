@@ -1351,6 +1351,7 @@ function FeedPreviewModal({
   const [pushMode, setPushMode] =
     useState<TelegramDeliveryMode>("rich_message");
   const [pushLinkPreview, setPushLinkPreview] = useState(true);
+  const [pushShowReadOriginal, setPushShowReadOriginal] = useState(true);
   const [pushLocale, setPushLocale] = useState<Locale>(uiLocale);
   const [pushTimezone, setPushTimezone] = useState("");
   const [pushPluginOptions, setPushPluginOptions] = useState<
@@ -1421,6 +1422,7 @@ function FeedPreviewModal({
               telegram_mode: pushMode,
               link_preview:
                 pushMode === "compact_card" ? pushLinkPreview : undefined,
+              show_read_original: pushShowReadOriginal,
             }
           : {}),
         ...(Object.keys(cleanedPlugins).length > 0
@@ -2019,20 +2021,37 @@ function FeedPreviewModal({
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  {activeChannel?.kind === "telegram" &&
-                  pushMode === "compact_card" ? (
-                    <div className="flex items-center gap-2">
-                      <Switch
-                        id="debug-push-link-preview"
-                        checked={pushLinkPreview}
-                        onCheckedChange={setPushLinkPreview}
-                      />
-                      <label
-                        htmlFor="debug-push-link-preview"
-                        className="cursor-pointer text-xs font-medium"
-                      >
-                        {m.routes.editor.linkPreviewLabel}
-                      </label>
+                  {activeChannel?.kind === "telegram" ? (
+                    <div className="flex flex-wrap items-center gap-4">
+                      <div className="flex items-center gap-2">
+                        <Switch
+                          id="debug-push-show-read-original"
+                          checked={pushShowReadOriginal}
+                          onCheckedChange={setPushShowReadOriginal}
+                        />
+                        <label
+                          htmlFor="debug-push-show-read-original"
+                          className="cursor-pointer text-xs font-medium"
+                          title={m.routes.editor.showReadOriginalDesc}
+                        >
+                          {m.routes.editor.showReadOriginalLabel}
+                        </label>
+                      </div>
+                      {pushMode === "compact_card" && (
+                        <div className="flex items-center gap-2">
+                          <Switch
+                            id="debug-push-link-preview"
+                            checked={pushLinkPreview}
+                            onCheckedChange={setPushLinkPreview}
+                          />
+                          <label
+                            htmlFor="debug-push-link-preview"
+                            className="cursor-pointer text-xs font-medium"
+                          >
+                            {m.routes.editor.linkPreviewLabel}
+                          </label>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <span />

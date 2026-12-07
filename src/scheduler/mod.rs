@@ -789,6 +789,88 @@ impl DeliveryDispatcher {
             }
         };
 
+        // Claim-time poison-task circuit breaker: normal retries transition to `dead_letter` once
+        // `attempt_count == max_delivery_attempts`. Seeing `attempt_count > max_delivery_attempts`
+        // right after claim means previous attempts repeatedly aborted abnormally (e.g., process
+        // crash / OOM abort + lease reclaim). Move straight to `dead_letter` without invoking any
+        // sender to break potential restart crash loops.
+        if task.attempt_count > self.inner.max_delivery_attempts {
+            error!(
+                task_id = task.id,
+                route_id = task.route_id,
+                channel_id = task.channel_id,
+                attempt_count = task.attempt_count,
+                max_attempts = self.inner.max_delivery_attempts,
+                "poison task exceeded max delivery attempts across abnormal aborts; moving directly to dead_letter"
+            );
+            self.inner
+                .db
+                .mark_task_dead_letter(
+                    task.id,
+                    now,
+                    None,
+                    existing_checkpoint.as_ref(),
+                    "delivery aborted repeatedly (possible crash loop); moved to dead letter",
+                )
+                .await?;
+            return Ok(true);
+        }
+
+        let task_for_panic = task.clone();
+        let panic_checkpoint = existing_checkpoint.clone();
+        match AssertUnwindSafe(self.execute_claimed_outbox_task(task, existing_checkpoint, now))
+            .catch_unwind()
+            .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                self.inner
+                    .outbox_panics
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let completed_now = now_unix();
+                error!(
+                    task_id = task_for_panic.id,
+                    route_id = task_for_panic.route_id,
+                    channel_id = task_for_panic.channel_id,
+                    attempt_count = task_for_panic.attempt_count,
+                    "internal panic caught while delivering outbox task; transitioning out of delivering"
+                );
+                if task_for_panic.attempt_count >= self.inner.max_delivery_attempts {
+                    self.inner
+                        .db
+                        .mark_task_dead_letter(
+                            task_for_panic.id,
+                            completed_now,
+                            None,
+                            panic_checkpoint.as_ref(),
+                            "internal panic during delivery",
+                        )
+                        .await?;
+                } else {
+                    let delay =
+                        compute_delivery_retry_delay_secs(task_for_panic.attempt_count, None);
+                    self.inner
+                        .db
+                        .mark_task_retrying(
+                            task_for_panic.id,
+                            completed_now.saturating_add(delay),
+                            None,
+                            panic_checkpoint.as_ref(),
+                            "internal panic during delivery",
+                        )
+                        .await?;
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    async fn execute_claimed_outbox_task(
+        &self,
+        task: DeliveryTask,
+        existing_checkpoint: Option<DeliveryCheckpoint>,
+        now: i64,
+    ) -> AppResult<bool> {
         // 1. Load entry, feed, route, and channel; guard against purged payloads or disabled targets.
         let Some(entry) = self.inner.db.get_entry(task.entry_id).await? else {
             self.inner

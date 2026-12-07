@@ -256,6 +256,7 @@ async fn idempotent_entries_routes_atomic_lease_takeover_and_quotas() {
             kind: MediaAttachmentKind::Image,
             length_bytes: Some(4096),
             caption: None,
+            poster_url: None,
         }],
     };
 
@@ -650,6 +651,7 @@ async fn not_exists_payload_gc_covers_delivered_unrouted_deleted_routes_and_prot
             kind: MediaAttachmentKind::Image,
             length_bytes: None,
             caption: None,
+            poster_url: None,
         }],
     };
 
@@ -1477,6 +1479,387 @@ async fn r2_06_pre_v3_ddl_backup_skips_stale_sidecar_filenames_and_leaves_clean_
         assert_eq!(v3_count, 0);
         b_pool.close().await;
     }
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn dead_letter_blocks_payload_gc_until_ignored_or_deleted_and_exposes_rss_metadata() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = Database::connect(&tmp.path().join("dl.db"), 4)
+        .await
+        .expect("connect");
+
+    let feed = db
+        .create_feed(&NewFeed {
+            url: "https://bsky.example.com/rss".to_string(),
+            title: "Bluesky Feed".to_string(),
+            site_url: Some("https://bsky.example.com".to_string()),
+            favicon_url: None,
+            tags: vec![],
+            poll_interval_secs: 900,
+            fetch_full_content: false,
+            use_proxy: false,
+            silent_init: false,
+            next_poll_at: None,
+        })
+        .await
+        .unwrap();
+
+    let key = MasterKey::generate();
+    let cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "123:dl_test".to_string(),
+        api_base_url: None,
+    });
+    let ch = db
+        .create_channel(&NewChannel {
+            name: "TG".to_string(),
+            kind: ChannelKind::Telegram,
+            encrypted_config: key.encrypt_json(&cfg).unwrap(),
+            credential_group_key: cfg.credential_group_key(),
+            capabilities_json: "{}".to_string(),
+            min_interval_secs: 0,
+            jitter_max_secs: 0,
+            hourly_quota: None,
+            daily_quota: None,
+            use_proxy: false,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let dest = db
+        .create_destination(&NewDestination {
+            channel_id: ch.id,
+            name: "Chat".to_string(),
+            encrypted_config: key
+                .encrypt_json(&DestinationConfig::Telegram(TelegramDestinationConfig {
+                    chat_id: "12345".to_string(),
+                    message_thread_id: None,
+                }))
+                .unwrap(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let route = db
+        .create_route(&NewRoute {
+            name: "R".to_string(),
+            feed_ids: vec![feed.id],
+            match_tags: vec![],
+            channel_id: ch.id,
+            destination_id: dest.id,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            include_regex: None,
+            exclude_regex: None,
+            options: RouteOptions::default(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    let now = 2_000_000_000i64;
+    let retention_secs = 3600i64;
+    let old_ts = now - 10_000;
+
+    let make_entry = |slug: &str| NewEntry {
+        feed_id: feed.id,
+        fingerprint_sha256: sha256_hex(slug.as_bytes()),
+        published_at: Some(old_ts - 60),
+        discovered_at: old_ts,
+        title: Some(format!("Title {slug}")),
+        canonical_url: Some(format!("https://bsky.example.com/post/{slug}")),
+        author: Some("Arif Hasan".to_string()),
+        content_html: Some(format!("<p>Body {slug}</p>")),
+        first_sentence: Some(format!("Body {slug}")),
+        summary_text: Some(format!("Summary {slug}")),
+        media: vec![MediaAttachment {
+            url: format!("https://video.example.com/{slug}/playlist.m3u8"),
+            mime_type: Some("application/x-mpegURL".to_string()),
+            kind: MediaAttachmentKind::Video,
+            length_bytes: None,
+            caption: None,
+            poster_url: Some(format!("https://video.example.com/{slug}/thumb.jpg")),
+        }],
+    };
+
+    let EntryInsertOutcome::Inserted(e1) =
+        db.insert_entry_if_new(&make_entry("dl-1")).await.unwrap()
+    else {
+        panic!("expected e1 insert");
+    };
+    let EntryInsertOutcome::Inserted(e2) =
+        db.insert_entry_if_new(&make_entry("dl-2")).await.unwrap()
+    else {
+        panic!("expected e2 insert");
+    };
+
+    let t1 = db
+        .enqueue_delivery_task(route.id, ch.id, dest.id, e1.id, old_ts)
+        .await
+        .unwrap()
+        .unwrap();
+    let t2 = db
+        .enqueue_delivery_task(route.id, ch.id, dest.id, e2.id, old_ts)
+        .await
+        .unwrap()
+        .unwrap();
+
+    db.mark_task_dead_letter(t1.id, old_ts + 10, Some(400), None, "permanent fail 1")
+        .await
+        .unwrap();
+    db.mark_task_dead_letter(t2.id, old_ts + 10, Some(400), None, "permanent fail 2")
+        .await
+        .unwrap();
+
+    // Unresolved dead_letter tasks MUST protect entry payloads from GC past retention_secs.
+    let purged_while_dead = db
+        .purge_expired_entry_payloads(now, retention_secs)
+        .await
+        .unwrap();
+    assert_eq!(
+        purged_while_dead, 0,
+        "unresolved dead_letter tasks must block entry payload GC"
+    );
+
+    // Inspect RSS metadata via get_task_entry_inspection.
+    let insp = db
+        .get_task_entry_inspection(t1.id)
+        .await
+        .unwrap()
+        .expect("task entry inspection");
+    assert_eq!(insp.title.as_deref(), Some("Title dl-1"));
+    assert_eq!(insp.author.as_deref(), Some("Arif Hasan"));
+    assert_eq!(insp.feed_url, "https://bsky.example.com/rss");
+    assert_eq!(insp.media().len(), 1);
+    assert_eq!(
+        insp.media()[0].poster_url.as_deref(),
+        Some("https://video.example.com/dl-1/thumb.jpg")
+    );
+
+    // Ignore t1 -> status becomes Ignored, overview tracks it separately from dead_letter, and GC now reclaims e1!
+    let ignored = db.ignore_tasks_by_ids(&[t1.id], now).await.unwrap();
+    assert_eq!(ignored, 1);
+    let snap = db.get_overview_snapshot().await.unwrap();
+    assert_eq!(snap.tasks_dead_letter, 1);
+    assert_eq!(snap.tasks_ignored, 1);
+
+    let purged_after_ignore = db
+        .purge_expired_entry_payloads(now + 10, retention_secs)
+        .await
+        .unwrap();
+    assert_eq!(purged_after_ignore, 1);
+    assert!(db.get_entry(e1.id).await.unwrap().unwrap().is_purged());
+    assert!(!db.get_entry(e2.id).await.unwrap().unwrap().is_purged());
+
+    // Delete t2 -> task row removed, GC now reclaims e2, and re-ingesting dl-2 still hits permanent fingerprint!
+    let deleted = db.delete_tasks_by_ids(&[t2.id]).await.unwrap();
+    assert_eq!(deleted, 1);
+    assert!(db.get_delivery_task(t2.id).await.unwrap().is_none());
+    let purged_after_delete = db
+        .purge_expired_entry_payloads(now + 20, retention_secs)
+        .await
+        .unwrap();
+    assert_eq!(purged_after_delete, 1);
+    assert!(matches!(
+        db.insert_entry_if_new(&make_entry("dl-2")).await.unwrap(),
+        EntryInsertOutcome::Duplicate { existing_id } if existing_id == e2.id
+    ));
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn migration_0005_preserves_delivery_tasks_sequence_and_captures_pre_v0_3_3_backup() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("feedcourier.db");
+    let key = MasterKey::from_bytes([0x6b; 32]);
+
+    // 1. Build a genuine v0.3.2 database (migrations 1..=4 applied) with 2 delivery_tasks,
+    //    then delete the tail task (id = 2) so `sqlite_sequence` sits ahead of `MAX(id)`.
+    {
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("open v4 db");
+
+        sqlx::query(
+            r#"
+            CREATE TABLE _sqlx_migrations (
+                version BIGINT PRIMARY KEY,
+                description TEXT NOT NULL,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                success BOOLEAN NOT NULL,
+                checksum BLOB NOT NULL,
+                execution_time BIGINT NOT NULL
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for m in feedcourier::db::MIGRATOR.iter().filter(|m| m.version <= 4) {
+            sqlx::raw_sql(m.sql.clone()).execute(&pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (?1, ?2, 1, ?3, 1)",
+            )
+            .bind(m.version)
+            .bind(m.description.as_ref())
+            .bind(m.checksum.as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let tg_cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+            bot_token: "123456:pre_v5_token".to_string(),
+            api_base_url: None,
+        });
+        let dest_cfg = DestinationConfig::Telegram(TelegramDestinationConfig {
+            chat_id: "-100123456".to_string(),
+            message_thread_id: None,
+        });
+        sqlx::query(
+            "INSERT INTO feeds (url, title) VALUES ('https://pre-v5.example.com/rss', 'Pre-v5 Feed')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO channels (name, kind, encrypted_config, credential_group_key, capabilities_json, enabled) VALUES ('TG', 'telegram', ?1, ?2, '{}', 1)",
+        )
+        .bind(key.encrypt_json(&tg_cfg).unwrap())
+        .bind(tg_cfg.credential_group_key())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO channel_destinations (channel_id, name, encrypted_config, enabled) VALUES (1, 'Chat', ?1, 1)",
+        )
+        .bind(key.encrypt_json(&dest_cfg).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO routes (name, feed_ids_json, match_tags_json, channel_id, destination_id, enabled) VALUES ('R', '[1]', '[]', 1, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for idx in 1..=2 {
+            sqlx::query(
+                "INSERT INTO entries (feed_id, fingerprint_sha256, discovered_at, title) VALUES (1, ?1, 1700000000, ?2)",
+            )
+            .bind(sample_fingerprint(&format!("pre-v5-entry-{idx}")))
+            .bind(format!("Entry {idx}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO delivery_tasks (route_id, channel_id, destination_id, entry_id, status) VALUES (1, 1, 1, ?1, 'dead_letter')",
+            )
+            .bind(idx)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Delete tail task #2 so MAX(id) == 1 while sqlite_sequence.seq == 2.
+        sqlx::query("DELETE FROM delivery_tasks WHERE id = 2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    // 2. Connect Database: triggers pre-v0.3.3 backup AND applies migration 0005.
+    let db = Database::connect(&db_path, 4)
+        .await
+        .expect("upgrade v4 -> v5");
+
+    let backup = db
+        .pre_v5_backup_path()
+        .expect("pre-v0.3.3 DDL backup must be created before migration 0005")
+        .to_path_buf();
+    assert!(backup.exists(), "pre-v0.3.3 backup file must exist");
+    assert!(
+        backup
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("pre-v0.3.3-backup")),
+        "unexpected backup filename: {}",
+        backup.display()
+    );
+    assert!(
+        !std::path::Path::new(&format!("{}-wal", backup.display())).exists()
+            && !std::path::Path::new(&format!("{}-shm", backup.display())).exists(),
+        "pre-v0.3.3 backup must leave zero -wal/-shm sidecars"
+    );
+
+    // Verify backup does NOT have migration 5 applied.
+    {
+        let b_opts = SqliteConnectOptions::new()
+            .filename(&backup)
+            .read_only(true);
+        let b_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(b_opts)
+            .await
+            .unwrap();
+        let (v5_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 5")
+                .fetch_one(&b_pool)
+                .await
+                .unwrap();
+        assert_eq!(v5_count, 0, "pre-v0.3.3 backup must remain on v4 schema");
+        b_pool.close().await;
+    }
+
+    // 3. Verify `delivery_tasks` autoincrement watermark was preserved: inserting a new task must
+    //    receive `id == 3` (> 2), NEVER reusing deleted tail task `id == 2`!
+    let EntryInsertOutcome::Inserted(e3) = db
+        .insert_entry_if_new(&NewEntry {
+            feed_id: 1,
+            fingerprint_sha256: sample_fingerprint("post-v5-entry-3"),
+            published_at: Some(1_700_000_100),
+            discovered_at: 1_700_000_100,
+            title: Some("Entry 3".to_string()),
+            canonical_url: None,
+            author: None,
+            content_html: Some("<p>New</p>".to_string()),
+            first_sentence: None,
+            summary_text: None,
+            media: vec![],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected e3 insert");
+    };
+    let t3 = db
+        .enqueue_delivery_task(1, 1, 1, e3.id, 1_700_000_100)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        t3.id > 2,
+        "deleted tail delivery_tasks id=2 must NEVER be reused after migration 0005 rebuild, got {}",
+        t3.id
+    );
+
+    // Surviving task #1 can now transition cleanly to `ignored`.
+    assert_eq!(
+        db.ignore_tasks_by_ids(&[1], 1_700_000_200).await.unwrap(),
+        1
+    );
 
     db.close().await;
 }

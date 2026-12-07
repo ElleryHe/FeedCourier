@@ -37,6 +37,9 @@ pub struct Database {
     /// Path to a pre-v0.3.1 DDL backup captured via `VACUUM INTO` before applying
     /// `0004_js_plugins.sql` on an existing v0.3.0 database.
     pre_v4_backup_path: Option<PathBuf>,
+    /// Path to a pre-v0.3.3 DDL backup captured via `VACUUM INTO` before applying
+    /// `0005_dead_letter_management.sql` on an existing v0.3.1/v0.3.2 database.
+    pre_v5_backup_path: Option<PathBuf>,
 }
 
 /// Return `true` only when `candidate` AND its SQLite WAL/SHM sidecar paths (`-wal`, `-shm`)
@@ -219,6 +222,43 @@ async fn needs_pre_v4_ddl_backup(write_pool: &SqlitePool) -> AppResult<bool> {
     Ok(channel_count > 0 || feed_count > 0)
 }
 
+async fn needs_pre_v5_ddl_backup(write_pool: &SqlitePool) -> AppResult<bool> {
+    let (has_migrations_table,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(write_pool)
+    .await?;
+    if has_migrations_table == 0 {
+        return Ok(false);
+    }
+
+    let (has_v4,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 4")
+            .fetch_one(write_pool)
+            .await?;
+    let (has_v5,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 5")
+            .fetch_one(write_pool)
+            .await?;
+    if has_v4 == 0 || has_v5 > 0 {
+        return Ok(false);
+    }
+
+    let (channel_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM channels")
+        .fetch_one(write_pool)
+        .await
+        .unwrap_or((0,));
+    let (feed_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM feeds")
+        .fetch_one(write_pool)
+        .await
+        .unwrap_or((0,));
+    let (task_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM delivery_tasks")
+        .fetch_one(write_pool)
+        .await
+        .unwrap_or((0,));
+    Ok(channel_count > 0 || feed_count > 0 || task_count > 0)
+}
+
 async fn vacuum_into_backup_cleanly(write_pool: &SqlitePool, backup_path: &Path) -> AppResult<()> {
     let backup_str = backup_path.to_str().ok_or_else(|| {
         crate::error::AppError::Validation("backup path must be valid UTF-8".to_string())
@@ -312,6 +352,23 @@ impl Database {
             None
         };
 
+        // Snapshot a genuine pre-v0.3.3 database BEFORE applying `0005_dead_letter_management.sql`.
+        let pre_v5_backup_path = if pre_v2_backup_path.is_none()
+            && pre_v3_backup_path.is_none()
+            && pre_v4_backup_path.is_none()
+            && needs_pre_v5_ddl_backup(&write_pool).await?
+        {
+            let backup_path = choose_pre_ddl_backup_path(db_path, "pre-v0.3.3-backup");
+            vacuum_into_backup_cleanly(&write_pool, &backup_path).await?;
+            tracing::info!(
+                backup_path = %backup_path.display(),
+                "captured pre-v0.3.3 SQLite backup prior to applying 0005 schema migration"
+            );
+            Some(backup_path)
+        } else {
+            None
+        };
+
         MIGRATOR.run(&write_pool).await?;
 
         // Verify foreign-key integrity explicitly in Rust (SQLite's `PRAGMA foreign_key_check`
@@ -349,6 +406,7 @@ impl Database {
             pre_v2_backup_path,
             pre_v3_backup_path,
             pre_v4_backup_path,
+            pre_v5_backup_path,
         })
     }
 
@@ -370,6 +428,11 @@ impl Database {
     /// Path to the pre-DDL v0.3.0 backup created during [`Database::connect`], if any.
     pub fn pre_v4_backup_path(&self) -> Option<&Path> {
         self.pre_v4_backup_path.as_deref()
+    }
+
+    /// Path to the pre-DDL v0.3.1/v0.3.2 backup created during [`Database::connect`], if any.
+    pub fn pre_v5_backup_path(&self) -> Option<&Path> {
+        self.pre_v5_backup_path.as_deref()
     }
 
     /// Concurrent read-only pool (`PRAGMA query_only = ON`).

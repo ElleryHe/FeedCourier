@@ -107,27 +107,30 @@ To prevent `SQLITE_BUSY` lock contention between background ingestion/outbox wri
 
 ### 2. `NOT EXISTS` Payload Garbage Collection (`purge_expired_entry_payloads`)
 
-`entries.fingerprint_sha256` rows are retained permanently to prevent duplicate deliveries, whereas large HTML bodies and media arrays are reclaimed once delivery completes. Rather than maintaining manual reference counters that can drift when routes are deleted or channels are disabled, the hourly maintenance task (also triggerable via `POST /api/v1/maintenance/gc`) executes a declarative `NOT EXISTS` update:
+`entries.fingerprint_sha256` rows are retained permanently to prevent duplicate deliveries, whereas transient metadata, HTML bodies, and media arrays are reclaimed once delivery completes or failed tasks are explicitly resolved. Rather than maintaining manual reference counters that can drift when routes are deleted or channels are disabled, the hourly maintenance task (also triggerable via `POST /api/v1/maintenance/gc`) executes a declarative `NOT EXISTS` update:
 
 ```sql
 UPDATE entries
-SET content_html = NULL,
-    summary_text = NULL,
+SET title = NULL,
+    canonical_url = NULL,
+    author = NULL,
+    content_html = NULL,
     first_sentence = NULL,
+    summary_text = NULL,
     media_json = NULL,
     payload_purged_at = ?1
 WHERE payload_purged_at IS NULL
   AND discovered_at <= ?2
   AND NOT EXISTS (
       SELECT 1
-      FROM delivery_tasks t
-      WHERE t.entry_id = entries.id
-        AND t.status IN ('queued', 'delivering', 'retrying', 'deferred')
+      FROM delivery_tasks dt
+      WHERE dt.entry_id = entries.id
+        AND dt.status IN ('queued', 'delivering', 'retrying', 'deferred', 'dead_letter')
   );
 ```
 
-- **Retention Window (`RETENTION_HOURS`)**: Parameter `?2` equals `now - RETENTION_HOURS * 3600` (default `24` hours). During this window, entry payloads remain intact even for `delivered` or `dead_letter` tasks so operators can retry failed deliveries via the WebUI or MCP `retry_dead_tasks`;
-- **Automatic Reclamation**: Once `discovered_at <= now - RETENTION_HOURS` and no task for that entry remains in an active state (`queued`, `delivering`, `retrying`, `deferred`), `content_html`, `summary_text`, `first_sentence`, and `media_json` are set to `NULL` and `payload_purged_at` is recorded;
+- **Dead-Letter Payload Retention Hold**: Starting in `v0.3.3`, unresolved **`dead_letter`** tasks block entry payload GC alongside active states (`queued`, `delivering`, `retrying`, `deferred`). Full RSS metadata (`title`, `canonical_url`, `author`, `summary_text`, `content_html`, `media_json`) and retry capability therefore remain intact **even past `RETENTION_HOURS`** until an operator explicitly retries, **ignores** (`ignored`), or **deletes** the dead-letter task;
+- **Retention Window (`RETENTION_HOURS`)**: Parameter `?2` equals `now - RETENTION_HOURS * 3600` (default `24` hours). Once `discovered_at <= now - RETENTION_HOURS` and every associated task is resolved (`delivered`, `ignored`, or deleted — or the entry matched no route), the transient payload columns are set to `NULL` and `payload_purged_at` is recorded while permanent `entries.fingerprint_sha256` deduplication remains intact;
 - **Partial Index**: `idx_entries_gc_candidates ON entries (discovered_at) WHERE payload_purged_at IS NULL` restricts GC scans to unpurged rows.
 
 ---
@@ -145,7 +148,8 @@ Each row in `delivery_tasks` (`1 Task = 1 Entry × 1 Route`) transitions through
 - **Deferred (`deferred`)**: Rescheduled to a future `next_attempt_at` **without incrementing** the failure attempt counter because the channel is inside a pacing interval, has reached its rolling `hourly_quota` / `daily_quota`, or is polling an asynchronous Notion page import (`202 Accepted`).
 - **Failed / Retrying (`failed` / SQL `'retrying'`)**: Encountered a transient network error, upstream `5xx`, or `429 Too Many Requests` (`Retry-After`) with `attempt_count < 6` (`DEFAULT_MAX_DELIVERY_ATTEMPTS`).
 - **Delivered (`delivered`)**: Confirmed by the downstream channel; `completed_at` is recorded.
-- **Dead Letter (`dead_letter`)**: Exhausted all `6` delivery attempts or failed with a permanent `4xx` authentication/validation error; remains idle until manually requeued via the WebUI or MCP `retry_dead_tasks`.
+- **Dead Letter (`dead_letter`)**: Exhausted all `6` delivery attempts or failed with a permanent `4xx` authentication/validation error. Unresolved `dead_letter` tasks hold entry payload GC so operators can inspect the underlying RSS entry metadata (WebUI Task Inspector / `GET /api/v1/tasks/{id}/entry` / MCP `get_task_entry`) and resolve them by **retrying** (`POST /api/v1/tasks/retry` / MCP `resolve_failed_deliveries`), **ignoring** (`POST /api/v1/tasks/ignore`), or **deleting** (`POST /api/v1/tasks/delete`, which removes task rows while preserving permanent `entries.fingerprint_sha256` deduplication so re-polling never re-enqueues them).
+- **Ignored (`ignored`)**: Operator-archived failure state introduced in `0005_dead_letter_management.sql`. Clears red dead-letter alerts, preserves task history, and releases entry payload GC once `RETENTION_HOURS` elapses (while still allowing targeted manual retry if the entry payload has not yet been purged).
 
 ```mermaid
 stateDiagram-v2
@@ -157,9 +161,12 @@ stateDiagram-v2
     delivering --> delivered: "Downstream confirmed"
     delivering --> retrying: "Transient error / 429 (attempt_count < 6)"
     delivering --> deferred: "Quota reached / pacing cooldown / Notion async poll (rollback attempt_count)"
-    delivering --> dead_letter: "Max attempts (6) or permanent 4xx error"
-    dead_letter --> queued: "Manual WebUI / MCP retry_dead_tasks"
+    delivering --> dead_letter: "Max attempts (6) or permanent 4xx error (holds payload GC)"
+    dead_letter --> queued: "Retry (WebUI / REST / MCP resolve_failed_deliveries)"
+    dead_letter --> ignored: "Ignore (archives failure & releases payload GC)"
+    ignored --> queued: "Targeted retry (while payload not yet purged)"
     delivered --> [*]
+    ignored --> [*]
 ```
 
 ### 2. `lease_until` Expired-Lease Recovery

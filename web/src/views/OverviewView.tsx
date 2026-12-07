@@ -147,7 +147,7 @@ export function OverviewView({
     key: TaskStatus;
     label: string;
     count: number;
-    badge: "default" | "info" | "warning" | "danger" | "success";
+    badge: "default" | "info" | "warning" | "danger" | "success" | "outline";
   }> = [
     {
       key: "queued",
@@ -178,6 +178,12 @@ export function OverviewView({
       label: m.status.task.dead_letter,
       count: data?.tasks.dead_letter ?? 0,
       badge: "danger",
+    },
+    {
+      key: "ignored",
+      label: m.status.task.ignored,
+      count: data?.tasks.ignored ?? 0,
+      badge: "outline",
     },
     {
       key: "delivered",
@@ -323,7 +329,7 @@ export function OverviewView({
             {m.overview.inspectOutbox}
           </button>
         </div>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
           {taskCards.map((item) => (
             <button
               key={item.key}
