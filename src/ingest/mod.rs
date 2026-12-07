@@ -20,8 +20,8 @@ use url::Url;
 use crate::channels::RouteOptions;
 use crate::db::Database;
 use crate::db::models::{
-    Entry, EntryInsertOutcome, Feed, FeedHealthStatus, MediaAttachment, MediaAttachmentKind,
-    NewEntry, Route, now_unix, unix_to_rfc3339,
+    EnqueuedRouteTarget, Entry, EntryInsertOutcome, Feed, FeedHealthStatus, MediaAttachment,
+    MediaAttachmentKind, NewEntry, Route, now_unix, unix_to_rfc3339,
 };
 use crate::error::{AppError, AppResult};
 use crate::net::{DEFAULT_MAX_FEED_BYTES, OutboundRequest, ProtectedHttpClient};
@@ -307,7 +307,6 @@ impl IngestEngine {
 
         let matching_routes = self.load_compiled_routes_for_feed(&feed).await?;
         let timezone = self.db.get_timezone().await;
-        let now = now_unix();
         let mut new_entries = 0usize;
         let mut enqueued_tasks = 0usize;
 
@@ -335,11 +334,42 @@ impl IngestEngine {
                 apply_extracted_article(&mut cand, extracted, &mut discovered_favicon);
             }
 
+            // Capture fresh `discovered_at` right before committing (after any slow Readability
+            // fetch) and commit entry + matching delivery tasks atomically in one SQLite write tx.
+            let discovered_now = now_unix();
+            let targets: Vec<EnqueuedRouteTarget> = if should_deliver {
+                let filter_body = filter_body_text(&cand);
+                matching_routes
+                    .iter()
+                    .filter_map(|compiled_route| {
+                        let (matched, _) = compiled_route
+                            .filter
+                            .evaluate(cand.title.as_deref(), Some(&filter_body));
+                        if !matched {
+                            return None;
+                        }
+                        let route_tz = resolve_route_timezone(&compiled_route.options, timezone);
+                        Some(EnqueuedRouteTarget {
+                            route_id: compiled_route.route.id,
+                            channel_id: compiled_route.route.channel_id,
+                            destination_id: compiled_route.route.destination_id,
+                            next_attempt_at: next_allowed_at(
+                                &compiled_route.options,
+                                discovered_now,
+                                route_tz,
+                            ),
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             let new_entry = NewEntry {
                 feed_id: feed.id,
                 fingerprint_sha256: cand.fingerprint_sha256.clone(),
                 published_at: cand.published_at,
-                discovered_at: now,
+                discovered_at: discovered_now,
                 title: cand.title.clone(),
                 canonical_url: cand.canonical_url.clone(),
                 author: cand.author.clone(),
@@ -349,41 +379,13 @@ impl IngestEngine {
                 media: cand.media.clone(),
             };
 
-            match self.db.insert_entry_if_new(&new_entry).await? {
-                EntryInsertOutcome::Inserted(inserted) => {
-                    new_entries += 1;
-
-                    if should_deliver {
-                        let filter_body = filter_body_text(&cand);
-                        for compiled_route in &matching_routes {
-                            let (matched, _) = compiled_route
-                                .filter
-                                .evaluate(cand.title.as_deref(), Some(&filter_body));
-                            let route_tz =
-                                resolve_route_timezone(&compiled_route.options, timezone);
-                            if matched
-                                && self
-                                    .db
-                                    .enqueue_delivery_task(
-                                        compiled_route.route.id,
-                                        compiled_route.route.channel_id,
-                                        compiled_route.route.destination_id,
-                                        inserted.id,
-                                        next_allowed_at(&compiled_route.options, now, route_tz),
-                                    )
-                                    .await?
-                                    .is_some()
-                            {
-                                enqueued_tasks += 1;
-                            }
-                        }
-                    } else {
-                        // Silent initialization item not slated for delivery: keep the permanent
-                        // SHA-256 fingerprint row while immediately purging transient body columns.
-                        self.purge_entry_payload_now(inserted.id, now).await?;
-                    }
-                }
-                EntryInsertOutcome::Duplicate { .. } => {}
+            let (outcome, inserted_tasks) = self
+                .db
+                .insert_entry_and_enqueue_tasks(&new_entry, &targets, !should_deliver)
+                .await?;
+            if matches!(outcome, EntryInsertOutcome::Inserted(_)) {
+                new_entries += 1;
+                enqueued_tasks += inserted_tasks;
             }
         }
 
@@ -691,28 +693,6 @@ impl IngestEngine {
                 .fetch_all(self.db.read_pool())
                 .await?;
         Ok(rows.into_iter().map(|(fp,)| fp).collect())
-    }
-
-    async fn purge_entry_payload_now(&self, entry_id: i64, now: i64) -> AppResult<()> {
-        sqlx::query(
-            r#"
-            UPDATE entries
-            SET title = NULL,
-                canonical_url = NULL,
-                author = NULL,
-                content_html = NULL,
-                first_sentence = NULL,
-                summary_text = NULL,
-                media_json = NULL,
-                payload_purged_at = ?1
-            WHERE id = ?2
-            "#,
-        )
-        .bind(now)
-        .bind(entry_id)
-        .execute(self.db.write_pool())
-        .await?;
-        Ok(())
     }
 
     async fn load_compiled_routes_for_feed(&self, feed: &Feed) -> AppResult<Vec<CompiledRoute>> {

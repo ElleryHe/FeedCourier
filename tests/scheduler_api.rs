@@ -4057,3 +4057,221 @@ async fn poison_task_guards_isolate_delivery_panics_and_break_restart_crash_loop
         broken.diagnostic_log
     );
 }
+
+#[tokio::test]
+async fn paused_queue_titleless_entry_reports_unpurged_summary_and_delivers_on_resume_and_rejects_zero_retention()
+ {
+    // 1. `AppConfig` strictly rejects `RETENTION_HOURS=0` to prevent premature GC races.
+    let zero_ret = AppConfig::from_lookup(|k| match k {
+        "RETENTION_HOURS" => Some("0".to_string()),
+        _ => None,
+    });
+    assert!(
+        zero_ret.is_err(),
+        "RETENTION_HOURS=0 must be rejected by AppConfig"
+    );
+
+    // 2. End-to-end paused queue with an untitled RSS item (e.g. microblog / social post):
+    //    `GET /api/v1/tasks` must report `payload_purged: false` + collapsed `entry_summary`,
+    //    must survive GC while queued, and must deliver normally once the queue resumes!
+    let feed_server = MockServer::start().await;
+    let tg_server = MockServer::start().await;
+
+    let titleless_rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Untitled Social Feed</title>
+    <link>https://social.example.com</link>
+    <description>Posts without title tags</description>
+    <item>
+      <guid isPermaLink="false">post-no-title-1</guid>
+      <link>https://social.example.com/posts/1</link>
+      <pubDate>Fri, 16 Aug 2024 15:01:38 GMT</pubDate>
+      <description><![CDATA[<p>Fresh microblog update without any RSS title tag.</p>]]></description>
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/rss+xml")
+                .set_body_string(titleless_rss),
+        )
+        .mount(&feed_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/botTOK_UNTITLED/sendMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "message_id": 7701 }
+        })))
+        .mount(&tg_server)
+        .await;
+
+    let h = TestHarness::with_builder(|d| {
+        d.with_telegram_sender(
+            feedcourier::channels::telegram::TelegramSender::new()
+                .with_ssrf_allowlist(&["127.0.0.1/32"])
+                .expect("tg allowlist"),
+        )
+    })
+    .await;
+    h.dispatcher
+        .reload_network_settings(NetSettings {
+            outbound_proxy_url: None,
+            ssrf_allowlist: vec!["127.0.0.1/32".to_string()],
+        })
+        .expect("allow loopback");
+
+    let cookie = h.setup_admin_and_cookie().await;
+
+    // Pause outbox queue globally BEFORE polling the feed.
+    let (st, _, _) = h
+        .send(
+            Method::PUT,
+            "/api/v1/tasks/queue",
+            Some(&cookie),
+            Some(json!({ "action": "pause" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let feed =
+        h.db.create_feed(&NewFeed {
+            url: format!("{}/feed.xml", feed_server.uri()),
+            title: "Untitled Social Feed".to_string(),
+            site_url: None,
+            favicon_url: None,
+            tags: vec![],
+            poll_interval_secs: 900,
+            fetch_full_content: false,
+            use_proxy: false,
+            silent_init: false,
+            next_poll_at: None,
+        })
+        .await
+        .unwrap();
+
+    let ch_cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "TOK_UNTITLED".to_string(),
+        api_base_url: Some(tg_server.uri()),
+    });
+    let ch =
+        h.db.create_channel(&NewChannel {
+            name: "TG Untitled".to_string(),
+            kind: ChannelKind::Telegram,
+            encrypted_config: h.master_key.encrypt_json(&ch_cfg).unwrap(),
+            credential_group_key: ch_cfg.credential_group_key(),
+            capabilities_json: "{}".to_string(),
+            min_interval_secs: 0,
+            jitter_max_secs: 0,
+            hourly_quota: None,
+            daily_quota: None,
+            use_proxy: false,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let dest =
+        h.db.create_destination(&NewDestination {
+            channel_id: ch.id,
+            name: "Chat".to_string(),
+            encrypted_config: h
+                .master_key
+                .encrypt_json(&DestinationConfig::Telegram(TelegramDestinationConfig {
+                    chat_id: "-100123".to_string(),
+                    message_thread_id: None,
+                }))
+                .unwrap(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let _route =
+        h.db.create_route(&NewRoute {
+            name: "Untitled Compact Route".to_string(),
+            feed_ids: vec![feed.id],
+            match_tags: vec![],
+            channel_id: ch.id,
+            destination_id: dest.id,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            include_regex: None,
+            exclude_regex: None,
+            options: RouteOptions {
+                telegram_mode: TelegramDeliveryMode::CompactCard,
+                ..RouteOptions::default()
+            },
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    // Poll feed while queue is paused: entry + queued task commit atomically.
+    let poll = h
+        .dispatcher
+        .ingest()
+        .poll_feed(feed.id, false, false)
+        .await
+        .expect("poll titleless feed");
+    assert_eq!(poll.new_entries, 1);
+    assert_eq!(poll.enqueued_tasks, 1);
+
+    // Even if maintenance GC runs far into the future (past retention), queued task blocks purge!
+    let purged =
+        h.db.purge_expired_entry_payloads(now_unix() + 10 * 86_400, 3600)
+            .await
+            .unwrap();
+    assert_eq!(
+        purged, 0,
+        "queued task while paused must never be purged by GC"
+    );
+
+    // Inspect `GET /api/v1/tasks`: must show `entry_title: null`, `payload_purged: false`,
+    // AND non-empty `entry_summary` preview!
+    let (st, _, raw) = h
+        .send(
+            Method::GET,
+            "/api/v1/tasks?status=queued",
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let tasks = parse_json(&raw);
+    let arr = tasks.as_array().expect("tasks array");
+    assert_eq!(arr.len(), 1);
+    assert!(arr[0]["entry_title"].is_null());
+    assert_eq!(
+        arr[0]["payload_purged"], false,
+        "titleless queued task must NOT report payload_purged=true"
+    );
+    assert!(
+        arr[0]["entry_summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Fresh microblog update without any RSS title tag"),
+        "expected summary preview fallback for titleless task, got: {}",
+        arr[0]
+    );
+    let task_id = arr[0]["id"].as_i64().unwrap();
+
+    // Resume queue and process task: must deliver cleanly to Telegram!
+    let (st, _, _) = h
+        .send(
+            Method::PUT,
+            "/api/v1/tasks/queue",
+            Some(&cookie),
+            Some(json!({ "action": "resume" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    assert!(h.dispatcher.process_next_outbox_task().await.unwrap());
+    let done = h.db.get_delivery_task(task_id).await.unwrap().unwrap();
+    assert_eq!(done.status, DeliveryTaskStatus::Delivered);
+    assert_eq!(done.last_status_code, Some(200));
+}

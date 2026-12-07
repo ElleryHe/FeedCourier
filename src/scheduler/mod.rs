@@ -35,7 +35,10 @@ use crate::db::models::{
 };
 use crate::error::{AppError, AppResult};
 use crate::ingest::IngestEngine;
-use crate::net::{NetSettings, OutboundRequest, ProtectedHttpClient};
+use crate::net::{
+    DEFAULT_MEDIA_IDLE_READ_TIMEOUT, DEFAULT_MEDIA_TOTAL_TIMEOUT, NetSettings, OutboundRequest,
+    ProtectedHttpClient,
+};
 use crate::plugins::js_runtime::{JsChannelSender, extract_uri_origins_with_allowed_hosts};
 use crate::plugins::{MarketIndexCache, PluginKind, PluginRegistry};
 use crate::schedule::{has_schedule, next_allowed_at, resolve_route_timezone};
@@ -115,14 +118,20 @@ impl MediaStreamFetcher for ProtectedMediaFetcher {
         let req = OutboundRequest::new(trimmed)
             .max_bytes(max_bytes)
             .use_proxy(use_proxy)
+            .timeout(DEFAULT_MEDIA_TOTAL_TIMEOUT)
+            .idle_read_timeout(DEFAULT_MEDIA_IDLE_READ_TIMEOUT)
             .auto_origin_referer(true)
             .header(USER_AGENT, HeaderValue::from_static(MEDIA_USER_AGENT))
             .header(ACCEPT, HeaderValue::from_static(MEDIA_ACCEPT_HEADER));
 
         let resp = self.http.get_bytes(req).await?;
         if !resp.status.is_success() {
+            let retry_hint = resp
+                .retry_after_secs
+                .map(|s| format!(" (retry_after={s}s)"))
+                .unwrap_or_default();
             return Err(AppError::Upstream(format!(
-                "media origin '{}' returned HTTP {}",
+                "media origin '{}' returned HTTP {}{retry_hint}",
                 resp.final_url, resp.status
             )));
         }
@@ -1296,12 +1305,16 @@ impl DeliveryDispatcher {
             .collect();
 
         let send_started = std::time::Instant::now();
-        let checkpoint_sink = self.inner.db.rich_checkpoint_sink(
-            task.id,
-            destination.id,
-            self.inner.master_key.clone(),
-            self.inner.task_lease_secs,
-        );
+        let checkpoint_sink = self
+            .inner
+            .db
+            .rich_checkpoint_sink(
+                task.id,
+                destination.id,
+                self.inner.master_key.clone(),
+                self.inner.task_lease_secs,
+            )
+            .with_max_delivery_attempts(self.inner.max_delivery_attempts);
         let ctx = DeliveryContext {
             task: &task,
             entry: &entry,

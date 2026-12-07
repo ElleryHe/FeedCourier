@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-08
+
+### Fixed
+
+- **Accurate Outbox `payload_purged` Reporting, Untitled Entry Previews & Atomic Ingest/Enqueue (`src/db/`, `src/ingest/mod.rs`, `src/config.rs`, `src/api/dto.rs`, `src/mcp/tools.rs`, `web/src/views/TasksView.tsx`)**:
+  - Exposed explicit `payload_purged: bool` (`e.payload_purged_at IS NOT NULL`) and a short collapsed `entry_summary` preview snippet across `GET /api/v1/tasks` (`DeliveryTaskDto`) and MCP `inspect_failed_deliveries` (with `<untrusted_feed_content field="entry_summary">` framing), eliminating the false-positive *"Entry #xxxx (payload cleaned up)"* label and disabled retry button previously shown on queued or ignored titleless RSS items (e.g. social/microblog or image-only feeds whose metadata was completely intact).
+  - Combined per-entry `entries` insertion and matching `delivery_tasks` enqueueing (or `silent_init` immediate purge) into a single atomic SQLite write transaction (`Database::insert_entry_and_enqueue_tasks`) using a fresh post-Readability `discovered_at` timestamp, and enforced `RETENTION_HOURS >= 1` in `AppConfig`, eliminating any theoretical GC race window between ingestion and task creation.
+
+### Changed
+
+- **Telegram `MediaMode` Large & Multi-Image Reliability Overhaul (`src/channels/telegram.rs`, `src/channels/image_transcode.rs`, `src/net/mod.rs`, `src/scheduler/mod.rs`)**:
+  - Replaced the fixed `30s` total wall-clock media download timeout with a **`30s` per-chunk idle read timeout** and **`180s` total transfer ceiling** (`OutboundRequest::idle_read_timeout`), per-host stream serialization (`1` active download per origin host to prevent per-IP multi-connection throttling on proxies like `i.pixiv.re`, while still fetching up to `3` distinct hosts concurrently per batch and `4` globally) preserving original album order, automatic per-item mid-flight outbox lease renewal, and `1` automatic in-place retry on transient errors.
+  - Added **Smart URL-First + 6-Hour Per-Host Negative Bypass Cache**: keeps zero-bandwidth Telegram URL delivery for fast public image hosts while skipping URL mode immediately for images declaring `> 5 MiB` or hosts that previously failed Telegram's remote fetcher (such as slow/anti-hotlink reverse proxies like `i.pixiv.re`).
+  - Distinguished **transient** media fetch failures (timeouts, `408`/`425`/`429`/`5xx`, connection resets) from **permanent** errors (`404`/`403`, SSRF, `> 50 MiB`): transient batch failures now return `DeliveryOutcome::Retry` so the full album delivers intact once origin caches warm instead of silently sending 1 photo + broken text links; only permanent failures or the final delivery attempt degrade individual items to links and emit `[warn]` diagnostics (`Delivered (Warn)`).
+  - Added an OOM-bounded pure-Rust image inspection & JPEG transcoding pipeline (`src/channels/image_transcode.rs`, `1`-permit semaphore, `image::Limits` `16384px` / `256 MiB`, white alpha compositing): static images between `10 MiB` and `50 MiB` or exceeding Telegram's `width + height <= 10,000` photo cap (with aspect ratio `<= 20:1`) are downscaled/transcoded in memory to high-quality JPEG (`<= 10 MiB`) so they stay inline inside `Photo` albums; extreme-aspect-ratio strips (`> 20:1`) and animated images `> 10 MiB` are promoted to lossless `Document` uploads (`<= 50 MiB`).
+  - Split large multipart `sendMediaGroup` batches at `<= 45 MiB` combined payload per HTTP POST and raised multipart upload timeout to `180s` across `MediaMode` and `RichMessage` video attachments.
+
 ## [0.3.3] - 2026-12-07
 
 ### Added

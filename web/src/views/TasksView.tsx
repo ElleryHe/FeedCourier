@@ -86,6 +86,13 @@ function hasDeliveredWarning(task: DeliveryTaskDto): boolean {
   );
 }
 
+function isTaskPayloadPurged(task: DeliveryTaskDto): boolean {
+  if (typeof task.payload_purged === "boolean") {
+    return task.payload_purged;
+  }
+  return task.entry_title === null && !task.entry_summary;
+}
+
 function canRetryTask(task: DeliveryTaskDto): boolean {
   if (
     task.status === "dead_letter" ||
@@ -95,7 +102,7 @@ function canRetryTask(task: DeliveryTaskDto): boolean {
     return true;
   }
   if (task.status === "ignored") {
-    return task.entry_title !== null;
+    return !isTaskPayloadPurged(task);
   }
   return false;
 }
@@ -477,7 +484,7 @@ function TaskInspectorModal({
   const entry = entryQuery.data;
   const isPayloadPurged = entry
     ? entry.payload_purged
-    : task.entry_title === null;
+    : isTaskPayloadPurged(task);
 
   const showRetryBtn =
     task.status === "dead_letter" ||
@@ -1458,9 +1465,20 @@ export function TasksView({ initialStatusFilter = "all" }: TasksViewProps) {
                             >
                               {task.entry_title}
                             </span>
-                          ) : (
+                          ) : isTaskPayloadPurged(task) ? (
                             <span className="min-w-0 flex-1 truncate italic text-zinc-400">
                               {m.tasks.payloadPurged(task.entry_id)}
+                            </span>
+                          ) : task.entry_summary ? (
+                            <span
+                              className="min-w-0 flex-1 truncate font-medium text-zinc-800 dark:text-zinc-200"
+                              title={task.entry_summary}
+                            >
+                              {task.entry_summary}
+                            </span>
+                          ) : (
+                            <span className="min-w-0 flex-1 truncate italic text-zinc-500 dark:text-zinc-400">
+                              {m.tasks.untitledEntry(task.entry_id)}
                             </span>
                           )}
                           {task.entry_url && isValidHttpUrl(task.entry_url) && (
@@ -1728,9 +1746,20 @@ export function TasksView({ initialStatusFilter = "all" }: TasksViewProps) {
                               >
                                 {task.entry_title}
                               </span>
-                            ) : (
+                            ) : isTaskPayloadPurged(task) ? (
                               <span className="min-w-0 flex-1 truncate italic text-zinc-400">
                                 {m.tasks.payloadPurged(task.entry_id)}
+                              </span>
+                            ) : task.entry_summary ? (
+                              <span
+                                className="min-w-0 flex-1 truncate font-medium text-zinc-800 dark:text-zinc-200"
+                                title={task.entry_summary}
+                              >
+                                {task.entry_summary}
+                              </span>
+                            ) : (
+                              <span className="min-w-0 flex-1 truncate italic text-zinc-500 dark:text-zinc-400">
+                                {m.tasks.untitledEntry(task.entry_id)}
                               </span>
                             )}
                             {task.entry_url &&

@@ -453,6 +453,7 @@ impl Database {
             destination_id: None,
             master_key: None,
             lease_duration_secs: 120,
+            max_delivery_attempts: 6,
         }
     }
 
@@ -471,6 +472,7 @@ impl Database {
             destination_id: Some(destination_id),
             master_key: Some(master_key),
             lease_duration_secs,
+            max_delivery_attempts: 6,
         }
     }
 
@@ -490,6 +492,15 @@ pub struct DbCheckpointSink {
     destination_id: Option<i64>,
     master_key: Option<MasterKey>,
     lease_duration_secs: i64,
+    max_delivery_attempts: i64,
+}
+
+impl DbCheckpointSink {
+    /// Override the configured `max_delivery_attempts` reported to adapters.
+    pub fn with_max_delivery_attempts(mut self, max_attempts: i64) -> Self {
+        self.max_delivery_attempts = max_attempts.max(1);
+        self
+    }
 }
 
 #[async_trait]
@@ -538,5 +549,9 @@ impl CheckpointSink for DbCheckpointSink {
             .mark_smtp_recipient_bounced(recipient_id, diagnostic, models::now_unix())
             .await?;
         Ok(())
+    }
+
+    fn max_delivery_attempts(&self) -> i64 {
+        self.max_delivery_attempts
     }
 }

@@ -447,6 +447,15 @@ pub enum EntryInsertOutcome {
     Duplicate { existing_id: i64 },
 }
 
+/// Outbox task target enqueued atomically alongside a newly inserted entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnqueuedRouteTarget {
+    pub route_id: i64,
+    pub channel_id: i64,
+    pub destination_id: i64,
+    pub next_attempt_at: i64,
+}
+
 /// Row from `channels`.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Channel {
@@ -659,7 +668,9 @@ pub struct DeliveryTaskDetail {
     pub destination_name: String,
     pub entry_id: i64,
     pub entry_title: Option<String>,
+    pub entry_summary: Option<String>,
     pub entry_url: Option<String>,
+    pub payload_purged: bool,
     pub status: DeliveryTaskStatus,
     pub lease_until: Option<i64>,
     pub checkpoint_json: Option<String>,

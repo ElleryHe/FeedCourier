@@ -38,6 +38,12 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default overall request timeout (`30s`).
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default per-chunk idle read timeout (`30s`) for long streaming media transfers.
+pub const DEFAULT_MEDIA_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Overall transfer ceiling (`180s`) for streaming media downloads (`<= 50 MiB`).
+pub const DEFAULT_MEDIA_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Runtime-mutable outbound network settings (`PUT /api/v1/settings`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetSettings {
@@ -69,6 +75,10 @@ pub struct OutboundRequest {
     pub if_modified_since: Option<String>,
     pub headers: HeaderMap,
     pub timeout: Option<Duration>,
+    /// Optional per-chunk idle read timeout applied while streaming the response body (and as a
+    /// `2×` header-arrival bound capped by `timeout`) so slow-trickle origins complete while dead
+    /// sockets abort promptly.
+    pub idle_read_timeout: Option<Duration>,
     pub max_redirects: usize,
     /// When `true`, synthesizes a per-hop origin `Referer` header (`scheme://host[:port]/`)
     /// matching the current hop URL instead of sending a static cross-origin `Referer`.
@@ -87,6 +97,7 @@ impl OutboundRequest {
             if_modified_since: None,
             headers: HeaderMap::new(),
             timeout: None,
+            idle_read_timeout: None,
             max_redirects: DEFAULT_MAX_REDIRECT_HOPS,
             auto_origin_referer: false,
         }
@@ -114,6 +125,11 @@ impl OutboundRequest {
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    pub fn idle_read_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_read_timeout = Some(timeout);
         self
     }
 
@@ -447,10 +463,23 @@ impl ProtectedHttpClient {
                 rb = rb.header(header::IF_MODIFIED_SINCE, lm);
             }
 
-            let resp = rb
-                .send()
-                .await
-                .map_err(|err| map_reqwest_error(&current_url, err))?;
+            let resp = if let Some(idle) = req.idle_read_timeout {
+                let total_cap = req.timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
+                let header_wait = idle.saturating_mul(2).min(total_cap);
+                tokio::time::timeout(header_wait, rb.send())
+                    .await
+                    .map_err(|_| {
+                        AppError::Upstream(format!(
+                            "request timed out waiting for response headers after {}s fetching '{current_url}'",
+                            header_wait.as_secs()
+                        ))
+                    })?
+                    .map_err(|err| map_reqwest_error(&current_url, err))?
+            } else {
+                rb.send()
+                    .await
+                    .map_err(|err| map_reqwest_error(&current_url, err))?
+            };
             let status = resp.status();
 
             // 3. Manual hop-by-hop redirect handling (301, 302, 303, 307, 308).
@@ -524,7 +553,23 @@ impl ProtectedHttpClient {
             let mut buf = BytesMut::with_capacity(initial_cap);
             let mut stream = resp.bytes_stream();
 
-            while let Some(chunk_res) = stream.next().await {
+            loop {
+                let next_chunk = if let Some(idle) = req.idle_read_timeout {
+                    match tokio::time::timeout(idle, stream.next()).await {
+                        Ok(item) => item,
+                        Err(_) => {
+                            return Err(AppError::Upstream(format!(
+                                "media stream idle read timeout after {}s fetching '{current_url}'",
+                                idle.as_secs()
+                            )));
+                        }
+                    }
+                } else {
+                    stream.next().await
+                };
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
                 let chunk = chunk_res.map_err(|err| map_reqwest_error(&current_url, err))?;
                 if buf.len().saturating_add(chunk.len()) > max_bytes {
                     return Err(AppError::Upstream(format!(

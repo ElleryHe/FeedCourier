@@ -53,7 +53,7 @@ docker run -d \
   -v "$(pwd)/data:/data" \
   -e TZ=America/Los_Angeles \
   elleryhe/feedcourier:latest
-  # Or pin an exact release: elleryhe/feedcourier:0.3.3
+  # Or pin an exact release: elleryhe/feedcourier:0.3.4
 ```
 
 ### Docker Compose
@@ -61,7 +61,7 @@ docker run -d \
 ```yaml
 services:
   feedcourier:
-    image: elleryhe/feedcourier:latest # or elleryhe/feedcourier:0.3.3
+    image: elleryhe/feedcourier:latest # or elleryhe/feedcourier:0.3.4
     container_name: feedcourier
     restart: unless-stopped
     ports:

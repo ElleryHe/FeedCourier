@@ -3468,3 +3468,405 @@ async fn telegram_show_read_original_false_and_structured_compact_card() {
         "title must remain clean plain bold text without hyperlink: {body}"
     );
 }
+
+#[tokio::test]
+async fn media_mode_retries_transient_failures_caches_url_bypass_hosts_and_transcodes_large_images()
+{
+    use std::io::Cursor;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb, RgbImage};
+
+    fn make_png(w: u32, h: u32) -> Bytes {
+        let img: RgbImage = ImageBuffer::from_fn(w, h, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        });
+        let mut out = Vec::new();
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .expect("encode png");
+        Bytes::from(out)
+    }
+
+    struct FlakyPixivFetcher {
+        pngs: HashMap<String, Bytes>,
+        p3_attempts: AtomicUsize,
+        fail_p3_until: usize,
+        permanent_404_urls: Vec<String>,
+    }
+
+    #[async_trait]
+    impl MediaStreamFetcher for FlakyPixivFetcher {
+        async fn fetch_media(
+            &self,
+            url: &str,
+            _max_bytes: usize,
+            _use_proxy: bool,
+        ) -> AppResult<FetchedMedia> {
+            if self.permanent_404_urls.iter().any(|u| u == url) {
+                return Err(AppError::Upstream(format!(
+                    "media origin '{url}' returned HTTP 404 Not Found"
+                )));
+            }
+            if url.ends_with("_p3.png") {
+                let n = self.p3_attempts.fetch_add(1, Ordering::SeqCst);
+                if n < self.fail_p3_until {
+                    return Err(AppError::Upstream(format!(
+                        "media stream idle read timeout after 30s fetching '{url}'"
+                    )));
+                }
+            }
+            let bytes = self.pngs.get(url).expect("known png url").clone();
+            Ok(FetchedMedia {
+                bytes,
+                content_type: Some("image/png".to_owned()),
+                filename: url.rsplit('/').next().unwrap_or("img.png").to_owned(),
+            })
+        }
+    }
+
+    struct TgMediaGroupRecorder {
+        url_calls: Arc<AtomicUsize>,
+        multipart_calls: Arc<AtomicUsize>,
+        multipart_bodies: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl Respond for TgMediaGroupRecorder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let ct = request
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if ct.contains("application/json") {
+                self.url_calls.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(400).set_body_json(json!({
+                    "ok": false,
+                    "error_code": 400,
+                    "description": "Bad Request: failed to get HTTP URL content"
+                }))
+            } else {
+                self.multipart_calls.fetch_add(1, Ordering::SeqCst);
+                self.multipart_bodies
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request.body).into_owned());
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "ok": true,
+                    "result": [
+                        { "message_id": 9101 },
+                        { "message_id": 9102 },
+                        { "message_id": 9103 },
+                        { "message_id": 9104 },
+                        { "message_id": 9105 }
+                    ]
+                }))
+            }
+        }
+    }
+
+    let tg_server = MockServer::start().await;
+    let url_calls = Arc::new(AtomicUsize::new(0));
+    let multipart_calls = Arc::new(AtomicUsize::new(0));
+    let multipart_bodies = Arc::new(StdMutex::new(Vec::new()));
+
+    Mock::given(method("POST"))
+        .and(path("/botTOK_PIXIV/sendMediaGroup"))
+        .respond_with(TgMediaGroupRecorder {
+            url_calls: Arc::clone(&url_calls),
+            multipart_calls: Arc::clone(&multipart_calls),
+            multipart_bodies: Arc::clone(&multipart_bodies),
+        })
+        .mount(&tg_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/botTOK_PIXIV/sendDocument"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "message_id": 9201 }
+        })))
+        .mount(&tg_server)
+        .await;
+
+    let small_png = make_png(120, 200);
+    // p2 is 600x9600 (`w + h = 10200 > 10000`, ratio 16:1 <= 20:1) -> must transcode to JPEG Photo staying in album!
+    let huge_dim_png = make_png(600, 9600);
+    // p4 is 300x7000 (`ratio = 23.3:1 > 20:1`) -> must promote cleanly to lossless Document!
+    let long_strip_png = make_png(300, 7000);
+
+    let mut pngs = HashMap::new();
+    let urls: Vec<String> = (0..5)
+        .map(|i| format!("https://i.pixiv.re/img-original/121555597_p{i}.png"))
+        .collect();
+    pngs.insert(urls[0].clone(), small_png.clone());
+    pngs.insert(urls[1].clone(), small_png.clone());
+    pngs.insert(urls[2].clone(), huge_dim_png);
+    pngs.insert(urls[3].clone(), small_png.clone());
+    pngs.insert(urls[4].clone(), long_strip_png);
+
+    // Fail p3 on both initial + in-place retry during task attempt 1 (2 calls), then succeed on attempt 2!
+    let fetcher = Arc::new(FlakyPixivFetcher {
+        pngs,
+        p3_attempts: AtomicUsize::new(0),
+        fail_p3_until: 2,
+        permanent_404_urls: vec![],
+    });
+    let sender =
+        TelegramSender::with_media_fetcher(Arc::clone(&fetcher) as Arc<dyn MediaStreamFetcher>)
+            .with_ssrf_allowlist(&["127.0.0.1/32"])
+            .expect("allowlist")
+            .with_max_delivery_attempts(3)
+            .with_media_retry_backoff(Duration::from_millis(5));
+
+    let feed = sample_feed(70, "Pixiv Feed");
+    let route = sample_route(70, RouteOptions::default());
+    let channel = sample_channel(ChannelKind::Telegram, "{}");
+    let destination = sample_destination();
+    let cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "TOK_PIXIV".to_owned(),
+        api_base_url: Some(tg_server.uri()),
+    });
+    let dest_cfg = DestinationConfig::Telegram(TelegramDestinationConfig {
+        chat_id: "-100777".to_owned(),
+        message_thread_id: None,
+    });
+    let entry = sample_entry(
+        "pixiv-5-images",
+        urls.iter()
+            .map(|u| MediaAttachment {
+                url: u.clone(),
+                mime_type: Some("image/png".to_owned()),
+                kind: MediaAttachmentKind::Image,
+                length_bytes: None,
+                caption: None,
+                poster_url: None,
+            })
+            .collect(),
+    );
+
+    // Attempt 1 (`attempt_count = 1 < 3`):
+    // - URL pass fails once -> caches `i.pixiv.re` in 6h bypass cache!
+    // - p3 times out twice (initial + 1 in-place retry) -> returns `DeliveryOutcome::Retry`
+    //   with ZERO incomplete multipart album uploaded!
+    let mut task = sample_task(70);
+    task.attempt_count = 1;
+    let ctx1 = DeliveryContext {
+        task: &task,
+        entry: &entry,
+        feed: &feed,
+        route: &route,
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: Default::default(),
+        smtp_delivery: None,
+    };
+
+    let out1 = sender.send(&ctx1).await.expect("attempt 1");
+    assert!(
+        matches!(out1, DeliveryOutcome::Retry { .. }),
+        "transient media timeout before final attempt must return Retry (not partial links), got: {out1:?}"
+    );
+    assert_eq!(
+        url_calls.load(Ordering::SeqCst),
+        1,
+        "URL pass tried once on cold host"
+    );
+    assert_eq!(
+        multipart_calls.load(Ordering::SeqCst),
+        0,
+        "must not send partial album when transient retries remain"
+    );
+    assert_eq!(
+        fetcher.p3_attempts.load(Ordering::SeqCst),
+        2,
+        "p3 must be retried once in-place (1 initial + 1 retry = 2)"
+    );
+
+    // Attempt 2 (`attempt_count = 2 < 3`):
+    // - `i.pixiv.re` is now in URL bypass cache -> `url_calls` stays 1 (0 wasted URL wait!)
+    // - p3 succeeds -> p0,p1,p2(transcoded .jpg!),p3 deliver as a 4-photo `sendMediaGroup`,
+    //   and p4 (300x7000 long strip) delivers as a lossless `sendDocument`!
+    task.attempt_count = 2;
+    let ctx2 = DeliveryContext {
+        task: &task,
+        entry: &entry,
+        feed: &feed,
+        route: &route,
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: Default::default(),
+        smtp_delivery: None,
+    };
+
+    let out2 = sender.send(&ctx2).await.expect("attempt 2");
+    match out2 {
+        DeliveryOutcome::Delivered { diagnostic, .. } => {
+            let diag = diagnostic.unwrap_or_default();
+            assert!(
+                !diag.contains("[warn] "),
+                "clean 5/5 album delivery should have zero warnings: {diag}"
+            );
+        }
+        other => panic!("expected Delivered on attempt 2, got {other:?}"),
+    }
+    assert_eq!(
+        url_calls.load(Ordering::SeqCst),
+        1,
+        "cached bypass host i.pixiv.re must skip URL pass completely on subsequent sends"
+    );
+    assert_eq!(multipart_calls.load(Ordering::SeqCst), 1);
+    let mp_body = multipart_bodies.lock().unwrap()[0].clone();
+    assert!(
+        mp_body.contains("121555597_p2.jpg"),
+        "5500x5500 p2 PNG must be transcoded to JPEG photo inside the album"
+    );
+
+    // Final attempt (`attempt_count = 3 == max_attempts`) with persistent transient timeout:
+    // must gracefully degrade the failing item to a link AND attach `[warn] ` diagnostic!
+    let always_timeout_fetcher = Arc::new(FlakyPixivFetcher {
+        pngs: HashMap::from([(urls[0].clone(), small_png.clone())]),
+        p3_attempts: AtomicUsize::new(0),
+        fail_p3_until: 99,
+        permanent_404_urls: vec![],
+    });
+    let sender_final = TelegramSender::with_media_fetcher(always_timeout_fetcher)
+        .with_ssrf_allowlist(&["127.0.0.1/32"])
+        .expect("allowlist")
+        .with_max_delivery_attempts(3)
+        .with_media_retry_backoff(Duration::from_millis(5));
+
+    Mock::given(method("POST"))
+        .and(path("/botTOK_PIXIV/sendPhoto"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "message_id": 9301 }
+        })))
+        .mount(&tg_server)
+        .await;
+
+    let entry_partial = sample_entry(
+        "pixiv-final-attempt",
+        vec![
+            MediaAttachment {
+                url: urls[0].clone(),
+                mime_type: Some("image/png".to_owned()),
+                kind: MediaAttachmentKind::Image,
+                length_bytes: None,
+                caption: None,
+                poster_url: None,
+            },
+            MediaAttachment {
+                url: urls[3].clone(),
+                mime_type: Some("image/png".to_owned()),
+                kind: MediaAttachmentKind::Image,
+                length_bytes: None,
+                caption: None,
+                poster_url: None,
+            },
+        ],
+    );
+    task.attempt_count = 3;
+    let ctx_final = DeliveryContext {
+        task: &task,
+        entry: &entry_partial,
+        feed: &feed,
+        route: &route,
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: Default::default(),
+        smtp_delivery: None,
+    };
+
+    let out_final = sender_final.send(&ctx_final).await.expect("final attempt");
+    match out_final {
+        DeliveryOutcome::Delivered { diagnostic, .. } => {
+            let diag = diagnostic.unwrap_or_default();
+            assert!(
+                diag.contains("[warn] ") && diag.contains("Degraded 1 media item(s) to links"),
+                "final-attempt degradation must record [warn] diagnostic for Delivered (Warn): {diag}"
+            );
+        }
+        other => {
+            panic!("expected best-effort Delivered with [warn] on final attempt, got {other:?}")
+        }
+    }
+
+    // Permanent 404 on attempt 1 (`attempt_count = 1 < max_attempts`): must NOT burn retry budget;
+    // must immediately deliver succeeded image + degraded link with `[warn] `!
+    let perm_404_fetcher = Arc::new(FlakyPixivFetcher {
+        pngs: HashMap::from([(urls[0].clone(), small_png)]),
+        p3_attempts: AtomicUsize::new(0),
+        fail_p3_until: 0,
+        permanent_404_urls: vec![urls[3].clone()],
+    });
+    let sender_perm = TelegramSender::with_media_fetcher(perm_404_fetcher)
+        .with_ssrf_allowlist(&["127.0.0.1/32"])
+        .expect("allowlist")
+        .with_max_delivery_attempts(3)
+        .with_media_retry_backoff(Duration::from_millis(5));
+    task.attempt_count = 1;
+    let ctx_perm = DeliveryContext {
+        task: &task,
+        entry: &entry_partial,
+        feed: &feed,
+        route: &route,
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: Default::default(),
+        smtp_delivery: None,
+    };
+    let out_perm = sender_perm
+        .send(&ctx_perm)
+        .await
+        .expect("perm 404 attempt 1");
+    match out_perm {
+        DeliveryOutcome::Delivered { diagnostic, .. } => {
+            let diag = diagnostic.unwrap_or_default();
+            assert!(
+                diag.contains("[warn] ") && diag.contains("Degraded 1 media item(s) to links"),
+                "permanent 404 must degrade immediately on attempt 1 with [warn]: {diag}"
+            );
+        }
+        other => {
+            panic!("expected immediate Delivered with [warn] for permanent 404, got {other:?}")
+        }
+    }
+}

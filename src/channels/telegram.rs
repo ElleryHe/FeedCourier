@@ -11,13 +11,13 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, LazyLock, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use chrono_tz::Tz;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use url::Url;
 
 use crate::channels::hls::{fetch_and_remux_hls_to_mp4, looks_like_m3u8_bytes};
+use crate::channels::image_transcode::{ImageUploadDisposition, prepare_telegram_image_for_upload};
 use crate::channels::{
     ChannelConfig, ChannelKind, ChannelSender, DeliveryCheckpoint, DeliveryContext,
     DeliveryOutcome, DestinationConfig, TelegramCapabilities, TelegramChannelConfig,
@@ -45,13 +46,23 @@ use crate::schedule::format_local_timestamp_compact;
 pub const DEFAULT_TELEGRAM_API_BASE_URL: &str = "https://api.telegram.org";
 
 /// Global cap on concurrent in-memory media fallback streams/uploads (`feedcourier.md` §五.2).
-pub const MAX_CONCURRENT_MEDIA_UPLOADS: usize = 2;
+pub const MAX_CONCURRENT_MEDIA_UPLOADS: usize = 4;
 
-/// Maximum photo upload size (`10 MiB`) enforced by Telegram Bot API.
+/// Maximum per-batch concurrent media downloads inside a single `MediaMode` delivery.
+const BATCH_MEDIA_FETCH_CONCURRENCY: usize = 3;
+
+/// Maximum photo upload size (`10 MiB`) enforced by Telegram Bot API for multipart `Photo`.
 pub const MAX_PHOTO_BYTES: usize = 10 * 1024 * 1024;
+
+/// Maximum photo size (`5 MiB`) Telegram Bot API accepts when fetching an image by HTTP URL.
+const MAX_URL_PHOTO_BYTES: usize = 5 * 1024 * 1024;
 
 /// Maximum video/audio/document upload size (`50 MiB`) enforced by standard Bot API.
 pub const MAX_MEDIA_BYTES: usize = 50 * 1024 * 1024;
+
+/// Cumulative multipart payload cap (`45 MiB`) per `sendMediaGroup` HTTP POST so multi-image
+/// uploads stay safely below standard `api.telegram.org`'s `50 MiB` request body limit.
+pub const MAX_MULTIPART_BATCH_BYTES: usize = 45 * 1024 * 1024;
 
 /// Maximum Telegram text message length in UTF-16 code units.
 pub const MAX_MESSAGE_UTF16_UNITS: usize = 4096;
@@ -65,10 +76,28 @@ pub const MEDIA_GROUP_BATCH_SIZE: usize = 10;
 /// Maximum redirect hops followed when streaming fallback media.
 const MAX_MEDIA_REDIRECT_HOPS: usize = 5;
 
-/// Default HTTP timeout for Bot API requests and media streams.
+/// Default HTTP timeout for JSON Bot API requests (`45s`).
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Process-wide semaphore capping concurrent media fallback uploads at `2`.
+/// Generous HTTP timeout for large multipart file/album uploads (`180s`).
+const MULTIPART_UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Overall transfer ceiling (`180s`) for `DefaultMediaStreamFetcher`.
+const MEDIA_STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Per-chunk idle stall timeout (`30s`) for `DefaultMediaStreamFetcher`.
+const MEDIA_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// TTL for caching hosts whose media URLs failed Telegram's remote URL fetch (`6 hours`).
+const URL_BYPASS_HOST_TTL: Duration = Duration::from_secs(6 * 3600);
+
+/// Maximum distinct hostnames retained in the URL-fetch negative bypass cache.
+const MAX_URL_BYPASS_HOSTS: usize = 1024;
+
+/// Short in-place backoff before retrying a transiently failed media download once.
+const DEFAULT_MEDIA_ITEM_RETRY_BACKOFF: Duration = Duration::from_millis(1500);
+
+/// Process-wide semaphore capping concurrent media fallback streams at `4`.
 static GLOBAL_MEDIA_UPLOAD_SEMAPHORE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA_UPLOADS)));
 
@@ -137,7 +166,7 @@ impl DefaultMediaStreamFetcher {
     fn build(proxy_url: Option<String>, allow_private_for_tests: bool) -> Self {
         let direct_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(DEFAULT_HTTP_TIMEOUT)
+            .timeout(MEDIA_STREAM_TOTAL_TIMEOUT)
             .connect_timeout(Duration::from_secs(15))
             .build()
             .expect("reqwest client builder must succeed");
@@ -165,7 +194,7 @@ impl DefaultMediaStreamFetcher {
                 .map_err(|err| AppError::Config(format!("invalid outbound proxy URL: {err}")))?;
             return reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(DEFAULT_HTTP_TIMEOUT)
+                .timeout(MEDIA_STREAM_TOTAL_TIMEOUT)
                 .connect_timeout(Duration::from_secs(15))
                 .proxy(proxy)
                 .build()
@@ -312,7 +341,20 @@ impl MediaStreamFetcher for DefaultMediaStreamFetcher {
 
             let mut buf = BytesMut::with_capacity(initial_cap);
             let mut stream = resp.bytes_stream();
-            while let Some(chunk_res) = stream.next().await {
+            loop {
+                let next_chunk =
+                    match tokio::time::timeout(MEDIA_STREAM_IDLE_TIMEOUT, stream.next()).await {
+                        Ok(item) => item,
+                        Err(_) => {
+                            return Err(AppError::Upstream(format!(
+                                "media stream idle read timeout after {}s",
+                                MEDIA_STREAM_IDLE_TIMEOUT.as_secs()
+                            )));
+                        }
+                    };
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
                 let chunk = chunk_res
                     .map_err(|err| AppError::Upstream(format!("media stream read error: {err}")))?;
                 if buf.len().saturating_add(chunk.len()) > max_bytes {
@@ -347,6 +389,10 @@ pub struct TelegramSender {
     proxy_url: Option<String>,
     media_fetcher: Arc<dyn MediaStreamFetcher>,
     upload_semaphore: Arc<Semaphore>,
+    per_host_fetch_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    url_bypass_hosts: Arc<Mutex<HashMap<String, Instant>>>,
+    max_delivery_attempts: i64,
+    media_retry_backoff: Duration,
     locale: AppLocale,
     ssrf_policy: Arc<RwLock<SsrfPolicy>>,
     ssrf_resolver: SsrfDnsResolver,
@@ -415,6 +461,10 @@ impl TelegramSender {
             proxy_url,
             media_fetcher,
             upload_semaphore: Arc::clone(&GLOBAL_MEDIA_UPLOAD_SEMAPHORE),
+            per_host_fetch_semaphores: Arc::new(Mutex::new(HashMap::new())),
+            url_bypass_hosts: Arc::new(Mutex::new(HashMap::new())),
+            max_delivery_attempts: 6,
+            media_retry_backoff: DEFAULT_MEDIA_ITEM_RETRY_BACKOFF,
             locale: AppLocale::En,
             ssrf_policy,
             ssrf_resolver,
@@ -426,10 +476,91 @@ impl TelegramSender {
         let owned: Vec<String> = entries.iter().map(|s| (*s).to_owned()).collect();
         let policy = Arc::new(RwLock::new(SsrfPolicy::from_allowlist(&owned)?));
         let resolver = SsrfDnsResolver::new(Arc::clone(&policy));
-        Ok(
-            Self::with_ssrf(self.proxy_url, self.media_fetcher, policy, resolver)
-                .with_locale(self.locale),
-        )
+        let mut rebuilt = Self::with_ssrf(self.proxy_url, self.media_fetcher, policy, resolver)
+            .with_locale(self.locale);
+        rebuilt.per_host_fetch_semaphores = self.per_host_fetch_semaphores;
+        rebuilt.url_bypass_hosts = self.url_bypass_hosts;
+        rebuilt.max_delivery_attempts = self.max_delivery_attempts;
+        rebuilt.media_retry_backoff = self.media_retry_backoff;
+        Ok(rebuilt)
+    }
+
+    /// Obtain a 1-permit semaphore scoped to `raw_url`'s lowercase hostname so concurrent media
+    /// downloads serialize cleanly per origin host (preventing per-IP multi-connection throttling
+    /// on reverse proxies such as `i.pixiv.re`) while still downloading distinct hosts in parallel.
+    fn host_fetch_semaphore(&self, raw_url: &str) -> Option<Arc<Semaphore>> {
+        let host = normalized_url_host(raw_url)?;
+        let Ok(mut guard) = self.per_host_fetch_semaphores.lock() else {
+            return None;
+        };
+        if let Some(sem) = guard.get(&host) {
+            return Some(Arc::clone(sem));
+        }
+        if guard.len() >= MAX_URL_BYPASS_HOSTS {
+            guard.retain(|_, sem| Arc::strong_count(sem) > 1 || sem.available_permits() == 0);
+        }
+        let sem = Arc::new(Semaphore::new(1));
+        guard.insert(host, Arc::clone(&sem));
+        Some(sem)
+    }
+
+    /// Override fallback `max_delivery_attempts` when no `CheckpointSink` is attached.
+    pub fn with_max_delivery_attempts(mut self, max_attempts: i64) -> Self {
+        self.max_delivery_attempts = max_attempts.max(1);
+        self
+    }
+
+    /// Override the short in-place retry backoff before retrying a transiently failed media fetch.
+    pub fn with_media_retry_backoff(mut self, backoff: Duration) -> Self {
+        self.media_retry_backoff = backoff;
+        self
+    }
+
+    fn effective_max_attempts(&self, ctx: &DeliveryContext<'_>) -> i64 {
+        ctx.checkpoint_sink
+            .map(|sink| sink.max_delivery_attempts())
+            .unwrap_or(self.max_delivery_attempts)
+            .max(1)
+    }
+
+    fn is_host_url_bypassed(&self, raw_url: &str) -> bool {
+        let Some(host) = normalized_url_host(raw_url) else {
+            return false;
+        };
+        let Ok(mut guard) = self.url_bypass_hosts.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if let Some(&expires_at) = guard.get(&host) {
+            if expires_at > now {
+                return true;
+            }
+            guard.remove(&host);
+        }
+        false
+    }
+
+    fn record_url_bypass_hosts(&self, items: &[&MediaAttachment]) {
+        let Ok(mut guard) = self.url_bypass_hosts.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let expires_at = now + URL_BYPASS_HOST_TTL;
+        guard.retain(|_, exp| *exp > now);
+        for item in items {
+            if let Some(host) = normalized_url_host(item.url.trim()) {
+                if guard.len() >= MAX_URL_BYPASS_HOSTS
+                    && !guard.contains_key(&host)
+                    && let Some(oldest) = guard
+                        .iter()
+                        .min_by_key(|(_, exp)| *exp)
+                        .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+                guard.insert(host, expires_at);
+            }
+        }
     }
 
     /// Set the delivery template locale on this `TelegramSender` (builder style).
@@ -1067,6 +1198,7 @@ impl TelegramSender {
             ctx.route_options.show_read_original,
         );
 
+        let mut batch_warnings: Vec<String> = Vec::new();
         for (batch_idx, batch) in batches.iter().enumerate().skip(state.next_batch_offset) {
             let caption_for_batch = if batch_idx == 0 {
                 Some(base_caption.as_str())
@@ -1074,7 +1206,7 @@ impl TelegramSender {
                 None
             };
 
-            let batch_ids = match self
+            let (batch_ids, warnings) = match self
                 .send_single_media_batch(
                     &client,
                     cfg,
@@ -1086,7 +1218,22 @@ impl TelegramSender {
                 )
                 .await
             {
-                Ok(ids) => ids,
+                Ok(MediaBatchOutcome::Sent {
+                    message_ids,
+                    warnings,
+                }) => (message_ids, warnings),
+                Ok(MediaBatchOutcome::RetryBatch {
+                    retry_after_secs,
+                    diagnostic,
+                }) => {
+                    return Ok(DeliveryOutcome::Retry {
+                        retry_after_secs,
+                        status_code: None,
+                        checkpoint: Some(state.into_checkpoint()),
+                        diagnostic,
+                        cooldown_credential_group: false,
+                    });
+                }
                 Err(api_err) if api_err.ssrf_blocked.is_some() => {
                     return Err(api_err.into_app_error());
                 }
@@ -1098,6 +1245,7 @@ impl TelegramSender {
                 }
             };
 
+            batch_warnings.extend(warnings);
             state.sent_message_ids.extend(batch_ids);
             state.next_batch_offset = batch_idx + 1;
 
@@ -1117,6 +1265,11 @@ impl TelegramSender {
             diag.push_str(" | ");
             diag.push_str(&ctx.overrides.warnings.join(" | "));
         }
+        for warn in batch_warnings {
+            diag.push_str(" | ");
+            diag.push_str(crate::plugins::DELIVERY_WARNING_PREFIX);
+            diag.push_str(&warn);
+        }
         Ok(DeliveryOutcome::Delivered {
             status_code: Some(200),
             checkpoint: Some(final_cp),
@@ -1135,19 +1288,30 @@ impl TelegramSender {
         batch_idx: usize,
         batch: &[MediaAttachment],
         base_caption: Option<&str>,
-    ) -> Result<Vec<i64>, TgCallError> {
+    ) -> Result<MediaBatchOutcome, TgCallError> {
         let mut eligible: Vec<&MediaAttachment> = Vec::with_capacity(batch.len());
         let mut degraded_urls: Vec<String> = Vec::new();
+        let mut degrade_notes: Vec<String> = Vec::new();
 
         for item in batch {
             let trimmed_url = item.url.trim();
             let valid_scheme =
                 trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://");
+            // Images up to 50 MiB are eligible for local fetch + in-memory JPEG transcode or
+            // lossless Document fallback; only attachments exceeding Telegram's 50 MiB ceiling are
+            // rejected up front.
             let max_bytes = max_bytes_for_kind(item.kind);
             let declared_over_cap = item.length_bytes.is_some_and(|len| len > max_bytes as u64);
 
-            if !valid_scheme || declared_over_cap {
+            if !valid_scheme {
                 degraded_urls.push(trimmed_url.to_owned());
+                degrade_notes.push("unsupported URL scheme".to_owned());
+            } else if declared_over_cap {
+                degraded_urls.push(trimmed_url.to_owned());
+                degrade_notes.push(format!(
+                    "declared size exceeds {} MiB",
+                    max_bytes / (1024 * 1024)
+                ));
             } else {
                 eligible.push(item);
             }
@@ -1166,10 +1330,26 @@ impl TelegramSender {
             let id = self
                 .send_plain_text_fallback(client, cfg, dest, ctx, &text)
                 .await?;
-            return Ok(vec![id]);
+            let warnings = format_degraded_batch_warnings(&degraded_urls, &degrade_notes);
+            return Ok(MediaBatchOutcome::Sent {
+                message_ids: vec![id],
+                warnings,
+            });
         }
 
-        if eligible.iter().all(|item| can_try_direct_url_pass(item)) {
+        // Smart URL-first pass: skip immediately when any item cannot use URL mode, any image
+        // declares >5 MiB (Telegram's hard URL-photo limit), or any host recently failed
+        // Telegram's remote URL fetch (6h negative bypass cache).
+        let can_use_url_pass = eligible.iter().all(|item| {
+            can_try_direct_url_pass(item)
+                && !(item.kind == MediaAttachmentKind::Image
+                    && item
+                        .length_bytes
+                        .is_some_and(|len| len > MAX_URL_PHOTO_BYTES as u64))
+                && !self.is_host_url_bypassed(item.url.trim())
+        });
+
+        if can_use_url_pass {
             let (initial_caption, overflow_urls, next_media_idx) = append_degraded_links_to_caption(
                 base_caption,
                 &degraded_urls,
@@ -1190,164 +1370,152 @@ impl TelegramSender {
                             .await?;
                         ids.push(extra_id);
                     }
-                    return Ok(ids);
+                    let warnings = format_degraded_batch_warnings(&degraded_urls, &degrade_notes);
+                    return Ok(MediaBatchOutcome::Sent {
+                        message_ids: ids,
+                        warnings,
+                    });
                 }
                 Err(err) if err.is_url_media_fetch_error() => {
-                    // Fall through to streaming multipart upload below!
+                    self.record_url_bypass_hosts(&eligible);
+                    tracing::info!(
+                        task_id = ctx.task.id,
+                        batch_idx,
+                        item_count = eligible.len(),
+                        error = %err.description,
+                        "Telegram URL media pass rejected; caching host bypass (6h) and switching to local concurrent stream upload"
+                    );
                 }
                 Err(err) => return Err(err),
             }
         }
 
-        let mut uploaded: Vec<PreparedUploadItem> = Vec::with_capacity(eligible.len());
-        let html_posters = collect_entry_video_posters(ctx.entry, &ctx.overrides);
+        if let Some(sink) = ctx.checkpoint_sink {
+            let _ = sink.renew_lease().await;
+        }
 
-        for item in eligible {
-            let fetch_cap = max_bytes_for_kind(item.kind);
-            let _permit = self
-                .upload_semaphore
-                .acquire()
-                .await
-                .expect("media upload semaphore is never closed");
+        let html_posters = Arc::new(collect_entry_video_posters(ctx.entry, &ctx.overrides));
+        let use_proxy = ctx.channel.use_proxy;
+        let task_id = ctx.task.id;
 
-            let item_url = item.url.trim();
-            let poster_url = item
-                .poster_url
-                .as_deref()
-                .or_else(|| html_posters.get(item_url).map(String::as_str));
-
-            if is_hls_media(item.mime_type.as_deref(), item_url) {
-                match fetch_and_remux_hls_to_mp4(
-                    self.media_fetcher.as_ref(),
-                    item_url,
-                    MAX_MEDIA_BYTES,
-                    ctx.channel.use_proxy,
-                )
-                .await
-                {
-                    Ok(remuxed) if remuxed.mp4_bytes.len() <= MAX_MEDIA_BYTES => {
-                        let cover = self
-                            .fetch_optional_cover(poster_url, ctx.channel.use_proxy)
-                            .await;
-                        let filename = Url::parse(item_url)
-                            .ok()
-                            .map(|u| {
-                                ensure_filename_extension(
-                                    &derive_filename(&u, Some("video/mp4")),
-                                    "mp4",
-                                )
-                            })
-                            .unwrap_or_else(|| "video.mp4".to_owned());
-                        uploaded.push(PreparedUploadItem {
-                            kind: MediaAttachmentKind::Video,
-                            bytes: remuxed.mp4_bytes,
-                            mime_type: "video/mp4".to_owned(),
-                            filename,
-                            video_meta: remuxed.video_meta,
-                            cover,
-                        });
-                        continue;
-                    }
-                    other => {
-                        let reason = match other {
-                            Err(err) => err.to_string(),
-                            Ok(r) => {
-                                format!("remuxed MP4 ({} bytes) exceeded cap", r.mp4_bytes.len())
-                            }
-                        };
-                        tracing::warn!(
-                            task_id = ctx.task.id,
-                            url = item_url,
-                            error = %reason,
-                            "HLS video remux failed in media_mode; falling back to poster/link"
-                        );
-                        if let Some(cover) = self
-                            .fetch_optional_cover(poster_url, ctx.channel.use_proxy)
-                            .await
-                        {
-                            uploaded.push(PreparedUploadItem {
-                                kind: MediaAttachmentKind::Image,
-                                bytes: cover.bytes,
-                                mime_type: cover.mime_type,
-                                filename: cover.filename,
-                                video_meta: VideoMetadata::default(),
-                                cover: None,
-                            });
-                        }
-                        degraded_urls.push(item_url.to_owned());
-                        continue;
-                    }
-                }
-            }
-
-            match self
-                .media_fetcher
-                .fetch_media(item_url, fetch_cap, ctx.channel.use_proxy)
-                .await
-            {
-                Ok(fetched) if !fetched.bytes.is_empty() && fetched.bytes.len() <= fetch_cap => {
-                    // Extensionless URL returning an `#EXTM3U` HLS playlist: remux instead of
-                    // uploading raw M3U8 text as a bogus `.mp4`.
-                    if looks_like_m3u8_bytes(&fetched.bytes) {
-                        match fetch_and_remux_hls_to_mp4(
-                            self.media_fetcher.as_ref(),
-                            item_url,
-                            MAX_MEDIA_BYTES,
-                            ctx.channel.use_proxy,
-                        )
+        // Fetch and prepare batch items with per-host serialization (1 active stream per origin
+        // host) and up to 3-way cross-host concurrency, strictly preserving original attachment
+        // order and renewing the outbox lease as each item completes.
+        let owned_eligible: Vec<MediaAttachment> = eligible.into_iter().cloned().collect();
+        let mut item_stream = stream::iter(owned_eligible)
+            .map(|item| {
+                let posters = Arc::clone(&html_posters);
+                async move {
+                    self.fetch_and_prepare_media_item(&item, &posters, use_proxy, task_id)
                         .await
-                        {
-                            Ok(remuxed) if remuxed.mp4_bytes.len() <= MAX_MEDIA_BYTES => {
-                                let cover = self
-                                    .fetch_optional_cover(poster_url, ctx.channel.use_proxy)
-                                    .await;
-                                uploaded.push(PreparedUploadItem {
-                                    kind: MediaAttachmentKind::Video,
-                                    bytes: remuxed.mp4_bytes,
-                                    mime_type: "video/mp4".to_owned(),
-                                    filename: ensure_filename_extension(&fetched.filename, "mp4"),
-                                    video_meta: remuxed.video_meta,
-                                    cover,
-                                });
-                            }
-                            _ => {
-                                if let Some(cover) = self
-                                    .fetch_optional_cover(poster_url, ctx.channel.use_proxy)
-                                    .await
-                                {
-                                    uploaded.push(PreparedUploadItem {
-                                        kind: MediaAttachmentKind::Image,
-                                        bytes: cover.bytes,
-                                        mime_type: cover.mime_type,
-                                        filename: cover.filename,
-                                        video_meta: VideoMetadata::default(),
-                                        cover: None,
-                                    });
-                                }
-                                degraded_urls.push(item_url.to_owned());
-                            }
-                        }
-                        continue;
-                    }
-
-                    let mut prepared = normalize_and_inspect_media(item, fetched);
-                    let final_cap = max_bytes_for_kind(prepared.kind);
-                    if prepared.bytes.len() <= final_cap {
-                        if prepared.kind == MediaAttachmentKind::Video && poster_url.is_some() {
-                            prepared.cover = self
-                                .fetch_optional_cover(poster_url, ctx.channel.use_proxy)
-                                .await;
-                        }
-                        uploaded.push(prepared);
-                    } else {
-                        degraded_urls.push(item_url.to_owned());
-                    }
                 }
-                Ok(_) | Err(_) => {
-                    degraded_urls.push(item_url.to_owned());
+            })
+            .buffered(BATCH_MEDIA_FETCH_CONCURRENCY);
+
+        let mut item_outcomes: Vec<ItemFetchOutcome> = Vec::with_capacity(batch.len());
+        while let Some(outcome) = item_stream.next().await {
+            item_outcomes.push(outcome);
+            if let Some(sink) = ctx.checkpoint_sink {
+                let _ = sink.renew_lease().await;
+            }
+        }
+
+        let mut uploaded: Vec<PreparedUploadItem> = Vec::with_capacity(item_outcomes.len());
+        let mut transient_failures: Vec<(String, String, Option<u64>)> = Vec::new();
+        let mut permanent_failures: Vec<(String, String)> = Vec::new();
+
+        for outcome in item_outcomes {
+            match outcome {
+                ItemFetchOutcome::Ready(prepared) => uploaded.push(prepared),
+                ItemFetchOutcome::ReadyWithDegradedLink {
+                    prepared,
+                    degraded_url,
+                    reason,
+                } => {
+                    uploaded.push(prepared);
+                    permanent_failures.push((degraded_url, reason));
+                }
+                ItemFetchOutcome::Failed {
+                    url,
+                    kind: MediaFetchFailureKind::Transient,
+                    retry_after_secs,
+                    reason,
+                } => {
+                    transient_failures.push((url, reason, retry_after_secs));
+                }
+                ItemFetchOutcome::Failed {
+                    url,
+                    kind: MediaFetchFailureKind::Permanent,
+                    reason,
+                    ..
+                } => {
+                    permanent_failures.push((url, reason));
                 }
             }
         }
+
+        let max_attempts = self.effective_max_attempts(ctx);
+        let is_final_attempt = ctx.task.attempt_count >= max_attempts;
+
+        // If any item failed transiently (timeout / 5xx / 429 / network reset) and retries remain,
+        // abort this attempt cleanly without sending a partial album so the outbox retries once
+        // upstream / reverse-proxy caches warm up.
+        if !transient_failures.is_empty() && !is_final_attempt {
+            let retry_after_secs = transient_failures.iter().filter_map(|(_, _, ra)| *ra).max();
+            let sample_reasons: Vec<String> = transient_failures
+                .iter()
+                .take(3)
+                .map(|(_, reason, _)| reason.clone())
+                .collect();
+            let diagnostic = format!(
+                "Transient media fetch failure for {}/{} item(s) in batch {} (attempt {}/{}): {}",
+                transient_failures.len(),
+                uploaded.len() + transient_failures.len() + permanent_failures.len(),
+                batch_idx + 1,
+                ctx.task.attempt_count,
+                max_attempts,
+                sample_reasons.join("; ")
+            );
+            tracing::warn!(
+                task_id,
+                batch_idx,
+                transient_failed = transient_failures.len(),
+                succeeded = uploaded.len(),
+                attempt = ctx.task.attempt_count,
+                max_attempts,
+                error = %diagnostic,
+                "deferring Telegram media batch to outbox retry instead of sending incomplete album"
+            );
+            return Ok(MediaBatchOutcome::RetryBatch {
+                retry_after_secs,
+                diagnostic,
+            });
+        }
+
+        for (url, reason) in permanent_failures {
+            tracing::warn!(
+                task_id,
+                url = %url,
+                error = %reason,
+                "media item permanently unavailable/unsupported; degrading to link"
+            );
+            degraded_urls.push(url);
+            degrade_notes.push(reason);
+        }
+        for (url, reason, _) in transient_failures {
+            tracing::warn!(
+                task_id,
+                url = %url,
+                attempt = ctx.task.attempt_count,
+                max_attempts,
+                error = %reason,
+                "media item still failed transiently on final attempt; degrading to link for best-effort delivery"
+            );
+            degraded_urls.push(url);
+            degrade_notes.push(reason);
+        }
+
+        let warnings = format_degraded_batch_warnings(&degraded_urls, &degrade_notes);
 
         if uploaded.is_empty() {
             let text = compose_degraded_text_message(
@@ -1362,14 +1530,24 @@ impl TelegramSender {
             let id = self
                 .send_plain_text_fallback(client, cfg, dest, ctx, &text)
                 .await?;
-            return Ok(vec![id]);
+            return Ok(MediaBatchOutcome::Sent {
+                message_ids: vec![id],
+                warnings,
+            });
         }
 
         let (multipart_caption, multipart_overflow, next_media_idx) =
             append_degraded_links_to_caption(base_caption, &degraded_urls, ctx.entry, self.locale);
 
         let mut ids = self
-            .send_uploaded_multipart(client, cfg, dest, &uploaded, multipart_caption.as_deref())
+            .send_uploaded_multipart(
+                client,
+                cfg,
+                dest,
+                ctx.checkpoint_sink,
+                &uploaded,
+                multipart_caption.as_deref(),
+            )
             .await?;
 
         if !multipart_overflow.is_empty() {
@@ -1381,7 +1559,348 @@ impl TelegramSender {
             ids.push(extra_id);
         }
 
-        Ok(ids)
+        Ok(MediaBatchOutcome::Sent {
+            message_ids: ids,
+            warnings,
+        })
+    }
+
+    async fn fetch_and_prepare_media_item(
+        &self,
+        item: &MediaAttachment,
+        html_posters: &HashMap<String, String>,
+        use_proxy: bool,
+        task_id: i64,
+    ) -> ItemFetchOutcome {
+        let item_url = item.url.trim();
+        let poster_url = item
+            .poster_url
+            .as_deref()
+            .or_else(|| html_posters.get(item_url).map(String::as_str));
+
+        // Acquire per-host permit first (max 1 active stream per origin host to avoid per-IP
+        // anti-scraper bandwidth tarpits like `i.pixiv.re`) before taking a global stream slot.
+        let host_sem = self.host_fetch_semaphore(item_url);
+        let host_permit = match host_sem.as_ref() {
+            Some(sem) => Some(
+                sem.acquire()
+                    .await
+                    .expect("per-host media semaphore is never closed"),
+            ),
+            None => None,
+        };
+        let permit = self
+            .upload_semaphore
+            .acquire()
+            .await
+            .expect("media upload semaphore is never closed");
+
+        if is_hls_media(item.mime_type.as_deref(), item_url) {
+            let outcome = self
+                .fetch_and_prepare_hls_item(item_url, poster_url, use_proxy, task_id)
+                .await;
+            drop(permit);
+            drop(host_permit);
+            return outcome;
+        }
+
+        let fetch_cap = max_bytes_for_kind(item.kind);
+        let fetched = match self
+            .fetch_media_with_single_retry(item_url, fetch_cap, use_proxy, task_id)
+            .await
+        {
+            Ok(f) => f,
+            Err(err) => {
+                drop(permit);
+                drop(host_permit);
+                let (kind, retry_after_secs) = classify_media_fetch_error(&err);
+                return ItemFetchOutcome::Failed {
+                    url: item_url.to_owned(),
+                    kind,
+                    retry_after_secs,
+                    reason: err.to_string(),
+                };
+            }
+        };
+
+        if fetched.bytes.is_empty() || fetched.bytes.len() > fetch_cap {
+            drop(permit);
+            drop(host_permit);
+            return ItemFetchOutcome::Failed {
+                url: item_url.to_owned(),
+                kind: MediaFetchFailureKind::Permanent,
+                retry_after_secs: None,
+                reason: format!(
+                    "media payload size ({} bytes) out of bounds (1..={fetch_cap})",
+                    fetched.bytes.len()
+                ),
+            };
+        }
+
+        // Extensionless URL returning an `#EXTM3U` HLS playlist: remux instead of uploading
+        // raw M3U8 text as a bogus `.mp4`.
+        if looks_like_m3u8_bytes(&fetched.bytes) {
+            let outcome = self
+                .fetch_and_prepare_hls_item(item_url, poster_url, use_proxy, task_id)
+                .await;
+            drop(permit);
+            drop(host_permit);
+            return outcome;
+        }
+
+        let mut prepared = normalize_and_inspect_media(item, fetched);
+        if prepared.kind == MediaAttachmentKind::Video && poster_url.is_some() {
+            prepared.cover = self.fetch_optional_cover(poster_url, use_proxy).await;
+        }
+        // Release both network permits before entering CPU/RAM-bounded image transcoding so the
+        // next image on this host can begin downloading while this one transcodes.
+        drop(permit);
+        drop(host_permit);
+
+        if prepared.kind == MediaAttachmentKind::Image {
+            match prepare_telegram_image_for_upload(
+                prepared.bytes,
+                prepared.mime_type,
+                prepared.filename,
+            )
+            .await
+            {
+                ImageUploadDisposition::Photo {
+                    bytes,
+                    mime_type,
+                    filename,
+                    transcoded,
+                } => {
+                    if transcoded {
+                        tracing::info!(
+                            task_id,
+                            url = item_url,
+                            out_bytes = bytes.len(),
+                            "transcoded oversized image to Telegram-compatible JPEG photo"
+                        );
+                    }
+                    prepared.kind = MediaAttachmentKind::Image;
+                    prepared.bytes = bytes;
+                    prepared.mime_type = mime_type;
+                    prepared.filename = filename;
+                    return ItemFetchOutcome::Ready(prepared);
+                }
+                ImageUploadDisposition::Document {
+                    bytes,
+                    mime_type,
+                    filename,
+                    reason,
+                } => {
+                    tracing::info!(
+                        task_id,
+                        url = item_url,
+                        bytes = bytes.len(),
+                        reason = %reason,
+                        "promoting Telegram image attachment to lossless document"
+                    );
+                    prepared.kind = MediaAttachmentKind::Document;
+                    prepared.bytes = bytes;
+                    prepared.mime_type = mime_type;
+                    prepared.filename = filename;
+                    return ItemFetchOutcome::Ready(prepared);
+                }
+                ImageUploadDisposition::DegradeToLink { reason } => {
+                    return ItemFetchOutcome::Failed {
+                        url: item_url.to_owned(),
+                        kind: MediaFetchFailureKind::Permanent,
+                        retry_after_secs: None,
+                        reason,
+                    };
+                }
+            }
+        }
+
+        let final_cap = max_bytes_for_kind(prepared.kind);
+        if prepared.bytes.len() <= final_cap {
+            ItemFetchOutcome::Ready(prepared)
+        } else {
+            ItemFetchOutcome::Failed {
+                url: item_url.to_owned(),
+                kind: MediaFetchFailureKind::Permanent,
+                retry_after_secs: None,
+                reason: format!(
+                    "media payload ({} bytes) exceeded {} byte cap",
+                    prepared.bytes.len(),
+                    final_cap
+                ),
+            }
+        }
+    }
+
+    async fn fetch_media_with_single_retry(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        use_proxy: bool,
+        task_id: i64,
+    ) -> AppResult<FetchedMedia> {
+        match self
+            .media_fetcher
+            .fetch_media(url, max_bytes, use_proxy)
+            .await
+        {
+            Ok(media) => Ok(media),
+            Err(first_err) => {
+                let (kind, retry_after) = classify_media_fetch_error(&first_err);
+                if kind != MediaFetchFailureKind::Transient {
+                    return Err(first_err);
+                }
+                let wait = retry_after
+                    .map(|secs| Duration::from_secs(secs.clamp(1, 5)))
+                    .unwrap_or(self.media_retry_backoff);
+                tracing::warn!(
+                    task_id,
+                    url,
+                    wait_ms = wait.as_millis() as u64,
+                    error = %first_err,
+                    "transient media download error; retrying once in place"
+                );
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                self.media_fetcher
+                    .fetch_media(url, max_bytes, use_proxy)
+                    .await
+            }
+        }
+    }
+
+    async fn fetch_and_prepare_hls_item(
+        &self,
+        item_url: &str,
+        poster_url: Option<&str>,
+        use_proxy: bool,
+        task_id: i64,
+    ) -> ItemFetchOutcome {
+        let first_attempt = fetch_and_remux_hls_to_mp4(
+            self.media_fetcher.as_ref(),
+            item_url,
+            MAX_MEDIA_BYTES,
+            use_proxy,
+        )
+        .await;
+
+        let remux_res = match first_attempt {
+            Ok(remuxed) => Ok(remuxed),
+            Err(first_err) => {
+                let (kind, retry_after) = classify_media_fetch_error(&first_err);
+                if kind == MediaFetchFailureKind::Transient {
+                    let wait = retry_after
+                        .map(|secs| Duration::from_secs(secs.clamp(1, 5)))
+                        .unwrap_or(self.media_retry_backoff);
+                    tracing::warn!(
+                        task_id,
+                        url = item_url,
+                        wait_ms = wait.as_millis() as u64,
+                        error = %first_err,
+                        "transient HLS fetch error; retrying once in place"
+                    );
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    fetch_and_remux_hls_to_mp4(
+                        self.media_fetcher.as_ref(),
+                        item_url,
+                        MAX_MEDIA_BYTES,
+                        use_proxy,
+                    )
+                    .await
+                } else {
+                    Err(first_err)
+                }
+            }
+        };
+
+        match remux_res {
+            Ok(remuxed) if remuxed.mp4_bytes.len() <= MAX_MEDIA_BYTES => {
+                let cover = self.fetch_optional_cover(poster_url, use_proxy).await;
+                let filename = Url::parse(item_url)
+                    .ok()
+                    .map(|u| {
+                        ensure_filename_extension(&derive_filename(&u, Some("video/mp4")), "mp4")
+                    })
+                    .unwrap_or_else(|| "video.mp4".to_owned());
+                ItemFetchOutcome::Ready(PreparedUploadItem {
+                    kind: MediaAttachmentKind::Video,
+                    bytes: remuxed.mp4_bytes,
+                    mime_type: "video/mp4".to_owned(),
+                    filename,
+                    video_meta: remuxed.video_meta,
+                    cover,
+                })
+            }
+            Ok(remuxed) => {
+                let reason = format!(
+                    "remuxed MP4 ({} bytes) exceeded 50 MiB cap",
+                    remuxed.mp4_bytes.len()
+                );
+                if let Some(cover) = self.fetch_optional_cover(poster_url, use_proxy).await {
+                    ItemFetchOutcome::ReadyWithDegradedLink {
+                        prepared: PreparedUploadItem {
+                            kind: MediaAttachmentKind::Image,
+                            bytes: cover.bytes,
+                            mime_type: cover.mime_type,
+                            filename: cover.filename,
+                            video_meta: VideoMetadata::default(),
+                            cover: None,
+                        },
+                        degraded_url: item_url.to_owned(),
+                        reason,
+                    }
+                } else {
+                    ItemFetchOutcome::Failed {
+                        url: item_url.to_owned(),
+                        kind: MediaFetchFailureKind::Permanent,
+                        retry_after_secs: None,
+                        reason,
+                    }
+                }
+            }
+            Err(err) => {
+                let (kind, retry_after_secs) = classify_media_fetch_error(&err);
+                let reason = err.to_string();
+                if kind == MediaFetchFailureKind::Transient {
+                    return ItemFetchOutcome::Failed {
+                        url: item_url.to_owned(),
+                        kind,
+                        retry_after_secs,
+                        reason,
+                    };
+                }
+                tracing::warn!(
+                    task_id,
+                    url = item_url,
+                    error = %reason,
+                    "HLS video remux failed permanently in media_mode; falling back to poster/link"
+                );
+                if let Some(cover) = self.fetch_optional_cover(poster_url, use_proxy).await {
+                    ItemFetchOutcome::ReadyWithDegradedLink {
+                        prepared: PreparedUploadItem {
+                            kind: MediaAttachmentKind::Image,
+                            bytes: cover.bytes,
+                            mime_type: cover.mime_type,
+                            filename: cover.filename,
+                            video_meta: VideoMetadata::default(),
+                            cover: None,
+                        },
+                        degraded_url: item_url.to_owned(),
+                        reason,
+                    }
+                } else {
+                    ItemFetchOutcome::Failed {
+                        url: item_url.to_owned(),
+                        kind: MediaFetchFailureKind::Permanent,
+                        retry_after_secs: None,
+                        reason,
+                    }
+                }
+            }
+        }
     }
 
     async fn send_eligible_by_url(
@@ -1457,6 +1976,7 @@ impl TelegramSender {
         client: &reqwest::Client,
         cfg: &TelegramChannelConfig,
         dest: &TelegramDestinationConfig,
+        checkpoint_sink: Option<&dyn crate::channels::CheckpointSink>,
         uploaded: &[PreparedUploadItem],
         caption: Option<&str>,
     ) -> Result<Vec<i64>, TgCallError> {
@@ -1464,6 +1984,9 @@ impl TelegramSender {
         let sub_groups = partition_compatible_uploaded(uploaded);
 
         for (group_idx, group) in sub_groups.into_iter().enumerate() {
+            if let Some(sink) = checkpoint_sink {
+                let _ = sink.renew_lease().await;
+            }
             let group_caption = if group_idx == 0 { caption } else { None };
             if group.len() == 1 {
                 let item = group[0];
@@ -1648,6 +2171,7 @@ impl TelegramSender {
         let url = api_method_url(cfg, method);
         let resp = client
             .post(&url)
+            .timeout(MULTIPART_UPLOAD_TIMEOUT)
             .multipart(form)
             .send()
             .await
@@ -1664,6 +2188,7 @@ impl TelegramSender {
         let url = api_method_url(cfg, "sendMediaGroup");
         let resp = client
             .post(&url)
+            .timeout(MULTIPART_UPLOAD_TIMEOUT)
             .multipart(form)
             .send()
             .await
@@ -2450,13 +2975,11 @@ fn strip_trailing_sentence_period(s: &str) -> String {
         .to_owned()
 }
 
-fn max_bytes_for_kind(kind: MediaAttachmentKind) -> usize {
-    match kind {
-        MediaAttachmentKind::Image => MAX_PHOTO_BYTES,
-        MediaAttachmentKind::Video | MediaAttachmentKind::Audio | MediaAttachmentKind::Document => {
-            MAX_MEDIA_BYTES
-        }
-    }
+fn max_bytes_for_kind(_kind: MediaAttachmentKind) -> usize {
+    // Allow images up to 50 MiB so >10 MiB artwork (e.g. Pixiv img-original PNGs) can be
+    // downscaled/transcoded to <=10 MiB JPEG photos or promoted to lossless documents instead of
+    // aborting at 10 MiB.
+    MAX_MEDIA_BYTES
 }
 
 fn single_media_method_and_field(kind: MediaAttachmentKind) -> (&'static str, &'static str) {
@@ -2973,17 +3496,152 @@ fn partition_compatible_uploaded<'a>(
     items: &'a [PreparedUploadItem],
 ) -> Vec<Vec<&'a PreparedUploadItem>> {
     let mut groups: Vec<Vec<&'a PreparedUploadItem>> = Vec::new();
+    let mut group_bytes: Vec<usize> = Vec::new();
     for item in items {
         let b = bucket_for(item.kind);
-        if let Some(last) = groups.last_mut()
+        let item_size = item
+            .bytes
+            .len()
+            .saturating_add(item.cover.as_ref().map_or(0, |c| c.bytes.len()));
+        if let (Some(last), Some(last_bytes)) = (groups.last_mut(), group_bytes.last_mut())
             && bucket_for(last[0].kind) == b
+            && last.len() < MEDIA_GROUP_BATCH_SIZE
+            && last_bytes.saturating_add(item_size) <= MAX_MULTIPART_BATCH_BYTES
         {
             last.push(item);
+            *last_bytes = last_bytes.saturating_add(item_size);
         } else {
             groups.push(vec![item]);
+            group_bytes.push(item_size);
         }
     }
     groups
+}
+
+enum MediaBatchOutcome {
+    Sent {
+        message_ids: Vec<i64>,
+        warnings: Vec<String>,
+    },
+    RetryBatch {
+        retry_after_secs: Option<u64>,
+        diagnostic: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaFetchFailureKind {
+    Transient,
+    Permanent,
+}
+
+enum ItemFetchOutcome {
+    Ready(PreparedUploadItem),
+    ReadyWithDegradedLink {
+        prepared: PreparedUploadItem,
+        degraded_url: String,
+        reason: String,
+    },
+    Failed {
+        url: String,
+        kind: MediaFetchFailureKind,
+        retry_after_secs: Option<u64>,
+        reason: String,
+    },
+}
+
+fn normalized_url_host(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn format_degraded_batch_warnings(degraded_urls: &[String], notes: &[String]) -> Vec<String> {
+    if degraded_urls.is_empty() {
+        return Vec::new();
+    }
+    let summary = notes.iter().take(2).cloned().collect::<Vec<_>>().join("; ");
+    if summary.is_empty() {
+        vec![format!(
+            "Degraded {} media item(s) to links",
+            degraded_urls.len()
+        )]
+    } else {
+        vec![format!(
+            "Degraded {} media item(s) to links ({summary})",
+            degraded_urls.len()
+        )]
+    }
+}
+
+fn extract_retry_after_hint(msg: &str) -> Option<u64> {
+    let marker = "(retry_after=";
+    let start = msg.find(marker)? + marker.len();
+    let rest = &msg[start..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+fn extract_http_status_code_from_msg(lower: &str) -> Option<u16> {
+    for marker in ["returned http ", "http status "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = &lower[pos + marker.len()..];
+            let digits: String = rest.chars().take(3).collect();
+            if digits.len() == 3
+                && digits.chars().all(|c| c.is_ascii_digit())
+                && let Ok(code) = digits.parse::<u16>()
+            {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn classify_media_fetch_error(err: &AppError) -> (MediaFetchFailureKind, Option<u64>) {
+    match err {
+        AppError::SsrfBlocked(_) | AppError::Validation(_) => {
+            (MediaFetchFailureKind::Permanent, None)
+        }
+        AppError::RateLimited {
+            retry_after_secs, ..
+        } => (MediaFetchFailureKind::Transient, *retry_after_secs),
+        AppError::Upstream(msg) => {
+            let retry_after = extract_retry_after_hint(msg);
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("exceeds maximum allowed size")
+                || lower.contains("exceeded maximum allowed size")
+                || lower.contains("exceeded cap")
+                || lower.contains("exceeds cap")
+                || lower.contains("redirect loop")
+                || lower.contains("exceeded maximum redirect hops")
+                || lower.contains("redirect hops")
+                || lower.contains("missing location header")
+                || lower.contains("non-ascii location")
+                || lower.contains("live hls")
+                || lower.contains("encrypted hls")
+                || lower.contains("unsupported")
+                || lower.contains("mock 404")
+            {
+                return (MediaFetchFailureKind::Permanent, None);
+            }
+            if let Some(code) = extract_http_status_code_from_msg(&lower) {
+                return match code {
+                    408 | 425 | 429 | 500..=599 => (MediaFetchFailureKind::Transient, retry_after),
+                    400..=499 => (MediaFetchFailureKind::Permanent, None),
+                    _ => (MediaFetchFailureKind::Transient, retry_after),
+                };
+            }
+            (MediaFetchFailureKind::Transient, retry_after)
+        }
+        _ => (MediaFetchFailureKind::Permanent, None),
+    }
 }
 
 fn build_raw_multipart_part(
@@ -3476,6 +4134,9 @@ impl TgCallError {
             || lower.contains("failed to get http url content")
             || lower.contains("wrong file identifier/http url specified")
             || lower.contains("wrong type of the web page content")
+            || lower.contains("photo_invalid_dimensions")
+            || lower.contains("photo_save_file_invalid")
+            || lower.contains("file is too big")
             || lower.contains("failed to send message #")
     }
 
@@ -4346,4 +5007,131 @@ fn check_ip_allowed(ip: IpAddr, allow_private_for_tests: bool) -> AppResult<()> 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod v034_media_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_transient_vs_permanent_media_fetch_errors() {
+        let (k, ra) = classify_media_fetch_error(&AppError::Upstream(
+            "media origin 'https://i.pixiv.re/p0.png' returned HTTP 503 Service Unavailable (retry_after=12s)".to_owned(),
+        ));
+        assert_eq!(k, MediaFetchFailureKind::Transient);
+        assert_eq!(ra, Some(12));
+
+        let (k, ra) = classify_media_fetch_error(&AppError::Upstream(
+            "media stream idle read timeout after 30s fetching 'https://i.pixiv.re/p3.png'"
+                .to_owned(),
+        ));
+        assert_eq!(k, MediaFetchFailureKind::Transient);
+        assert_eq!(ra, None);
+
+        let (k, _) = classify_media_fetch_error(&AppError::Upstream(
+            "media origin 'https://cdn.example/missing.png' returned HTTP 404 Not Found".to_owned(),
+        ));
+        assert_eq!(k, MediaFetchFailureKind::Permanent);
+
+        let (k, _) = classify_media_fetch_error(&AppError::Upstream(
+            "streamed response body from 'https://cdn.example/huge.png' exceeded maximum allowed size (52428800 bytes)".to_owned(),
+        ));
+        assert_eq!(k, MediaFetchFailureKind::Permanent);
+
+        let (k, _) =
+            classify_media_fetch_error(&AppError::SsrfBlocked("private ip blocked".to_owned()));
+        assert_eq!(k, MediaFetchFailureKind::Permanent);
+    }
+
+    #[test]
+    fn partitions_large_uploaded_photo_albums_within_45_mib_multipart_cap() {
+        // 8 photos of 8 MiB each (64 MiB total): must split cleanly into 2 groups of <=45 MiB
+        // (5 items = 40 MiB, then 3 items = 24 MiB) so no HTTP POST exceeds api.telegram.org's 50 MiB limit.
+        let eight_mib = Bytes::from(vec![0xAAu8; 8 * 1024 * 1024]);
+        let items: Vec<PreparedUploadItem> = (0..8)
+            .map(|idx| PreparedUploadItem {
+                kind: MediaAttachmentKind::Image,
+                bytes: eight_mib.clone(),
+                mime_type: "image/jpeg".to_owned(),
+                filename: format!("img_{idx}.jpg"),
+                video_meta: VideoMetadata::default(),
+                cover: None,
+            })
+            .collect();
+
+        let groups = partition_compatible_uploaded(&items);
+        assert_eq!(
+            groups.len(),
+            2,
+            "64 MiB across 8 photos must split into 2 groups"
+        );
+        assert_eq!(groups[0].len(), 5);
+        assert_eq!(groups[1].len(), 3);
+        for g in &groups {
+            let total: usize = g.iter().map(|i| i.bytes.len()).sum();
+            assert!(total <= MAX_MULTIPART_BATCH_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live network access to i.pixiv.re"]
+    async fn live_pixiv_five_images_concurrent_fetch_smoke() {
+        let fetcher = Arc::new(DefaultMediaStreamFetcher::new().with_allow_private_for_tests(true));
+        let sender = TelegramSender::with_media_fetcher(fetcher);
+        let urls: Vec<String> = (0..5)
+            .map(|i| {
+                format!(
+                    "https://i.pixiv.re/img-original/img/2024/08/17/00/01/38/121555597_p{i}.png"
+                )
+            })
+            .collect();
+        let items: Vec<MediaAttachment> = urls
+            .iter()
+            .map(|u| MediaAttachment {
+                url: u.clone(),
+                mime_type: Some("image/png".to_owned()),
+                kind: MediaAttachmentKind::Image,
+                length_bytes: None,
+                caption: None,
+                poster_url: None,
+            })
+            .collect();
+        let posters = Arc::new(HashMap::new());
+        let started = Instant::now();
+        let outcomes: Vec<ItemFetchOutcome> = stream::iter(items)
+            .map(|item| {
+                let p = Arc::clone(&posters);
+                let s = sender.clone();
+                async move { s.fetch_and_prepare_media_item(&item, &p, false, 1).await }
+            })
+            .buffered(BATCH_MEDIA_FETCH_CONCURRENCY)
+            .collect()
+            .await;
+        let elapsed = started.elapsed();
+
+        let mut ready_count = 0usize;
+        let mut total_bytes = 0usize;
+        for (idx, out) in outcomes.into_iter().enumerate() {
+            match out {
+                ItemFetchOutcome::Ready(prepared) => {
+                    assert_eq!(prepared.kind, MediaAttachmentKind::Image);
+                    assert_eq!(prepared.mime_type, "image/png");
+                    assert!(prepared.bytes.len() > 1_000_000);
+                    total_bytes += prepared.bytes.len();
+                    ready_count += 1;
+                }
+                ItemFetchOutcome::Failed { url, reason, .. } => {
+                    panic!("Pixiv image p{idx} ({url}) failed: {reason}");
+                }
+                ItemFetchOutcome::ReadyWithDegradedLink { reason, .. } => {
+                    panic!("Pixiv image p{idx} degraded unexpectedly: {reason}");
+                }
+            }
+        }
+        assert_eq!(ready_count, 5);
+        println!(
+            "Fetched all 5 Pixiv PNGs concurrently ({total_bytes} bytes total) in {:.2}s",
+            elapsed.as_secs_f64()
+        );
+    }
 }

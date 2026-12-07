@@ -18,9 +18,9 @@ use crate::config::AppConfig;
 use crate::crypto::{MasterKey, mask_emails_in_text};
 use crate::db::models::{
     CHANNEL_MODEL_VERSION_V2, Channel, ChannelDestination, DeliveryTask, DeliveryTaskDetail,
-    DeliveryTaskStatus, Entry, EntryInsertOutcome, Feed, FeedHealthStatus, GroupEffectiveLimits,
-    McpToken, McpTokenScope, NewChannel, NewDestination, NewEntry, NewFeed, NewRoute,
-    OverviewSnapshot, PluginInstanceRow, PluginRow, QuotaUsage, Route,
+    DeliveryTaskStatus, EnqueuedRouteTarget, Entry, EntryInsertOutcome, Feed, FeedHealthStatus,
+    GroupEffectiveLimits, McpToken, McpTokenScope, NewChannel, NewDestination, NewEntry, NewFeed,
+    NewRoute, OverviewSnapshot, PluginInstanceRow, PluginRow, QuotaUsage, Route,
     SETTING_CHANNEL_MODEL_VERSION, SETTING_OUTBOX_QUEUE, SETTING_PUBLIC_URL,
     SETTING_SMTP_RECIPIENT_MODEL_VERSION, SETTING_TIMEZONE, SMTP_RECIPIENT_MODEL_VERSION_V1,
     Session, SmtpRecipientRow, SmtpRecipientStatus, SmtpRecipientSummary, SystemSetting,
@@ -456,6 +456,136 @@ impl Database {
         Ok(EntryInsertOutcome::Duplicate {
             existing_id: existing_id.0,
         })
+    }
+
+    /// Atomically insert a newly discovered entry and either:
+    /// - enqueue every matched outbox task in `targets`, OR
+    /// - immediately purge transient body columns (`purge_immediately = true`, for `silent_init`
+    ///   historical absorption) while preserving the permanent SHA-256 fingerprint.
+    ///
+    /// Executing the `entries` insert and `delivery_tasks` inserts in a single SQLite write
+    /// transaction eliminates any race window where periodic payload GC (`purge_expired_entry_payloads`)
+    /// could observe a delivery-bound entry before its `delivery_tasks` rows exist.
+    pub async fn insert_entry_and_enqueue_tasks(
+        &self,
+        input: &NewEntry,
+        targets: &[EnqueuedRouteTarget],
+        purge_immediately: bool,
+    ) -> AppResult<(EntryInsertOutcome, usize)> {
+        if input.fingerprint_sha256.len() != 64 {
+            return Err(AppError::Validation(format!(
+                "fingerprint_sha256 must be 64 hex characters, got {}",
+                input.fingerprint_sha256.len()
+            )));
+        }
+
+        let media_json = if input.media.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&input.media)?)
+        };
+
+        let mut tx = self.write_pool.begin().await?;
+
+        let inserted = sqlx::query_as::<_, Entry>(
+            r#"
+            INSERT INTO entries (
+                feed_id, fingerprint_sha256, published_at, discovered_at,
+                title, canonical_url, author, content_html,
+                first_sentence, summary_text, media_json
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT (feed_id, fingerprint_sha256) DO NOTHING
+            RETURNING *
+            "#,
+        )
+        .bind(input.feed_id)
+        .bind(&input.fingerprint_sha256)
+        .bind(input.published_at)
+        .bind(input.discovered_at)
+        .bind(&input.title)
+        .bind(&input.canonical_url)
+        .bind(&input.author)
+        .bind(&input.content_html)
+        .bind(&input.first_sentence)
+        .bind(&input.summary_text)
+        .bind(media_json)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(mut entry) = inserted else {
+            let existing_id: (i64,) = sqlx::query_as(
+                "SELECT id FROM entries WHERE feed_id = ?1 AND fingerprint_sha256 = ?2",
+            )
+            .bind(input.feed_id)
+            .bind(&input.fingerprint_sha256)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok((
+                EntryInsertOutcome::Duplicate {
+                    existing_id: existing_id.0,
+                },
+                0,
+            ));
+        };
+
+        let mut enqueued = 0usize;
+        if purge_immediately {
+            sqlx::query(
+                r#"
+                UPDATE entries
+                SET title = NULL,
+                    canonical_url = NULL,
+                    author = NULL,
+                    content_html = NULL,
+                    first_sentence = NULL,
+                    summary_text = NULL,
+                    media_json = NULL,
+                    payload_purged_at = ?1
+                WHERE id = ?2
+                "#,
+            )
+            .bind(input.discovered_at)
+            .bind(entry.id)
+            .execute(&mut *tx)
+            .await?;
+            entry.title = None;
+            entry.canonical_url = None;
+            entry.author = None;
+            entry.content_html = None;
+            entry.first_sentence = None;
+            entry.summary_text = None;
+            entry.media_json = None;
+            entry.payload_purged_at = Some(input.discovered_at);
+        } else {
+            let created_at = input.discovered_at;
+            for target in targets {
+                let res = sqlx::query(
+                    r#"
+                    INSERT INTO delivery_tasks (
+                        route_id, channel_id, destination_id, entry_id, status, next_attempt_at, created_at
+                    )
+                    VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)
+                    ON CONFLICT (route_id, entry_id) DO NOTHING
+                    "#,
+                )
+                .bind(target.route_id)
+                .bind(target.channel_id)
+                .bind(target.destination_id)
+                .bind(entry.id)
+                .bind(target.next_attempt_at)
+                .bind(created_at)
+                .execute(&mut *tx)
+                .await?;
+                if res.rows_affected() > 0 {
+                    enqueued += 1;
+                }
+            }
+        }
+
+        tx.commit().await?;
+        Ok((EntryInsertOutcome::Inserted(Box::new(entry)), enqueued))
     }
 
     /// Fetch an entry by ID from `read_pool`.
@@ -2036,7 +2166,9 @@ impl Database {
                         cd.name AS destination_name,
                         dt.entry_id,
                         e.title AS entry_title,
+                        SUBSTR(COALESCE(NULLIF(TRIM(e.first_sentence), ''), NULLIF(TRIM(e.summary_text), '')), 1, 160) AS entry_summary,
                         e.canonical_url AS entry_url,
+                        (e.payload_purged_at IS NOT NULL) AS payload_purged,
                         dt.status,
                         dt.lease_until,
                         dt.checkpoint_json,
@@ -2075,7 +2207,9 @@ impl Database {
                         cd.name AS destination_name,
                         dt.entry_id,
                         e.title AS entry_title,
+                        SUBSTR(COALESCE(NULLIF(TRIM(e.first_sentence), ''), NULLIF(TRIM(e.summary_text), '')), 1, 160) AS entry_summary,
                         e.canonical_url AS entry_url,
+                        (e.payload_purged_at IS NOT NULL) AS payload_purged,
                         dt.status,
                         dt.lease_until,
                         dt.checkpoint_json,
