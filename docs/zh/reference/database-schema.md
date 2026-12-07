@@ -10,6 +10,7 @@ FeedCourier 的全部业务持久化状态存储于单文件 SQLite WAL 数据�
 - 升级 `v0.1.x` → `v0.2.0+`：先生成 `<DATA_DIR>/pre-v0.2.0-backup.db`，再执行 `0002_channel_destinations.sql` 与单事务迁移钩子 `Database::migrate_channels_to_v2`。
 - 升级 `v0.2.x` → `v0.3.0`：只要存量数据库已应用迁移 `0002`、待执行 `0003` 且**任意业务表（`feeds`、`channels` 或 `channel_destinations`）非空**，先生成 `<DATA_DIR>/pre-v0.3.0-backup.db`（若 `VACUUM INTO` 失败则主动清理半截备份文件与 `-wal`/`-shm` sidecar），再执行 `0003_plugins_and_smtp_compliance.sql` 与幂等启动回填 `Database::backfill_legacy_smtp_recipients`。
 - 升级 `v0.3.0` → `v0.3.1`：只要存量数据库已应用迁移 `0003`、待执行 `0004` 且 **`feeds` 或 `channels` 非空**，先经在线 `VACUUM INTO` 生成 `<DATA_DIR>/pre-v0.3.1-backup.db`，再执行 `0004_js_plugins.sql`（扩展 `plugins` 表以持久化进程内 JS 脚本与 SHA-256、重建 `channels` 表以放行 `kind = 'plugin'` 并保留 `sqlite_sequence`、创建 `plugin_events` 持久化事件出队表）。
+- 升级 `v0.3.1` / `v0.3.2` → `v0.3.3`：只要存量数据库已应用迁移 `0004`、待执行 `0005` 且 **`feeds`、`channels` 或 `delivery_tasks` 非空**，先经在线 `VACUUM INTO` 生成 `<DATA_DIR>/pre-v0.3.3-backup.db`，再执行 `0005_dead_letter_management.sql`（重建 `delivery_tasks` 表以扩展 `'ignored'` 状态，同时保留 `sqlite_sequence` 自增水位、全部记录、外键与索引）。
 
 所有时间戳字段均采用 **UTC Unix 纪元秒（`INTEGER`，`unixepoch()`）** 存储，业务表外键关联均启用 **`ON DELETE CASCADE`** 级联清理（`delivery_quota_ledger` 刻意不设外键，确保删除操作不会清空配额计数）。
 
