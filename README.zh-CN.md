@@ -53,7 +53,7 @@ docker run -d \
   -v "$(pwd)/data:/data" \
   -e TZ=Asia/Shanghai \
   elleryhe/feedcourier:latest
-  # 或锁定精确版本：elleryhe/feedcourier:0.3.3
+  # 或锁定精确版本：elleryhe/feedcourier:0.3.4
 ```
 
 ### Docker Compose
@@ -61,7 +61,7 @@ docker run -d \
 ```yaml
 services:
   feedcourier:
-    image: elleryhe/feedcourier:latest # 或锁定版本 elleryhe/feedcourier:0.3.3
+    image: elleryhe/feedcourier:latest # 或锁定版本 elleryhe/feedcourier:0.3.4
     container_name: feedcourier
     restart: unless-stopped
     ports:

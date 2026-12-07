@@ -231,9 +231,17 @@ impl AppConfig {
             .or_else(|| non_empty("HTTP_PROXY"));
 
         let retention_hours = match non_empty("RETENTION_HOURS") {
-            Some(raw) => raw.parse::<u64>().map_err(|err| {
-                AppError::Config(format!("invalid RETENTION_HOURS '{raw}': {err}"))
-            })?,
+            Some(raw) => {
+                let parsed = raw.parse::<u64>().map_err(|err| {
+                    AppError::Config(format!("invalid RETENTION_HOURS '{raw}': {err}"))
+                })?;
+                if parsed == 0 {
+                    return Err(AppError::Config(
+                        "RETENTION_HOURS must be at least 1".to_string(),
+                    ));
+                }
+                parsed
+            }
             None => DEFAULT_RETENTION_HOURS,
         };
 

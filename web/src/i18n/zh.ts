@@ -1105,6 +1105,7 @@ export const zhCN: Messages = {
     deleteAction: "删除任务",
     payloadPurged: (entryId: number) =>
       `文章 #${entryId}（正文缓存已清理）`,
+    untitledEntry: (entryId: number) => `无标题条目 #${entryId}`,
     leasePrefix: (rel: string) => `租约 ${rel}`,
     createdPrefix: (rel: string) => `创建：${rel}`,
     donePrefix: (rel: string) => `完成：${rel}`,

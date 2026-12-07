@@ -1095,7 +1095,9 @@ pub struct DeliveryTaskDto {
     pub destination_name: String,
     pub entry_id: i64,
     pub entry_title: Option<String>,
+    pub entry_summary: Option<String>,
     pub entry_url: Option<String>,
+    pub payload_purged: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feed_id: Option<i64>,
     pub feed_title: Option<String>,
@@ -1149,6 +1151,14 @@ impl DeliveryTaskDto {
             None => (None, None),
         };
         let has_warnings = diagnostic_has_warning(detail.status, detail.diagnostic_log.as_deref());
+        let entry_summary = detail.entry_summary.and_then(|raw| {
+            let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed.is_empty() {
+                None
+            } else {
+                Some(collapsed)
+            }
+        });
 
         Self {
             id: detail.id,
@@ -1161,7 +1171,9 @@ impl DeliveryTaskDto {
             destination_name: detail.destination_name,
             entry_id: detail.entry_id,
             entry_title: detail.entry_title,
+            entry_summary,
             entry_url: detail.entry_url,
+            payload_purged: detail.payload_purged,
             feed_id,
             feed_title,
             status: detail.status,

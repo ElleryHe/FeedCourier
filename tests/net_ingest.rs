@@ -1429,3 +1429,81 @@ fn round2_qa_regressions_html_script_close_boundary_and_duplicate_attrs() {
         out.content_html
     );
 }
+
+#[tokio::test]
+async fn idle_read_timeout_allows_slow_trickle_stream_and_aborts_stalled_stream() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Minimal chunked HTTP/1.1 test server:
+    // - `/trickle`: writes 5 chunks spaced 180ms apart (900ms total > 450ms idle timeout, but each gap < 450ms -> MUST SUCCEED!)
+    // - `/stall`: writes headers + 1 chunk then stalls 2s (> 450ms idle timeout -> MUST ABORT!)
+    let server_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 1024];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let is_stall = req_str.starts_with("GET /stall");
+
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if socket.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                if is_stall {
+                    let _ = socket.write_all(b"4\r\nPART\r\n").await;
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    for idx in 0..5 {
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        let payload = format!("CHK{idx}");
+                        let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                        if socket.write_all(chunk.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let _ = socket.flush().await;
+                    }
+                    let _ = socket.write_all(b"0\r\n\r\n").await;
+                    let _ = socket.flush().await;
+                }
+            });
+        }
+    });
+
+    let http = loopback_allowlisted_client();
+
+    // 1. Slow trickle (> 450ms total, < 450ms between chunks) must succeed completely!
+    let ok_resp = http
+        .get_bytes(
+            OutboundRequest::new(format!("http://{addr}/trickle"))
+                .timeout(Duration::from_secs(5))
+                .idle_read_timeout(Duration::from_millis(450)),
+        )
+        .await
+        .expect("steady trickle stream must not be killed by idle timeout");
+    assert_eq!(ok_resp.bytes.as_ref(), b"CHK0CHK1CHK2CHK3CHK4");
+
+    // 2. Stalled mid-body stream (> 450ms silence) must abort promptly with idle read timeout!
+    let stall_err = http
+        .get_bytes(
+            OutboundRequest::new(format!("http://{addr}/stall"))
+                .timeout(Duration::from_secs(5))
+                .idle_read_timeout(Duration::from_millis(450)),
+        )
+        .await
+        .expect_err("stalled stream must abort on idle_read_timeout");
+    assert!(
+        matches!(&stall_err, AppError::Upstream(msg) if msg.contains("idle read timeout")),
+        "expected idle read timeout error, got: {stall_err:?}"
+    );
+
+    server_task.abort();
+}

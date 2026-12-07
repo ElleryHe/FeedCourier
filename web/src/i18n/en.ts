@@ -1155,6 +1155,7 @@ export const en = {
     deleteAction: "Delete task",
     payloadPurged: (entryId: number) =>
       `Entry #${entryId} (payload cleaned up)`,
+    untitledEntry: (entryId: number) => `Untitled entry #${entryId}`,
     leasePrefix: (rel: string) => `Lease ${rel}`,
     createdPrefix: (rel: string) => `Created: ${rel}`,
     donePrefix: (rel: string) => `Done: ${rel}`,

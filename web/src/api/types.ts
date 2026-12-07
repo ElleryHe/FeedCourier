@@ -1,5 +1,5 @@
 /**
- * Canonical REST API Contract (`/api/v1`) for FeedCourier v0.3.3.
+ * Canonical REST API Contract (`/api/v1`) for FeedCourier v0.3.4.
  *
  * Aligned 1-to-1 with `src/channels/mod.rs`, `src/api/dto.rs`, `src/plugins/mod.rs`,
  * and `src/db/models.rs`:
@@ -49,7 +49,7 @@ export interface ActionAckResponse {
 
 export const DEFAULT_REPO_URL = "https://github.com/ElleryHe/FeedCourier";
 export const DEFAULT_LICENSE = "AGPL-3.0";
-export const DEFAULT_VERSION = "0.3.3";
+export const DEFAULT_VERSION = "0.3.4";
 
 /** `GET /api/v1/auth/status` */
 export interface AuthStatusResponse {
@@ -57,7 +57,7 @@ export interface AuthStatusResponse {
   setup_required: boolean;
   /** True when the current HttpOnly session cookie is valid. */
   authenticated: boolean;
-  /** Build version (e.g. `"0.3.3"`). */
+  /** Build version (e.g. `"0.3.4"`). */
   version: string;
   /** Source repository URL (AGPLv3 Section 13 compliance). */
   repo_url: string;
@@ -935,9 +935,13 @@ export interface DeliveryTaskDto {
   destination_id: number;
   destination_name: string;
   entry_id: number;
-  /** May be `null` once entry payload has been purged by GC after retention window. */
+  /** May be `null` for untitled RSS items or after entry payload GC. */
   entry_title: string | null;
+  /** Short collapsed text snippet (from `first_sentence` / `summary_text`) for untitled items. */
+  entry_summary?: string | null;
   entry_url: string | null;
+  /** `true` only when `entries.payload_purged_at IS NOT NULL`. */
+  payload_purged?: boolean;
   feed_id?: number;
   feed_title?: string | null;
   status: TaskStatus;

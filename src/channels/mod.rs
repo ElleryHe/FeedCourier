@@ -3,6 +3,7 @@
 //! and the `ChannelSender` trait.
 
 pub mod hls;
+pub mod image_transcode;
 pub mod notion;
 pub mod smtp;
 pub mod telegram;
@@ -890,6 +891,11 @@ pub trait CheckpointSink: Send + Sync {
         _diagnostic: &str,
     ) -> AppResult<()> {
         Ok(())
+    }
+
+    /// Maximum delivery attempts configured on the outbox dispatcher (default `6`).
+    fn max_delivery_attempts(&self) -> i64 {
+        6
     }
 }
 
