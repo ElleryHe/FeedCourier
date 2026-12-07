@@ -836,12 +836,14 @@ async fn telegram_rich_message_and_runtime_404_fallback_to_compact_card() {
             .as_str()
             .expect("rich_message.html");
         assert!(
-            rich_html.contains("<h3>Zero-Copy Streaming Gateways in Rust</h3>"),
-            "missing plain foreground <h3> header in rich_html: {rich_html}"
+            rich_html.contains("<h4>Zero-Copy Streaming Gateways in Rust</h4>"),
+            "missing plain foreground <h4> header in rich_html: {rich_html}"
         );
         assert!(
-            !rich_html.contains("<h1>") && !rich_html.contains("<h2>"),
-            "rich_html must not emit oversized <h1>/<h2> article title: {rich_html}"
+            !rich_html.contains("<h1>")
+                && !rich_html.contains("<h2>")
+                && !rich_html.contains("<h3>"),
+            "rich_html must not emit oversized <h1>/<h2>/<h3> article title: {rich_html}"
         );
         assert!(
             rich_html.contains("<footer>Rust Insider · Alice Chen · "),
@@ -2174,6 +2176,15 @@ fn smtp_responsive_image_table_pre_rewriting_and_route_timezone() {
 #[tokio::test]
 async fn telegram_rich_v020_typography_heading_offset_collage_slideshow_and_get_chat_name() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/botTOK_RICH2/getMe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "id": 77, "is_bot": true, "username": "rich_test_bot" }
+        })))
+        .mount(&server)
+        .await;
+
     Mock::given(method("POST"))
         .and(path("/botTOK_RICH2/sendRichMessage"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -2239,8 +2250,8 @@ async fn telegram_rich_v020_typography_heading_offset_collage_slideshow_and_get_
         Some("Alice Chen")
     );
 
-    // 2. Verify v0.2.0 Rich Message typography: h2 title, native <footer> with route timezone,
-    //    <hr/> divider, body heading_offset=2 (h1->h3, h2->h4), 3 imgs -> <tg-collage>, 11 imgs -> <tg-slideshow>.
+    // 2. Verify Rich Message typography: plain foreground <h4> title, native <footer> with route timezone,
+    //    <hr/> divider, body heading_offset=4 (h1->h5, h2+->h6), 3 imgs -> <tg-collage>, 11 imgs -> <tg-slideshow>.
     let mut body_html = String::from("<h1>Section One</h1><h2>Subsection</h2><p>Intro text.</p>");
     for i in 1..=3 {
         body_html.push_str(&format!("<img src=\"https://cdn.example.com/c{i}.jpg\">"));
@@ -2302,12 +2313,12 @@ async fn telegram_rich_v020_typography_heading_offset_collage_slideshow_and_get_
     let rich_html = payload["rich_message"]["html"].as_str().expect("html");
 
     assert!(
-        rich_html.contains("<h3>Zero-Copy Streaming Gateways in Rust</h3>"),
-        "article title must use plain foreground <h3> without hyperlink blue:\n{rich_html}"
+        rich_html.contains("<h4>Zero-Copy Streaming Gateways in Rust</h4>"),
+        "article title must use plain foreground <h4> without hyperlink blue:\n{rich_html}"
     );
     assert!(
-        !rich_html.contains("<h1>") && !rich_html.contains("<h2>"),
-        "article title and body must not emit oversized <h1> or <h2>:\n{rich_html}"
+        !rich_html.contains("<h1>") && !rich_html.contains("<h2>") && !rich_html.contains("<h3>"),
+        "article title and body must not emit oversized <h1>, <h2>, or <h3>:\n{rich_html}"
     );
     assert!(
         rich_html.contains("<footer>Visual Digest · Alice Chen · 2026-01-15 08:30</footer>"),
@@ -2318,8 +2329,8 @@ async fn telegram_rich_v020_typography_heading_offset_collage_slideshow_and_get_
         "divider must separate header and body:\n{rich_html}"
     );
     assert!(
-        rich_html.contains("<h4>Section One</h4>") && rich_html.contains("<h5>Subsection</h5>"),
-        "body headings must shift by heading_offset=3 (h1->h4, h2->h5):\n{rich_html}"
+        rich_html.contains("<h5>Section One</h5>") && rich_html.contains("<h6>Subsection</h6>"),
+        "body headings must shift by heading_offset=4 (h1->h5, h2+->h6):\n{rich_html}"
     );
     assert!(
         rich_html.contains("<tg-collage>") && rich_html.contains("</tg-collage>"),
@@ -2328,6 +2339,31 @@ async fn telegram_rich_v020_typography_heading_offset_collage_slideshow_and_get_
     assert!(
         rich_html.contains("<tg-slideshow>") && rich_html.contains("</tg-slideshow>"),
         "11 consecutive images must group into <tg-slideshow>:\n{rich_html}"
+    );
+
+    // 3. Verify `send_test` rich connectivity message uses <h3> instead of oversized <h2>.
+    let test_msg = sender
+        .send_test(&ch_cfg, &dest_cfg, false)
+        .await
+        .expect("send_test rich message");
+    assert!(test_msg.contains("@rich_test_bot"));
+    let reqs_after = server.received_requests().await.expect("reqs_after");
+    let test_rich_req = reqs_after
+        .iter()
+        .rev()
+        .find(|r| r.url.path().ends_with("/sendRichMessage"))
+        .expect("send_test sendRichMessage request");
+    let test_payload: Value = serde_json::from_slice(&test_rich_req.body).expect("test json");
+    let test_rich_html = test_payload["rich_message"]["html"]
+        .as_str()
+        .expect("test html");
+    assert!(
+        test_rich_html.contains("<h3>FeedCourier Connected</h3>"),
+        "connectivity test rich message must use <h3> heading:\n{test_rich_html}"
+    );
+    assert!(
+        !test_rich_html.contains("<h2>"),
+        "connectivity test rich message must not use oversized <h2>:\n{test_rich_html}"
     );
 }
 

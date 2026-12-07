@@ -2455,13 +2455,13 @@ impl ChannelSender for TelegramSender {
             };
             let rich_body = if locale.is_zh() {
                 format!(
-                    "<h2>FeedCourier 已连接</h2><p>已通过 <b>{}</b> 验证向会话 <code>{}</code> 的 Telegram 富文本消息投递。</p>",
+                    "<h3>FeedCourier 已连接</h3><p>已通过 <b>{}</b> 验证向会话 <code>{}</code> 的 Telegram 富文本消息投递。</p>",
                     escape_html(&bot_label),
                     escape_html(dest.chat_id.trim())
                 )
             } else {
                 format!(
-                    "<h2>FeedCourier Connected</h2><p>Verified Telegram Bot API 10.4 rich message delivery via <b>{}</b> to chat <code>{}</code>.</p>",
+                    "<h3>FeedCourier Connected</h3><p>Verified Telegram Bot API 10.4 rich message delivery via <b>{}</b> to chat <code>{}</code>.</p>",
                     escape_html(&bot_label),
                     escape_html(dest.chat_id.trim())
                 )
@@ -2544,10 +2544,10 @@ pub fn build_rich_message_payload_with_locale(
 }
 
 /// Build a Bot API 10.4 [`InputRichMessage`] localized to `locale` and route timezone `tz`:
-/// - Article title rendered as plain foreground `<h3>` (no hyperlink blue; bottom button links out)
+/// - Article title rendered as plain foreground `<h4>` (no hyperlink blue; bottom button links out)
 /// - Source · Author · Compact localized publish time rendered in native Telegram `<footer>`
 /// - `<hr/>` divider separating header from body
-/// - Body HTML parsed via `telegram-rich` with `heading_offset = 3` (`h1`→`h4`, `h2`→`h5`, `h3+`→`h6`)
+/// - Body HTML parsed via `telegram-rich` with `heading_offset = 4` (`h1`→`h5`, `h2+`→`h6`)
 ///   and `group_consecutive_media = true` (auto `<tg-collage>` / `<tg-slideshow>`).
 pub fn build_rich_message_payload_with_options(
     feed: &Feed,
@@ -2636,9 +2636,9 @@ pub fn build_rich_message_document_with_display_options(
 
     let mut blocks: Vec<Block> = Vec::new();
 
-    // 1. Calm editorial `<h3>` title header in native foreground text (bottom pill button links out).
+    // 1. Calm editorial `<h4>` title header in native foreground text (bottom pill button links out).
     blocks.push(Block::Heading {
-        level: 3,
+        level: 4,
         content: vec![Inline::Text(title)],
     });
 
@@ -2648,13 +2648,13 @@ pub fn build_rich_message_document_with_display_options(
         blocks.push(Block::Footer(vec![Inline::Text(meta_line)]));
     }
 
-    // 3. Body parsed with heading demotion (`h1`->`h4`, `h2`->`h5`, `h3+`->`h6`) and media grouping.
+    // 3. Body parsed with heading demotion (`h1`->`h5`, `h2+`->`h6`) and media grouping.
     let parse_opts = ParseOptions {
         base_url: original_url
             .or(fallback_url)
             .and_then(|u| Url::parse(u).ok()),
         keep_tracking_pixels: false,
-        heading_offset: 3,
+        heading_offset: 4,
         group_consecutive_media: true,
     };
 
