@@ -15,6 +15,7 @@
 //!   safe decode limits fall back cleanly to lossless `Document` attachments (`<= 50 MiB`).
 
 use std::io::Cursor;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
@@ -23,6 +24,8 @@ use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
 use tokio::sync::Semaphore;
+
+use crate::channels::media_spool::MediaPayload;
 
 /// Maximum Telegram Bot API `Photo` payload size (`10 MiB`).
 pub const TELEGRAM_PHOTO_MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -95,6 +98,29 @@ pub enum ImageUploadDisposition {
     },
     /// Payload exceeded `10 MiB` and did not carry a recognized image header (e.g. corrupt/non-image
     /// body); degrade to a link instead of uploading bogus bytes.
+    DegradeToLink { reason: String },
+}
+
+/// Hybrid memory/disk disposition produced by [`prepare_telegram_image_payload_for_upload`].
+#[derive(Debug, Clone)]
+pub enum ImagePayloadDisposition {
+    /// Ready for inline Telegram `Photo` (`<= 10 MiB`, `w + h <= 10_000`, `ratio <= 20:1`).
+    Photo {
+        payload: MediaPayload,
+        mime_type: String,
+        filename: String,
+        transcoded: bool,
+    },
+    /// Valid image (`<= 50 MiB` standard or `<= 2000 MiB` on `--local`) that should be uploaded as
+    /// a lossless `Document` (e.g. `> 20:1` long strip, animated image `> 10 MiB`, or transcode
+    /// fallback), preserving disk spooling without copying multi-hundred-MiB payloads into RAM.
+    Document {
+        payload: MediaPayload,
+        mime_type: String,
+        filename: String,
+        reason: String,
+    },
+    /// Payload exceeded `10 MiB` and did not carry a recognized image header.
     DegradeToLink { reason: String },
 }
 
@@ -401,13 +427,260 @@ pub async fn prepare_telegram_image_for_upload(
     }
 }
 
+/// Prepare a hybrid memory/disk [`MediaPayload`] for Telegram upload:
+/// - In-memory payloads (`<= 16 MiB`) delegate directly to [`prepare_telegram_image_for_upload`].
+/// - Disk-spooled payloads (`> 16 MiB`, guaranteed `> 10 MiB`):
+///   - Animated GIF/APNG/WebP, `> 20:1` long strips, and images larger than
+///     `max_transcode_source_bytes` (e.g. `> 200 MiB` on `--local`) are promoted directly to
+///     lossless `Document` **without reading the file into RAM**.
+///   - Static images with `ratio <= 20:1` and `len <= max_transcode_source_bytes` are decoded
+///     directly from disk via `ImageReader::open` behind `IMAGE_TRANSCODE_SEMAPHORE` +
+///     `image::Limits` (`<= 16_384` px, `<= 256 MiB` decode allocation) and encoded to a
+///     `<= 10 MiB` RGB JPEG `Photo` (falling back to streaming `Document` on decode limit errors).
+pub async fn prepare_telegram_image_payload_for_upload(
+    payload: MediaPayload,
+    mime_type: String,
+    filename: String,
+    max_transcode_source_bytes: u64,
+) -> ImagePayloadDisposition {
+    match payload {
+        MediaPayload::Memory(bytes) => {
+            match prepare_telegram_image_for_upload(bytes, mime_type, filename).await {
+                ImageUploadDisposition::Photo {
+                    bytes,
+                    mime_type,
+                    filename,
+                    transcoded,
+                } => ImagePayloadDisposition::Photo {
+                    payload: MediaPayload::Memory(bytes),
+                    mime_type,
+                    filename,
+                    transcoded,
+                },
+                ImageUploadDisposition::Document {
+                    bytes,
+                    mime_type,
+                    filename,
+                    reason,
+                } => ImagePayloadDisposition::Document {
+                    payload: MediaPayload::Memory(bytes),
+                    mime_type,
+                    filename,
+                    reason,
+                },
+                ImageUploadDisposition::DegradeToLink { reason } => {
+                    ImagePayloadDisposition::DegradeToLink { reason }
+                }
+            }
+        }
+        MediaPayload::Spooled {
+            file,
+            len,
+            head_sniff,
+        } => {
+            let path_for_header = file.path().to_path_buf();
+            let head_for_header = head_sniff.clone();
+            let header = tokio::task::spawn_blocking(move || {
+                inspect_image_header_spooled(&head_for_header, &path_for_header)
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let Some(info) = header else {
+                return ImagePayloadDisposition::DegradeToLink {
+                    reason: format!(
+                        "unrecognized spooled image payload ({len} bytes) exceeded 10 MiB photo cap"
+                    ),
+                };
+            };
+
+            if info.is_animated {
+                return ImagePayloadDisposition::Document {
+                    payload: MediaPayload::Spooled {
+                        file,
+                        len,
+                        head_sniff,
+                    },
+                    mime_type,
+                    filename,
+                    reason: "animated image exceeded 10 MiB photo cap; sent as lossless document"
+                        .to_owned(),
+                };
+            }
+
+            if info.exceeds_telegram_aspect_ratio() {
+                return ImagePayloadDisposition::Document {
+                    payload: MediaPayload::Spooled {
+                        file,
+                        len,
+                        head_sniff,
+                    },
+                    mime_type,
+                    filename,
+                    reason: format!(
+                        "image dimensions {}x{} exceed Telegram 20:1 photo aspect ratio; sent as lossless document",
+                        info.width, info.height
+                    ),
+                };
+            }
+
+            if len > max_transcode_source_bytes {
+                return ImagePayloadDisposition::Document {
+                    payload: MediaPayload::Spooled {
+                        file,
+                        len,
+                        head_sniff,
+                    },
+                    mime_type,
+                    filename,
+                    reason: format!(
+                        "high-resolution image ({len} bytes) exceeds {} MiB transcode ceiling; sent as lossless document",
+                        max_transcode_source_bytes / (1024 * 1024)
+                    ),
+                };
+            }
+
+            let permit = IMAGE_TRANSCODE_SEMAPHORE
+                .acquire()
+                .await
+                .expect("image transcode semaphore is never closed");
+            let path_for_transcode = file.path().to_path_buf();
+            let transcode_result = tokio::task::spawn_blocking(move || {
+                transcode_static_image_file_to_telegram_jpeg(&path_for_transcode)
+            })
+            .await;
+            drop(permit);
+
+            match transcode_result {
+                Ok(Ok(jpeg_bytes)) if jpeg_bytes.len() <= TELEGRAM_PHOTO_MAX_BYTES => {
+                    let jpg_name = replace_filename_extension(&filename, "jpg");
+                    ImagePayloadDisposition::Photo {
+                        payload: MediaPayload::Memory(Bytes::from(jpeg_bytes)),
+                        mime_type: "image/jpeg".to_owned(),
+                        filename: jpg_name,
+                        transcoded: true,
+                    }
+                }
+                Ok(Ok(_)) => ImagePayloadDisposition::Document {
+                    payload: MediaPayload::Spooled {
+                        file,
+                        len,
+                        head_sniff,
+                    },
+                    mime_type,
+                    filename,
+                    reason:
+                        "transcoded JPEG still exceeded 10 MiB photo cap; sent as lossless document"
+                            .to_owned(),
+                },
+                Ok(Err(reason)) => {
+                    tracing::warn!(
+                        filename = %filename,
+                        bytes = len,
+                        error = %reason,
+                        "disk-spooled image transcode skipped/failed; falling back to Telegram document upload"
+                    );
+                    ImagePayloadDisposition::Document {
+                        payload: MediaPayload::Spooled {
+                            file,
+                            len,
+                            head_sniff,
+                        },
+                        mime_type,
+                        filename,
+                        reason: format!("image transcode failed ({reason}); sent as document"),
+                    }
+                }
+                Err(join_err) => {
+                    tracing::warn!(
+                        filename = %filename,
+                        error = %join_err,
+                        "blocking spooled image transcode panicked; falling back to Telegram document upload"
+                    );
+                    ImagePayloadDisposition::Document {
+                        payload: MediaPayload::Spooled {
+                            file,
+                            len,
+                            head_sniff,
+                        },
+                        mime_type,
+                        filename,
+                        reason: "image transcode task aborted; sent as lossless document"
+                            .to_owned(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn inspect_image_header_spooled(head_sniff: &[u8], path: &Path) -> Option<ImageHeaderInfo> {
+    // For GIFs larger than `head_sniff`, inspect via buffered file read if frame 2 wasn't seen in
+    // the leading 64 KiB (a >16 MiB GIF is almost always animated!).
+    if head_sniff.starts_with(b"GIF87a") || head_sniff.starts_with(b"GIF89a") {
+        if let Some(info) = inspect_gif_header(head_sniff)
+            && info.is_animated
+        {
+            return Some(info);
+        }
+        if let Ok(reader) = ImageReader::open(path).and_then(|r| r.with_guessed_format())
+            && let Ok((w, h)) = reader.into_dimensions()
+        {
+            // A >16 MiB GIF is treated as animated/lossless Document to preserve frames without
+            // loading the whole GIF into memory.
+            return Some(ImageHeaderInfo {
+                width: w,
+                height: h,
+                is_animated: true,
+            });
+        }
+    }
+
+    if let Some(info) = inspect_image_header(head_sniff) {
+        return Some(info);
+    }
+
+    // Large JPEGs with oversized EXIF/ICC/XMP headers may place SOF0 past 64 KiB; `ImageReader::open`
+    // streams markers directly from disk without decoding pixel buffers.
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let format = reader.format()?;
+    if !matches!(
+        format,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
+    ) {
+        return None;
+    }
+    let (width, height) = reader.into_dimensions().ok()?;
+    Some(ImageHeaderInfo {
+        width,
+        height,
+        is_animated: format == ImageFormat::Gif,
+    })
+}
+
+/// Synchronously decode a disk-spooled image file, orient, proportionally downscale, flatten alpha
+/// onto white, and encode as high-quality JPEG fitting within `TELEGRAM_PHOTO_MAX_BYTES`.
+pub fn transcode_static_image_file_to_telegram_jpeg(path: &Path) -> Result<Vec<u8>, String> {
+    let reader = ImageReader::open(path)
+        .map_err(|err| format!("failed to open spooled image file: {err}"))?
+        .with_guessed_format()
+        .map_err(|err| format!("failed to probe spooled image format: {err}"))?;
+    decode_and_transcode_reader(reader)
+}
+
 /// Synchronously decode, orient, proportionally downscale (when `w + h > 9_600`), flatten alpha
 /// onto white, and encode as high-quality JPEG fitting within `TELEGRAM_PHOTO_MAX_BYTES`.
 pub fn transcode_static_image_to_telegram_jpeg(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut reader = ImageReader::new(Cursor::new(raw))
+    let reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .map_err(|err| format!("failed to probe image format: {err}"))?;
+    decode_and_transcode_reader(reader)
+}
 
+fn decode_and_transcode_reader<R: std::io::BufRead + std::io::Seek>(
+    mut reader: ImageReader<R>,
+) -> Result<Vec<u8>, String> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_TRANSCODE_IMAGE_DIM);
     limits.max_image_height = Some(MAX_TRANSCODE_IMAGE_DIM);

@@ -1,5 +1,5 @@
 /**
- * Canonical REST API Contract (`/api/v1`) for FeedCourier v0.3.4.
+ * Canonical REST API Contract (`/api/v1`) for FeedCourier v0.3.5.
  *
  * Aligned 1-to-1 with `src/channels/mod.rs`, `src/api/dto.rs`, `src/plugins/mod.rs`,
  * and `src/db/models.rs`:
@@ -49,7 +49,7 @@ export interface ActionAckResponse {
 
 export const DEFAULT_REPO_URL = "https://github.com/ElleryHe/FeedCourier";
 export const DEFAULT_LICENSE = "AGPL-3.0";
-export const DEFAULT_VERSION = "0.3.4";
+export const DEFAULT_VERSION = "0.3.5";
 
 /** `GET /api/v1/auth/status` */
 export interface AuthStatusResponse {
@@ -57,7 +57,7 @@ export interface AuthStatusResponse {
   setup_required: boolean;
   /** True when the current HttpOnly session cookie is valid. */
   authenticated: boolean;
-  /** Build version (e.g. `"0.3.4"`). */
+  /** Build version (e.g. `"0.3.5"`). */
   version: string;
   /** Source repository URL (AGPLv3 Section 13 compliance). */
   repo_url: string;
@@ -655,6 +655,7 @@ export interface UpdateDestinationRequest {
 /** Matches `crate::channels::TelegramCapabilities` stored in `channels.capabilities_json`. */
 export interface ChannelCapabilities {
   supports_rich_message?: boolean;
+  supports_local_large_files?: boolean | null;
   bot_api_version?: string | null;
   bot_username?: string | null;
   bot_first_name?: string | null;

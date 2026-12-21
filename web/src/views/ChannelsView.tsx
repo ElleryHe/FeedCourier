@@ -552,6 +552,13 @@ export function ChannelsView() {
                                   : m.channels.card.richUnsupported}
                               </Badge>
                             )}
+                          {ch.kind === "telegram" &&
+                            ch.capabilities.supports_local_large_files ===
+                              true && (
+                              <Badge variant="success">
+                                {m.channels.card.localLargeFilesReady}
+                              </Badge>
+                            )}
                           {hasCooldown && ch.cooldown_until && (
                             <Badge
                               variant="warning"

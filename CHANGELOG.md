@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-21
+
+### Added
+
+- **Telegram `MediaMode` Reply-to-Root Multi-Message Grouping (`src/channels/telegram.rs`)**:
+  - When a single entry splits across multiple Telegram messages—due to `> 10` media items, incompatible media-group buckets (`Photo/Video` vs. `Document` vs. `Audio`), multipart payload splits, degraded text batches, or overflow degraded-link messages—Message #1 sends normally with the concise caption and **every subsequent message automatically replies to Message #1** via `reply_parameters: { "message_id": root_msg_id, "allow_sending_without_reply": true }`.
+  - Follow-up photo albums remain clean and captionless while preserving native Telegram reply threading across `429` rate-limit and crash checkpoint resumptions (`DeliveryCheckpoint::Telegram.sent_message_ids[0]`).
+- **Automatic Local Bot API (`--local`, `2000 MiB`) Detection & `O(1)`-RAM Hybrid Disk-Spool Streaming (`src/channels/media_spool.rs`, `src/channels/telegram.rs`, `src/channels/image_transcode.rs`, `src/net/mod.rs`, `src/scheduler/mod.rs`, `src/main.rs`, `web/src/views/ChannelsView.tsx`)**:
+  - Added zero-side-effect automatic `--local` capability probing (`POST /setChatPhoto` with `chat_id = 0` and `file:///...`) for custom `api_base_url` channels (with lazy one-shot auto-upgrade for legacy `<= v0.3.4` custom-URL channels), distinguishing true `telegram-bot-api --local` (`2000 MiB`) instances from `50 MiB` reverse proxies and surfacing a **`Local Bot API (2000 MiB)`** badge on WebUI Telegram channel cards.
+  - Added hybrid memory/disk streaming (`MediaPayload` + RAII `TempSpoolFile` under `{DATA_DIR}/tmp_media/` with `0600` permissions, `4 GiB` global spool budget, automatic cleanup on `Drop` and startup): attachments `<= 16 MiB` stay purely in RAM while larger media (`> 16 MiB`, up to `2000 MiB` on `--local`) stream directly to/from disk in `64 KiB` chunks with seek-based MP4 `moov` metadata extraction (skipping multi-GB `mdat` boxes), adaptive transfer/upload timeouts (`180s`–`3600s`), and `30s` outbox lease heartbeats.
+  - Under detected `--local` channels, lifted the static-artwork image source fetch ceiling from `50 MiB` to **`200 MiB`** (continuing to downscale `ratio <= 20:1` images into `<= 10 MiB` JPEG `Photo`s to preserve Telegram's 9-grid visual preview), lifted `sendMediaGroup` multipart batch splitting from `45 MiB` to **`1950 MiB`**, lifted pure-Rust `.m3u8` HLS remuxing from `50 MiB` to **`200 MiB`**, and lifted `> 20:1` strips, `> 10 MiB` animations, and `> 200 MiB` original files to streaming lossless `Document` uploads up to **`2000 MiB`**.
+- **Bilingual "Advanced Deployment" Documentation (`docs/guide/advanced-deployment.md`, `docs/zh/guide/advanced-deployment.md`)**:
+  - Added the new **Advanced Deployment** / **进阶部署** guide right after Quick Start featuring **Pattern 1: Sidecar Local Telegram Bot API Server (`2000 MiB` Large-Media Delivery)** with complete `docker-compose.yml` (`SSRF_ALLOWLIST: "telegram-bot-api"`), `my.telegram.org` setup steps, WebUI capability verification, and troubleshooting.
+
 ## [0.3.4] - 2026-12-08
 
 ### Fixed

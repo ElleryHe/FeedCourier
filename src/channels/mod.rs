@@ -4,6 +4,7 @@
 
 pub mod hls;
 pub mod image_transcode;
+pub mod media_spool;
 pub mod notion;
 pub mod smtp;
 pub mod telegram;
@@ -132,6 +133,10 @@ pub struct TelegramDestinationConfig {
 pub struct TelegramCapabilities {
     #[serde(default)]
     pub supports_rich_message: bool,
+    /// Whether the configured `api_base_url` is a self-hosted `telegram-bot-api --local` server
+    /// supporting up to `2000 MiB` file uploads (`None` = not yet probed on pre-v0.3.5 channels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_local_large_files: Option<bool>,
     #[serde(default)]
     pub bot_api_version: Option<String>,
     #[serde(default)]

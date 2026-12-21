@@ -4,8 +4,9 @@
 pub mod ssrf;
 
 use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
@@ -15,6 +16,9 @@ use reqwest::{Method, Proxy, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::channels::CheckpointSink;
+use crate::channels::media_spool::{MediaPayload, MediaPayloadBuilder};
 
 use crate::config::{APP_NAME, AppConfig, REPO_URL, VERSION};
 use crate::error::{AppError, AppResult};
@@ -159,6 +163,18 @@ pub struct FetchedResponse {
     pub retry_after_secs: Option<u64>,
     pub content_type: Option<String>,
     pub bytes: Bytes,
+}
+
+/// Streaming response returned by [`ProtectedHttpClient::get_spooled`], keeping payloads
+/// `<= in_memory_threshold` in RAM and spilling larger payloads (up to `2000 MiB`) to an RAII
+/// temporary spool file on disk.
+#[derive(Debug, Clone)]
+pub struct SpooledResponse {
+    pub status: StatusCode,
+    pub final_url: Url,
+    pub retry_after_secs: Option<u64>,
+    pub content_type: Option<String>,
+    pub payload: MediaPayload,
 }
 
 /// Request parameters for a sandboxed JS plugin `fc.fetch(...)` HTTP call.
@@ -587,6 +603,203 @@ impl ProtectedHttpClient {
                 retry_after_secs,
                 content_type,
                 bytes: buf.freeze(),
+            });
+        }
+
+        Err(AppError::Upstream(format!(
+            "exceeded maximum redirect hops ({})",
+            req.max_redirects
+        )))
+    }
+
+    /// Execute an SSRF-guarded `GET` request streaming directly into [`MediaPayload`] (keeping
+    /// payloads `<= in_memory_threshold` in RAM and spilling larger downloads up to `max_bytes`
+    /// into an RAII temp file under `spool_dir` while renewing `checkpoint_sink` every `30s`).
+    pub async fn get_spooled(
+        &self,
+        req: OutboundRequest,
+        max_bytes: u64,
+        spool_dir: &Path,
+        in_memory_threshold: usize,
+        checkpoint_sink: Option<&dyn CheckpointSink>,
+    ) -> AppResult<SpooledResponse> {
+        let mut current_url = Url::parse(req.url.trim())?;
+
+        let (client, proxy_dns_mode) = {
+            let guard = self
+                .inner
+                .state
+                .read()
+                .expect("ProtectedHttpClient state RwLock poisoned");
+            if req.use_proxy {
+                if let Some((proxied, mode)) = &guard.ssrf_proxied_client {
+                    (proxied.clone(), Some(*mode))
+                } else {
+                    return Err(AppError::Validation(
+                        "use_proxy is enabled, but no global OUTBOUND_PROXY is configured in Settings"
+                            .to_string(),
+                    ));
+                }
+            } else {
+                (guard.ssrf_direct_client.clone(), None)
+            }
+        };
+
+        let initial_origin = url_origin_key(&current_url);
+
+        for hop in 0..=req.max_redirects {
+            {
+                let policy = self
+                    .inner
+                    .policy
+                    .read()
+                    .expect("SSRF policy RwLock poisoned")
+                    .clone();
+                let remote_proxy_dns = matches!(proxy_dns_mode, Some(ProxyDnsMode::Remote));
+                policy.validate_url_hop(&current_url, remote_proxy_dns)?;
+            }
+
+            if matches!(proxy_dns_mode, Some(ProxyDnsMode::Local))
+                && let Some(host_str) = current_url.host_str()
+            {
+                self.inner.resolver.resolve_and_validate(host_str).await?;
+            }
+
+            let same_origin = url_origin_key(&current_url) == initial_origin;
+            let mut rb = client.get(current_url.clone());
+            if let Some(timeout) = req.timeout {
+                rb = rb.timeout(timeout);
+            }
+            for (k, v) in &req.headers {
+                if req.auto_origin_referer && *k == header::REFERER {
+                    continue;
+                }
+                if hop == 0
+                    || (is_redirect_safe_header(k) && (same_origin || *k != header::REFERER))
+                {
+                    rb = rb.header(k, v);
+                }
+            }
+            if req.auto_origin_referer
+                && let Some(origin) = format_origin_referer(&current_url)
+                && let Ok(val) = HeaderValue::from_str(&origin)
+            {
+                rb = rb.header(header::REFERER, val);
+            }
+
+            let resp = if let Some(idle) = req.idle_read_timeout {
+                let total_cap = req.timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
+                let header_wait = idle.saturating_mul(2).min(total_cap);
+                tokio::time::timeout(header_wait, rb.send())
+                    .await
+                    .map_err(|_| {
+                        AppError::Upstream(format!(
+                            "request timed out waiting for response headers after {}s fetching '{current_url}'",
+                            header_wait.as_secs()
+                        ))
+                    })?
+                    .map_err(|err| map_reqwest_error(&current_url, err))?
+            } else {
+                rb.send()
+                    .await
+                    .map_err(|err| map_reqwest_error(&current_url, err))?
+            };
+            let status = resp.status();
+
+            if matches!(
+                status,
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) {
+                if hop == req.max_redirects {
+                    return Err(AppError::Upstream(format!(
+                        "exceeded maximum redirect hops ({}) at '{current_url}'",
+                        req.max_redirects
+                    )));
+                }
+                let location_val = resp.headers().get(header::LOCATION).ok_or_else(|| {
+                    AppError::Upstream(format!(
+                        "HTTP {status} redirect from '{current_url}' missing Location header"
+                    ))
+                })?;
+                let location_str = location_val.to_str().map_err(|_| {
+                    AppError::Upstream(format!(
+                        "HTTP {status} redirect from '{current_url}' has non-ASCII Location header"
+                    ))
+                })?;
+                current_url = current_url.join(location_str.trim())?;
+                continue;
+            }
+
+            let content_type = header_string(resp.headers(), header::CONTENT_TYPE);
+            let retry_after_secs = resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after_secs);
+
+            if !status.is_success() {
+                return Ok(SpooledResponse {
+                    status,
+                    final_url: current_url,
+                    retry_after_secs,
+                    content_type,
+                    payload: MediaPayload::Memory(Bytes::new()),
+                });
+            }
+
+            if let Some(declared_len) = resp.content_length()
+                && declared_len > max_bytes
+            {
+                return Err(AppError::Upstream(format!(
+                    "response Content-Length ({declared_len} bytes) from '{current_url}' exceeds maximum allowed size ({max_bytes} bytes)"
+                )));
+            }
+
+            let mut builder = MediaPayloadBuilder::new(spool_dir.to_path_buf(), max_bytes)
+                .with_in_memory_threshold(in_memory_threshold);
+            let mut stream = resp.bytes_stream();
+            let mut last_lease_renewal = Instant::now();
+            const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+            loop {
+                let next_chunk = if let Some(idle) = req.idle_read_timeout {
+                    match tokio::time::timeout(idle, stream.next()).await {
+                        Ok(item) => item,
+                        Err(_) => {
+                            return Err(AppError::Upstream(format!(
+                                "media stream idle read timeout after {}s fetching '{current_url}'",
+                                idle.as_secs()
+                            )));
+                        }
+                    }
+                } else {
+                    stream.next().await
+                };
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
+                let chunk = chunk_res.map_err(|err| map_reqwest_error(&current_url, err))?;
+                builder.push_chunk(&chunk).await?;
+
+                if let Some(sink) = checkpoint_sink
+                    && last_lease_renewal.elapsed() >= LEASE_HEARTBEAT_INTERVAL
+                {
+                    let _ = sink.renew_lease().await;
+                    last_lease_renewal = Instant::now();
+                }
+            }
+
+            let payload = builder.finish().await?;
+            return Ok(SpooledResponse {
+                status,
+                final_url: current_url,
+                retry_after_secs,
+                content_type,
+                payload,
             });
         }
 

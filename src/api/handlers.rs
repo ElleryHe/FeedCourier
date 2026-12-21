@@ -883,10 +883,15 @@ pub async fn test_channel(
                 .map(|u| format!("@{u}"))
                 .or_else(|| caps.bot_first_name.clone())
                 .unwrap_or_else(|| "bot".to_string());
+            let max_upload_label = if caps.supports_local_large_files == Some(true) {
+                "2000 MiB (Local Bot API)"
+            } else {
+                "50 MiB"
+            };
             Ok(Json(TestChannelResponse {
                 ok: true,
                 message: format!(
-                    "Telegram bot {bot_label} verified (sendRichMessage={})",
+                    "Telegram bot {bot_label} verified (sendRichMessage={}, maxUpload={max_upload_label})",
                     caps.supports_rich_message
                 ),
                 capabilities: Some(caps_val),

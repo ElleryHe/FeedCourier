@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use url::Url;
 
 use crate::channels::hls::{fetch_and_remux_hls_to_mp4, looks_like_m3u8_bytes};
-use crate::channels::image_transcode::{ImageUploadDisposition, prepare_telegram_image_for_upload};
+use crate::channels::image_transcode::{
+    ImagePayloadDisposition, prepare_telegram_image_payload_for_upload,
+};
+use crate::channels::media_spool::{
+    IN_MEMORY_SPOOL_THRESHOLD, MediaPayload, MediaPayloadBuilder, read_mp4_moov_payload_from_file,
+};
 use crate::channels::{
     ChannelConfig, ChannelKind, ChannelSender, DeliveryCheckpoint, DeliveryContext,
     DeliveryOutcome, DestinationConfig, TelegramCapabilities, TelegramChannelConfig,
@@ -60,9 +66,74 @@ const MAX_URL_PHOTO_BYTES: usize = 5 * 1024 * 1024;
 /// Maximum video/audio/document upload size (`50 MiB`) enforced by standard Bot API.
 pub const MAX_MEDIA_BYTES: usize = 50 * 1024 * 1024;
 
+/// Maximum video/audio/document upload size (`2000 MiB`, matching TDLib's `4000 × 512 KiB` part
+/// limit) unlocked when connected to a self-hosted `telegram-bot-api --local` server.
+pub const MAX_LOCAL_MEDIA_BYTES: u64 = 2000 * 1024 * 1024;
+
+/// Maximum static image download size (`200 MiB`) decoded for inline `<= 10 MiB` JPEG `Photo`
+/// downscaling on `--local` servers; larger images stream directly as lossless `Document`s up to
+/// [`MAX_LOCAL_MEDIA_BYTES`].
+pub const MAX_LOCAL_IMAGE_TRANSCODE_SOURCE_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Maximum in-memory `.m3u8` HLS remux output size (`200 MiB`) on `--local` servers so Faststart
+/// MP4 box assembly remains RAM-bounded.
+pub const MAX_LOCAL_HLS_REMUX_BYTES: usize = 200 * 1024 * 1024;
+
 /// Cumulative multipart payload cap (`45 MiB`) per `sendMediaGroup` HTTP POST so multi-image
 /// uploads stay safely below standard `api.telegram.org`'s `50 MiB` request body limit.
 pub const MAX_MULTIPART_BATCH_BYTES: usize = 45 * 1024 * 1024;
+
+/// Cumulative multipart payload cap (`1950 MiB`) per `sendMediaGroup` HTTP POST on `--local`
+/// Bot API servers so 10-item photo/video albums avoid unnecessary splits.
+pub const MAX_LOCAL_MULTIPART_BATCH_BYTES: u64 = 1950 * 1024 * 1024;
+
+/// Maximum adaptive transfer/upload timeout (`3600s` = `1h`) for multi-hundred-MiB / `2000 MiB`
+/// `--local` uploads (while keeping the `30s` per-chunk idle stall cutoff active).
+const MAX_ADAPTIVE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Effective upload/download byte caps resolved for a Telegram channel (`50 MiB` standard vs.
+/// `2000 MiB` self-hosted `telegram-bot-api --local`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelegramTransferLimits {
+    pub local_large_files: bool,
+    pub max_media_bytes: u64,
+    pub max_image_transcode_source_bytes: u64,
+    pub max_multipart_batch_bytes: u64,
+    pub max_hls_remux_bytes: usize,
+}
+
+impl TelegramTransferLimits {
+    /// Standard official `https://api.telegram.org` (and non-`--local` proxy) limits (`50 MiB`).
+    pub const fn standard() -> Self {
+        Self {
+            local_large_files: false,
+            max_media_bytes: MAX_MEDIA_BYTES as u64,
+            max_image_transcode_source_bytes: MAX_MEDIA_BYTES as u64,
+            max_multipart_batch_bytes: MAX_MULTIPART_BATCH_BYTES as u64,
+            max_hls_remux_bytes: MAX_MEDIA_BYTES,
+        }
+    }
+
+    /// Self-hosted `telegram-bot-api --local` limits (`2000 MiB`).
+    pub const fn local_bot_api() -> Self {
+        Self {
+            local_large_files: true,
+            max_media_bytes: MAX_LOCAL_MEDIA_BYTES,
+            max_image_transcode_source_bytes: MAX_LOCAL_IMAGE_TRANSCODE_SOURCE_BYTES,
+            max_multipart_batch_bytes: MAX_LOCAL_MULTIPART_BATCH_BYTES,
+            max_hls_remux_bytes: MAX_LOCAL_HLS_REMUX_BYTES,
+        }
+    }
+
+    /// Select limits based on detected `supports_local_large_files` flag.
+    pub const fn for_local_mode(enabled: bool) -> Self {
+        if enabled {
+            Self::local_bot_api()
+        } else {
+            Self::standard()
+        }
+    }
+}
 
 /// Maximum Telegram text message length in UTF-16 code units.
 pub const MAX_MESSAGE_UTF16_UNITS: usize = 4096;
@@ -101,10 +172,18 @@ const DEFAULT_MEDIA_ITEM_RETRY_BACKOFF: Duration = Duration::from_millis(1500);
 static GLOBAL_MEDIA_UPLOAD_SEMAPHORE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA_UPLOADS)));
 
-/// In-memory streamed media buffer returned by [`MediaStreamFetcher`].
+/// In-memory streamed media buffer returned by [`MediaStreamFetcher::fetch_media`].
 #[derive(Debug, Clone)]
 pub struct FetchedMedia {
     pub bytes: Bytes,
+    pub content_type: Option<String>,
+    pub filename: String,
+}
+
+/// Hybrid memory/disk streamed media payload returned by [`MediaStreamFetcher::fetch_media_spooled`].
+#[derive(Debug, Clone)]
+pub struct FetchedMediaPayload {
+    pub payload: MediaPayload,
     pub content_type: Option<String>,
     pub filename: String,
 }
@@ -128,6 +207,26 @@ pub trait MediaStreamFetcher: Send + Sync {
         max_bytes: usize,
         use_proxy: bool,
     ) -> AppResult<FetchedMedia>;
+
+    /// Stream media up to `max_bytes` (`u64`, supporting up to `2000 MiB` on `--local` Bot API
+    /// servers) into a hybrid memory/disk [`MediaPayload`] while periodically renewing
+    /// `checkpoint_sink`. Defaults to delegating to [`Self::fetch_media`] for test doubles.
+    async fn fetch_media_spooled(
+        &self,
+        url: &str,
+        max_bytes: u64,
+        use_proxy: bool,
+        _timeout: Duration,
+        _checkpoint_sink: Option<&dyn crate::channels::CheckpointSink>,
+    ) -> AppResult<FetchedMediaPayload> {
+        let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        let fetched = self.fetch_media(url, cap, use_proxy).await?;
+        Ok(FetchedMediaPayload {
+            payload: MediaPayload::Memory(fetched.bytes),
+            content_type: fetched.content_type,
+            filename: fetched.filename,
+        })
+    }
 }
 
 /// Default `reqwest`-backed [`MediaStreamFetcher`] with scheme/DNS SSRF checks,
@@ -137,6 +236,8 @@ pub struct DefaultMediaStreamFetcher {
     direct_client: reqwest::Client,
     proxy_url: Option<String>,
     allow_private_for_tests: bool,
+    spool_dir: PathBuf,
+    in_memory_threshold: usize,
 }
 
 impl Default for DefaultMediaStreamFetcher {
@@ -163,6 +264,18 @@ impl DefaultMediaStreamFetcher {
         self
     }
 
+    /// Override temporary spool directory (primarily for integration tests).
+    pub fn with_spool_dir(mut self, spool_dir: PathBuf) -> Self {
+        self.spool_dir = spool_dir;
+        self
+    }
+
+    /// Override in-memory spill threshold (primarily for integration tests).
+    pub fn with_in_memory_threshold(mut self, threshold: usize) -> Self {
+        self.in_memory_threshold = threshold;
+        self
+    }
+
     fn build(proxy_url: Option<String>, allow_private_for_tests: bool) -> Self {
         let direct_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -174,6 +287,8 @@ impl DefaultMediaStreamFetcher {
             direct_client,
             proxy_url,
             allow_private_for_tests,
+            spool_dir: std::env::temp_dir().join("feedcourier_tmp_media"),
+            in_memory_threshold: IN_MEMORY_SPOOL_THRESHOLD,
         }
     }
 
@@ -373,6 +488,142 @@ impl MediaStreamFetcher for DefaultMediaStreamFetcher {
 
             return Ok(FetchedMedia {
                 bytes: buf.freeze(),
+                content_type,
+                filename,
+            });
+        }
+
+        Err(AppError::Upstream("media redirect loop".to_owned()))
+    }
+
+    async fn fetch_media_spooled(
+        &self,
+        url: &str,
+        max_bytes: u64,
+        use_proxy: bool,
+        timeout: Duration,
+        checkpoint_sink: Option<&dyn crate::channels::CheckpointSink>,
+    ) -> AppResult<FetchedMediaPayload> {
+        let mut current = Url::parse(url.trim())?;
+        let client = self.client_for(use_proxy)?;
+
+        for hop in 0..=MAX_MEDIA_REDIRECT_HOPS {
+            self.validate_media_url(&current).await?;
+
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                USER_AGENT,
+                HeaderValue::from_static("Mozilla/5.0 (compatible; FeedCourier/0.2)"),
+            );
+            headers.insert(
+                ACCEPT,
+                HeaderValue::from_static("image/*,video/*,audio/*,*/*;q=0.8"),
+            );
+            if let Some(host) = current.host_str() {
+                let origin = match current.port() {
+                    Some(port) => format!("{}://{host}:{port}/", current.scheme()),
+                    None => format!("{}://{host}/", current.scheme()),
+                };
+                if let Ok(referer) = HeaderValue::from_str(&origin) {
+                    headers.insert(REFERER, referer);
+                }
+            }
+
+            let resp = client
+                .get(current.clone())
+                .timeout(timeout)
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|err| AppError::Upstream(format!("media fetch failed: {err}")))?;
+
+            let status = resp.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_MEDIA_REDIRECT_HOPS {
+                    return Err(AppError::Upstream(format!(
+                        "media fetch exceeded {MAX_MEDIA_REDIRECT_HOPS} redirect hops"
+                    )));
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        AppError::Upstream("redirect response missing Location header".to_owned())
+                    })?;
+                current = current.join(loc)?;
+                continue;
+            }
+
+            if !status.is_success() {
+                return Err(AppError::Upstream(format!(
+                    "media origin returned HTTP {}",
+                    status.as_u16()
+                )));
+            }
+
+            if let Some(declared_len) = resp.content_length()
+                && declared_len > max_bytes
+            {
+                return Err(AppError::Validation(format!(
+                    "media Content-Length ({declared_len} bytes) exceeds cap ({max_bytes} bytes)"
+                )));
+            }
+
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|ct| {
+                    ct.split(';')
+                        .next()
+                        .unwrap_or(ct)
+                        .trim()
+                        .to_ascii_lowercase()
+                })
+                .filter(|ct| !ct.is_empty());
+
+            let filename = derive_filename(&current, content_type.as_deref());
+            let mut builder = MediaPayloadBuilder::new(self.spool_dir.clone(), max_bytes)
+                .with_in_memory_threshold(self.in_memory_threshold);
+            let mut stream = resp.bytes_stream();
+            let mut last_lease_renewal = Instant::now();
+            const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+            loop {
+                let next_chunk =
+                    match tokio::time::timeout(MEDIA_STREAM_IDLE_TIMEOUT, stream.next()).await {
+                        Ok(item) => item,
+                        Err(_) => {
+                            return Err(AppError::Upstream(format!(
+                                "media stream idle read timeout after {}s",
+                                MEDIA_STREAM_IDLE_TIMEOUT.as_secs()
+                            )));
+                        }
+                    };
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
+                let chunk = chunk_res
+                    .map_err(|err| AppError::Upstream(format!("media stream read error: {err}")))?;
+                builder.push_chunk(&chunk).await?;
+                if let Some(sink) = checkpoint_sink
+                    && last_lease_renewal.elapsed() >= LEASE_HEARTBEAT_INTERVAL
+                {
+                    let _ = sink.renew_lease().await;
+                    last_lease_renewal = Instant::now();
+                }
+            }
+
+            let payload = builder.finish().await?;
+            if payload.is_empty() {
+                return Err(AppError::Upstream(
+                    "streamed media body is empty".to_owned(),
+                ));
+            }
+
+            return Ok(FetchedMediaPayload {
+                payload,
                 content_type,
                 filename,
             });
@@ -778,14 +1029,155 @@ impl TelegramSender {
                 (true, Some("10.4".to_owned()), None)
             };
 
+        let supports_local_large_files = match self.probe_local_file_mode(&client, cfg).await {
+            Ok(supported) => supported,
+            Err(err @ AppError::Unauthorized(_)) | Err(err @ AppError::SsrfBlocked(_)) => {
+                return Err(err);
+            }
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "Telegram local-mode capability probe inconclusive; defaulting to standard 50 MiB limit"
+                );
+                false
+            }
+        };
+
         Ok(TelegramCapabilities {
             supports_rich_message,
+            supports_local_large_files: Some(supports_local_large_files),
             bot_api_version,
             bot_username,
             bot_first_name,
             probed_at: Some(now_unix()),
             fallback_reason,
         })
+    }
+
+    /// Non-destructively probe whether `cfg.api_base_url` is a self-hosted
+    /// `tdlib/telegram-bot-api` started with `--local` (`2000 MiB` upload cap):
+    ///
+    /// - Default `https://api.telegram.org` immediately returns `Ok(false)` (zero extra request).
+    /// - Custom endpoints receive `POST /bot<TOKEN>/setChatPhoto` with `chat_id = 0` and
+    ///   `photo = "file:///__feedcourier_local_probe__"`:
+    ///   - In `tdlib/telegram-bot-api` (`Client.cpp`), `get_input_file(..., force_file = true)`
+    ///     parses `file:/` **only** when `local_mode_ == true` and then proceeds to `check_chat(0)`,
+    ///     returning `400 Bad Request: chat not found` (`Ok(true)`).
+    ///   - Cloud `api.telegram.org`, reverse proxies to `api.telegram.org`, and non-`--local`
+    ///     servers reject `file:/` upfront with `400 Bad Request: Photo must be uploaded as an InputFile`
+    ///     (`Ok(false)`).
+    async fn probe_local_file_mode(
+        &self,
+        client: &reqwest::Client,
+        cfg: &TelegramChannelConfig,
+    ) -> AppResult<bool> {
+        if !is_custom_api_base_url(cfg) {
+            return Ok(false);
+        }
+
+        let probe_url = api_method_url(cfg, "setChatPhoto");
+        let resp = client
+            .post(&probe_url)
+            .json(&json!({
+                "chat_id": 0,
+                "photo": "file:///__feedcourier_local_probe__",
+            }))
+            .send()
+            .await
+            .map_err(|err| map_tg_reqwest_error("Telegram local-mode probe failed", err))?;
+
+        if resp.status().is_redirection() {
+            return Err(AppError::SsrfBlocked(format!(
+                "Telegram Bot API redirect (HTTP {}) is disallowed",
+                resp.status().as_u16()
+            )));
+        }
+
+        let status = resp.status().as_u16();
+        let body: Option<TgApiResponse<Value>> = resp.json().await.ok();
+        let err_code = body
+            .as_ref()
+            .and_then(|b| b.error_code)
+            .unwrap_or(i32::from(status));
+        let desc = body
+            .as_ref()
+            .and_then(|b| b.description.clone())
+            .unwrap_or_else(|| format!("HTTP {status}"));
+
+        if err_code == 429 {
+            return Err(AppError::RateLimited {
+                message: format!("Telegram local-mode probe rate limited: {desc}"),
+                retry_after_secs: body.and_then(|b| b.parameters).and_then(|p| p.retry_after),
+            });
+        }
+        if err_code == 401 {
+            return Err(AppError::Unauthorized(format!(
+                "Telegram bot token rejected: {desc}"
+            )));
+        }
+
+        Ok(classify_local_mode_probe_response(err_code, &desc))
+    }
+
+    /// Resolve effective transfer size limits for a delivery.
+    ///
+    /// - Official `https://api.telegram.org` always uses `TelegramTransferLimits::standard()`.
+    /// - Channels with cached `supports_local_large_files` honor it immediately with zero extra
+    ///   network calls.
+    /// - Legacy custom `api_base_url` channels upgraded from `<= v0.3.4` (`None`) only run the
+    ///   one-shot lazy `--local` probe when `trigger_lazy_probe` is `true` (e.g. an attachment
+    ///   exceeds standard `50 MiB` / `45 MiB` caps), avoiding extra HTTP round-trips on normal
+    ///   small deliveries while automatically unlocking `2000 MiB` on demand.
+    async fn resolve_effective_transfer_limits(
+        &self,
+        client: &reqwest::Client,
+        cfg: &TelegramChannelConfig,
+        ctx: &DeliveryContext<'_>,
+        trigger_lazy_probe: bool,
+    ) -> (TelegramTransferLimits, Option<Value>) {
+        if !is_custom_api_base_url(cfg) {
+            return (TelegramTransferLimits::standard(), None);
+        }
+
+        let caps_val = ctx.channel.capabilities_value();
+        if let Some(local_mode) = caps_val
+            .get("supports_local_large_files")
+            .and_then(Value::as_bool)
+        {
+            return (TelegramTransferLimits::for_local_mode(local_mode), None);
+        }
+
+        if !trigger_lazy_probe {
+            return (TelegramTransferLimits::standard(), None);
+        }
+
+        match self.probe_local_file_mode(client, cfg).await {
+            Ok(local_mode) => {
+                let mut updated = caps_val;
+                if let Some(obj) = updated.as_object_mut() {
+                    obj.insert("supports_local_large_files".to_owned(), json!(local_mode));
+                } else {
+                    updated = json!({ "supports_local_large_files": local_mode });
+                }
+                tracing::info!(
+                    channel_id = ctx.channel.id,
+                    supports_local_large_files = local_mode,
+                    "lazily probed custom Telegram Bot API server local-file capability"
+                );
+                (
+                    TelegramTransferLimits::for_local_mode(local_mode),
+                    Some(updated),
+                )
+            }
+            Err(err) => {
+                tracing::warn!(
+                    channel_id = ctx.channel.id,
+                    error = %err,
+                    "lazy Telegram local-mode probe failed; defaulting to 50 MiB standard limits for this delivery"
+                );
+                (TelegramTransferLimits::standard(), None)
+            }
+        }
     }
 
     /// Fetch the display name of a target Telegram chat/group/channel via `getChat`
@@ -880,6 +1272,10 @@ impl TelegramSender {
             )
             .await?;
 
+        let (limits, lazy_caps_update) = self
+            .resolve_effective_transfer_limits(&client, cfg, ctx, false)
+            .await;
+
         let mut doc = build_rich_message_document_with_display_options(
             ctx.feed,
             ctx.entry,
@@ -889,7 +1285,8 @@ impl TelegramSender {
             ctx.route_options.show_read_original,
         );
 
-        let (rich_message, multipart_parts) = self.resolve_rich_hls_videos(ctx, &mut doc).await;
+        let (rich_message, multipart_parts) =
+            self.resolve_rich_hls_videos(ctx, &mut doc, limits).await;
 
         let call_result = if multipart_parts.is_empty() {
             let mut payload = json!({
@@ -902,6 +1299,9 @@ impl TelegramSender {
             self.call_json_single_message(&client, cfg, "sendRichMessage", &payload)
                 .await
         } else {
+            let total_upload_bytes: u64 =
+                multipart_parts.iter().map(|p| p.bytes.len() as u64).sum();
+            let upload_timeout = adaptive_transfer_timeout(total_upload_bytes);
             let rich_json = serde_json::to_string(&rich_message)?;
             let mut form = Form::new()
                 .text("chat_id", dest.chat_id.trim().to_owned())
@@ -922,8 +1322,15 @@ impl TelegramSender {
             match build_err {
                 Some(err) => Err(err),
                 None => {
-                    self.call_multipart_single_message(&client, cfg, "sendRichMessage", form)
-                        .await
+                    self.call_multipart_single_message(
+                        &client,
+                        cfg,
+                        "sendRichMessage",
+                        form,
+                        upload_timeout,
+                        ctx.checkpoint_sink,
+                    )
+                    .await
                 }
             }
         };
@@ -947,7 +1354,7 @@ impl TelegramSender {
                     status_code: Some(200),
                     checkpoint: Some(cp),
                     diagnostic: Some(diag),
-                    updated_capabilities: None,
+                    updated_capabilities: lazy_caps_update,
                 })
             }
             Err(api_err) if api_err.ssrf_blocked.is_some() => Err(api_err.into_app_error()),
@@ -960,8 +1367,18 @@ impl TelegramSender {
                     .get("bot_first_name")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
+                let supports_local_large_files = lazy_caps_update
+                    .as_ref()
+                    .and_then(|v| v.get("supports_local_large_files"))
+                    .and_then(Value::as_bool)
+                    .or_else(|| {
+                        caps_val
+                            .get("supports_local_large_files")
+                            .and_then(Value::as_bool)
+                    });
                 let updated = TelegramCapabilities {
                     supports_rich_message: false,
+                    supports_local_large_files,
                     bot_api_version: Some("<10.2".to_owned()),
                     bot_username,
                     bot_first_name,
@@ -1189,6 +1606,18 @@ impl TelegramSender {
             });
         }
 
+        let needs_lazy_large_probe = media_items.iter().any(|m| {
+            m.length_bytes
+                .is_some_and(|len| len > MAX_MEDIA_BYTES as u64)
+        }) || media_items
+            .iter()
+            .filter_map(|m| m.length_bytes)
+            .sum::<u64>()
+            > MAX_MULTIPART_BATCH_BYTES as u64;
+        let (mut limits, mut lazy_caps_update) = self
+            .resolve_effective_transfer_limits(&client, cfg, ctx, needs_lazy_large_probe)
+            .await;
+
         let base_caption = format_media_mode_caption_with_display_options(
             ctx.feed,
             ctx.entry,
@@ -1198,6 +1627,7 @@ impl TelegramSender {
             ctx.route_options.show_read_original,
         );
 
+        let mut root_msg_id: Option<i64> = state.sent_message_ids.first().copied();
         let mut batch_warnings: Vec<String> = Vec::new();
         for (batch_idx, batch) in batches.iter().enumerate().skip(state.next_batch_offset) {
             let caption_for_batch = if batch_idx == 0 {
@@ -1215,6 +1645,9 @@ impl TelegramSender {
                     batch_idx,
                     batch,
                     caption_for_batch,
+                    &mut limits,
+                    &mut lazy_caps_update,
+                    &mut root_msg_id,
                 )
                 .await
             {
@@ -1247,6 +1680,9 @@ impl TelegramSender {
 
             batch_warnings.extend(warnings);
             state.sent_message_ids.extend(batch_ids);
+            if root_msg_id.is_none() {
+                root_msg_id = state.sent_message_ids.first().copied();
+            }
             state.next_batch_offset = batch_idx + 1;
 
             let cp = state.clone().into_checkpoint();
@@ -1274,7 +1710,7 @@ impl TelegramSender {
             status_code: Some(200),
             checkpoint: Some(final_cp),
             diagnostic: Some(diag),
-            updated_capabilities: None,
+            updated_capabilities: lazy_caps_update,
         })
     }
 
@@ -1288,6 +1724,9 @@ impl TelegramSender {
         batch_idx: usize,
         batch: &[MediaAttachment],
         base_caption: Option<&str>,
+        limits: &mut TelegramTransferLimits,
+        lazy_caps_update: &mut Option<Value>,
+        root_msg_id: &mut Option<i64>,
     ) -> Result<MediaBatchOutcome, TgCallError> {
         let mut eligible: Vec<&MediaAttachment> = Vec::with_capacity(batch.len());
         let mut degraded_urls: Vec<String> = Vec::new();
@@ -1297,11 +1736,12 @@ impl TelegramSender {
             let trimmed_url = item.url.trim();
             let valid_scheme =
                 trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://");
-            // Images up to 50 MiB are eligible for local fetch + in-memory JPEG transcode or
-            // lossless Document fallback; only attachments exceeding Telegram's 50 MiB ceiling are
-            // rejected up front.
-            let max_bytes = max_bytes_for_kind(item.kind);
-            let declared_over_cap = item.length_bytes.is_some_and(|len| len > max_bytes as u64);
+            // Standard api.telegram.org caps uploads at 50 MiB; self-hosted `--local` servers
+            // unlock up to 2000 MiB (static images up to 200 MiB are transcoded to <=10 MiB JPEG
+            // photos to preserve inline 9-grid albums, while larger/animated/long-strip assets
+            // stream directly as lossless Document attachments up to 2000 MiB).
+            let max_bytes = max_bytes_for_kind(item.kind, *limits);
+            let declared_over_cap = item.length_bytes.is_some_and(|len| len > max_bytes);
 
             if !valid_scheme {
                 degraded_urls.push(trimmed_url.to_owned());
@@ -1328,8 +1768,11 @@ impl TelegramSender {
                 ctx.route_options.show_read_original,
             );
             let id = self
-                .send_plain_text_fallback(client, cfg, dest, ctx, &text)
+                .send_plain_text_fallback_with_reply(client, cfg, dest, ctx, &text, *root_msg_id)
                 .await?;
+            if root_msg_id.is_none() {
+                *root_msg_id = Some(id);
+            }
             let warnings = format_degraded_batch_warnings(&degraded_urls, &degrade_notes);
             return Ok(MediaBatchOutcome::Sent {
                 message_ids: vec![id],
@@ -1338,14 +1781,17 @@ impl TelegramSender {
         }
 
         // Smart URL-first pass: skip immediately when any item cannot use URL mode, any image
-        // declares >5 MiB (Telegram's hard URL-photo limit), or any host recently failed
-        // Telegram's remote URL fetch (6h negative bypass cache).
+        // declares >5 MiB (Telegram's hard URL-photo limit), any non-image declares >20 MiB
+        // (Telegram's remote URL download limit), or any host recently failed Telegram's remote
+        // URL fetch (6h negative bypass cache).
         let can_use_url_pass = eligible.iter().all(|item| {
             can_try_direct_url_pass(item)
                 && !(item.kind == MediaAttachmentKind::Image
                     && item
                         .length_bytes
                         .is_some_and(|len| len > MAX_URL_PHOTO_BYTES as u64))
+                && !(item.kind != MediaAttachmentKind::Image
+                    && item.length_bytes.is_some_and(|len| len > 20 * 1024 * 1024))
                 && !self.is_host_url_bypassed(item.url.trim())
         });
 
@@ -1358,7 +1804,14 @@ impl TelegramSender {
             );
 
             match self
-                .send_eligible_by_url(client, cfg, dest, &eligible, initial_caption.as_deref())
+                .send_eligible_by_url(
+                    client,
+                    cfg,
+                    dest,
+                    &eligible,
+                    initial_caption.as_deref(),
+                    root_msg_id,
+                )
                 .await
             {
                 Ok(mut ids) => {
@@ -1366,8 +1819,18 @@ impl TelegramSender {
                         let overflow_text =
                             format_overflow_links(&overflow_urls, next_media_idx, self.locale);
                         let extra_id = self
-                            .send_plain_text_fallback(client, cfg, dest, ctx, &overflow_text)
+                            .send_plain_text_fallback_with_reply(
+                                client,
+                                cfg,
+                                dest,
+                                ctx,
+                                &overflow_text,
+                                *root_msg_id,
+                            )
                             .await?;
+                        if root_msg_id.is_none() {
+                            *root_msg_id = Some(extra_id);
+                        }
                         ids.push(extra_id);
                     }
                     let warnings = format_degraded_batch_warnings(&degraded_urls, &degrade_notes);
@@ -1397,17 +1860,26 @@ impl TelegramSender {
         let html_posters = Arc::new(collect_entry_video_posters(ctx.entry, &ctx.overrides));
         let use_proxy = ctx.channel.use_proxy;
         let task_id = ctx.task.id;
+        let checkpoint_sink = ctx.checkpoint_sink;
 
         // Fetch and prepare batch items with per-host serialization (1 active stream per origin
         // host) and up to 3-way cross-host concurrency, strictly preserving original attachment
-        // order and renewing the outbox lease as each item completes.
+        // order and renewing the outbox lease during streaming and as each item completes.
         let owned_eligible: Vec<MediaAttachment> = eligible.into_iter().cloned().collect();
-        let mut item_stream = stream::iter(owned_eligible)
+        let current_limits = *limits;
+        let mut item_stream = stream::iter(owned_eligible.clone())
             .map(|item| {
                 let posters = Arc::clone(&html_posters);
                 async move {
-                    self.fetch_and_prepare_media_item(&item, &posters, use_proxy, task_id)
-                        .await
+                    self.fetch_and_prepare_media_item(
+                        &item,
+                        &posters,
+                        use_proxy,
+                        task_id,
+                        current_limits,
+                        checkpoint_sink,
+                    )
+                    .await
                 }
             })
             .buffered(BATCH_MEDIA_FETCH_CONCURRENCY);
@@ -1417,6 +1889,65 @@ impl TelegramSender {
             item_outcomes.push(outcome);
             if let Some(sink) = ctx.checkpoint_sink {
                 let _ = sink.renew_lease().await;
+            }
+        }
+
+        // If a legacy custom `api_base_url` channel (`supports_local_large_files == None`) hit
+        // the `50 MiB` download cap on an item without declared `length_bytes`, run a one-shot
+        // lazy `--local` probe now and re-fetch ONLY the cap-blocked items at `2000 MiB`.
+        let hit_standard_size_cap = !limits.local_large_files
+            && lazy_caps_update.is_none()
+            && is_custom_api_base_url(cfg)
+            && ctx
+                .channel
+                .capabilities_value()
+                .get("supports_local_large_files")
+                .is_none()
+            && item_outcomes.iter().any(|out| {
+                matches!(
+                    out,
+                    ItemFetchOutcome::Failed {
+                        kind: MediaFetchFailureKind::Permanent,
+                        reason,
+                        ..
+                    } if is_size_cap_error_reason(reason)
+                )
+            });
+
+        if hit_standard_size_cap {
+            let (probed_limits, probed_caps) = self
+                .resolve_effective_transfer_limits(client, cfg, ctx, true)
+                .await;
+            if probed_caps.is_some() {
+                *lazy_caps_update = probed_caps;
+            }
+            if probed_limits.local_large_files {
+                *limits = probed_limits;
+                for (item, outcome) in owned_eligible.iter().zip(item_outcomes.iter_mut()) {
+                    let should_refetch = matches!(
+                        outcome,
+                        ItemFetchOutcome::Failed {
+                            kind: MediaFetchFailureKind::Permanent,
+                            reason,
+                            ..
+                        } if is_size_cap_error_reason(reason)
+                    );
+                    if should_refetch {
+                        *outcome = self
+                            .fetch_and_prepare_media_item(
+                                item,
+                                html_posters.as_ref(),
+                                use_proxy,
+                                task_id,
+                                *limits,
+                                checkpoint_sink,
+                            )
+                            .await;
+                        if let Some(sink) = ctx.checkpoint_sink {
+                            let _ = sink.renew_lease().await;
+                        }
+                    }
+                }
             }
         }
 
@@ -1528,8 +2059,11 @@ impl TelegramSender {
                 ctx.route_options.show_read_original,
             );
             let id = self
-                .send_plain_text_fallback(client, cfg, dest, ctx, &text)
+                .send_plain_text_fallback_with_reply(client, cfg, dest, ctx, &text, *root_msg_id)
                 .await?;
+            if root_msg_id.is_none() {
+                *root_msg_id = Some(id);
+            }
             return Ok(MediaBatchOutcome::Sent {
                 message_ids: vec![id],
                 warnings,
@@ -1539,6 +2073,30 @@ impl TelegramSender {
         let (multipart_caption, multipart_overflow, next_media_idx) =
             append_degraded_links_to_caption(base_caption, &degraded_urls, ctx.entry, self.locale);
 
+        // If a legacy custom `api_base_url` channel has > 45 MiB combined uploaded items, check
+        // lazily whether `--local` (`1950 MiB` batch cap) avoids unnecessary sub-batch splitting.
+        let combined_upload_bytes: u64 = uploaded.iter().map(|i| i.total_upload_bytes()).sum();
+        if !limits.local_large_files
+            && combined_upload_bytes > limits.max_multipart_batch_bytes
+            && lazy_caps_update.is_none()
+            && is_custom_api_base_url(cfg)
+            && ctx
+                .channel
+                .capabilities_value()
+                .get("supports_local_large_files")
+                .is_none()
+        {
+            let (probed_limits, probed_caps) = self
+                .resolve_effective_transfer_limits(client, cfg, ctx, true)
+                .await;
+            if probed_caps.is_some() {
+                *lazy_caps_update = probed_caps;
+            }
+            if probed_limits.local_large_files {
+                *limits = probed_limits;
+            }
+        }
+
         let mut ids = self
             .send_uploaded_multipart(
                 client,
@@ -1547,6 +2105,8 @@ impl TelegramSender {
                 ctx.checkpoint_sink,
                 &uploaded,
                 multipart_caption.as_deref(),
+                *limits,
+                root_msg_id,
             )
             .await?;
 
@@ -1554,8 +2114,18 @@ impl TelegramSender {
             let overflow_text =
                 format_overflow_links(&multipart_overflow, next_media_idx, self.locale);
             let extra_id = self
-                .send_plain_text_fallback(client, cfg, dest, ctx, &overflow_text)
+                .send_plain_text_fallback_with_reply(
+                    client,
+                    cfg,
+                    dest,
+                    ctx,
+                    &overflow_text,
+                    *root_msg_id,
+                )
                 .await?;
+            if root_msg_id.is_none() {
+                *root_msg_id = Some(extra_id);
+            }
             ids.push(extra_id);
         }
 
@@ -1571,6 +2141,8 @@ impl TelegramSender {
         html_posters: &HashMap<String, String>,
         use_proxy: bool,
         task_id: i64,
+        limits: TelegramTransferLimits,
+        checkpoint_sink: Option<&dyn crate::channels::CheckpointSink>,
     ) -> ItemFetchOutcome {
         let item_url = item.url.trim();
         let poster_url = item
@@ -1597,16 +2169,28 @@ impl TelegramSender {
 
         if is_hls_media(item.mime_type.as_deref(), item_url) {
             let outcome = self
-                .fetch_and_prepare_hls_item(item_url, poster_url, use_proxy, task_id)
+                .fetch_and_prepare_hls_item(item_url, poster_url, use_proxy, task_id, limits)
                 .await;
             drop(permit);
             drop(host_permit);
             return outcome;
         }
 
-        let fetch_cap = max_bytes_for_kind(item.kind);
+        let fetch_cap = max_bytes_for_kind(item.kind, limits);
+        let download_timeout = adaptive_transfer_timeout(
+            item.length_bytes
+                .filter(|&n| n > 0 && n <= fetch_cap)
+                .unwrap_or(fetch_cap),
+        );
         let fetched = match self
-            .fetch_media_with_single_retry(item_url, fetch_cap, use_proxy, task_id)
+            .fetch_media_with_single_retry(
+                item_url,
+                fetch_cap,
+                use_proxy,
+                download_timeout,
+                checkpoint_sink,
+                task_id,
+            )
             .await
         {
             Ok(f) => f,
@@ -1623,7 +2207,7 @@ impl TelegramSender {
             }
         };
 
-        if fetched.bytes.is_empty() || fetched.bytes.len() > fetch_cap {
+        if fetched.payload.is_empty() || fetched.payload.len() > fetch_cap {
             drop(permit);
             drop(host_permit);
             return ItemFetchOutcome::Failed {
@@ -1632,23 +2216,24 @@ impl TelegramSender {
                 retry_after_secs: None,
                 reason: format!(
                     "media payload size ({} bytes) out of bounds (1..={fetch_cap})",
-                    fetched.bytes.len()
+                    fetched.payload.len()
                 ),
             };
         }
 
         // Extensionless URL returning an `#EXTM3U` HLS playlist: remux instead of uploading
         // raw M3U8 text as a bogus `.mp4`.
-        if looks_like_m3u8_bytes(&fetched.bytes) {
+        if looks_like_m3u8_bytes(fetched.payload.head_bytes()) {
+            drop(fetched);
             let outcome = self
-                .fetch_and_prepare_hls_item(item_url, poster_url, use_proxy, task_id)
+                .fetch_and_prepare_hls_item(item_url, poster_url, use_proxy, task_id, limits)
                 .await;
             drop(permit);
             drop(host_permit);
             return outcome;
         }
 
-        let mut prepared = normalize_and_inspect_media(item, fetched);
+        let mut prepared = normalize_and_inspect_media_payload(item, fetched).await;
         if prepared.kind == MediaAttachmentKind::Video && poster_url.is_some() {
             prepared.cover = self.fetch_optional_cover(poster_url, use_proxy).await;
         }
@@ -1658,15 +2243,16 @@ impl TelegramSender {
         drop(host_permit);
 
         if prepared.kind == MediaAttachmentKind::Image {
-            match prepare_telegram_image_for_upload(
-                prepared.bytes,
+            match prepare_telegram_image_payload_for_upload(
+                prepared.payload,
                 prepared.mime_type,
                 prepared.filename,
+                limits.max_image_transcode_source_bytes,
             )
             .await
             {
-                ImageUploadDisposition::Photo {
-                    bytes,
+                ImagePayloadDisposition::Photo {
+                    payload,
                     mime_type,
                     filename,
                     transcoded,
@@ -1675,18 +2261,18 @@ impl TelegramSender {
                         tracing::info!(
                             task_id,
                             url = item_url,
-                            out_bytes = bytes.len(),
+                            out_bytes = payload.len(),
                             "transcoded oversized image to Telegram-compatible JPEG photo"
                         );
                     }
                     prepared.kind = MediaAttachmentKind::Image;
-                    prepared.bytes = bytes;
+                    prepared.payload = payload;
                     prepared.mime_type = mime_type;
                     prepared.filename = filename;
                     return ItemFetchOutcome::Ready(prepared);
                 }
-                ImageUploadDisposition::Document {
-                    bytes,
+                ImagePayloadDisposition::Document {
+                    payload,
                     mime_type,
                     filename,
                     reason,
@@ -1694,17 +2280,17 @@ impl TelegramSender {
                     tracing::info!(
                         task_id,
                         url = item_url,
-                        bytes = bytes.len(),
+                        bytes = payload.len(),
                         reason = %reason,
                         "promoting Telegram image attachment to lossless document"
                     );
                     prepared.kind = MediaAttachmentKind::Document;
-                    prepared.bytes = bytes;
+                    prepared.payload = payload;
                     prepared.mime_type = mime_type;
                     prepared.filename = filename;
                     return ItemFetchOutcome::Ready(prepared);
                 }
-                ImageUploadDisposition::DegradeToLink { reason } => {
+                ImagePayloadDisposition::DegradeToLink { reason } => {
                     return ItemFetchOutcome::Failed {
                         url: item_url.to_owned(),
                         kind: MediaFetchFailureKind::Permanent,
@@ -1715,8 +2301,8 @@ impl TelegramSender {
             }
         }
 
-        let final_cap = max_bytes_for_kind(prepared.kind);
-        if prepared.bytes.len() <= final_cap {
+        let final_cap = max_bytes_for_kind(prepared.kind, limits);
+        if prepared.payload.len() <= final_cap {
             ItemFetchOutcome::Ready(prepared)
         } else {
             ItemFetchOutcome::Failed {
@@ -1725,7 +2311,7 @@ impl TelegramSender {
                 retry_after_secs: None,
                 reason: format!(
                     "media payload ({} bytes) exceeded {} byte cap",
-                    prepared.bytes.len(),
+                    prepared.payload.len(),
                     final_cap
                 ),
             }
@@ -1735,13 +2321,15 @@ impl TelegramSender {
     async fn fetch_media_with_single_retry(
         &self,
         url: &str,
-        max_bytes: usize,
+        max_bytes: u64,
         use_proxy: bool,
+        timeout: Duration,
+        checkpoint_sink: Option<&dyn crate::channels::CheckpointSink>,
         task_id: i64,
-    ) -> AppResult<FetchedMedia> {
+    ) -> AppResult<FetchedMediaPayload> {
         match self
             .media_fetcher
-            .fetch_media(url, max_bytes, use_proxy)
+            .fetch_media_spooled(url, max_bytes, use_proxy, timeout, checkpoint_sink)
             .await
         {
             Ok(media) => Ok(media),
@@ -1764,7 +2352,7 @@ impl TelegramSender {
                     tokio::time::sleep(wait).await;
                 }
                 self.media_fetcher
-                    .fetch_media(url, max_bytes, use_proxy)
+                    .fetch_media_spooled(url, max_bytes, use_proxy, timeout, checkpoint_sink)
                     .await
             }
         }
@@ -1776,14 +2364,12 @@ impl TelegramSender {
         poster_url: Option<&str>,
         use_proxy: bool,
         task_id: i64,
+        limits: TelegramTransferLimits,
     ) -> ItemFetchOutcome {
-        let first_attempt = fetch_and_remux_hls_to_mp4(
-            self.media_fetcher.as_ref(),
-            item_url,
-            MAX_MEDIA_BYTES,
-            use_proxy,
-        )
-        .await;
+        let hls_cap = limits.max_hls_remux_bytes;
+        let first_attempt =
+            fetch_and_remux_hls_to_mp4(self.media_fetcher.as_ref(), item_url, hls_cap, use_proxy)
+                .await;
 
         let remux_res = match first_attempt {
             Ok(remuxed) => Ok(remuxed),
@@ -1806,7 +2392,7 @@ impl TelegramSender {
                     fetch_and_remux_hls_to_mp4(
                         self.media_fetcher.as_ref(),
                         item_url,
-                        MAX_MEDIA_BYTES,
+                        hls_cap,
                         use_proxy,
                     )
                     .await
@@ -1817,7 +2403,7 @@ impl TelegramSender {
         };
 
         match remux_res {
-            Ok(remuxed) if remuxed.mp4_bytes.len() <= MAX_MEDIA_BYTES => {
+            Ok(remuxed) if remuxed.mp4_bytes.len() <= hls_cap => {
                 let cover = self.fetch_optional_cover(poster_url, use_proxy).await;
                 let filename = Url::parse(item_url)
                     .ok()
@@ -1827,7 +2413,7 @@ impl TelegramSender {
                     .unwrap_or_else(|| "video.mp4".to_owned());
                 ItemFetchOutcome::Ready(PreparedUploadItem {
                     kind: MediaAttachmentKind::Video,
-                    bytes: remuxed.mp4_bytes,
+                    payload: MediaPayload::Memory(remuxed.mp4_bytes),
                     mime_type: "video/mp4".to_owned(),
                     filename,
                     video_meta: remuxed.video_meta,
@@ -1836,14 +2422,15 @@ impl TelegramSender {
             }
             Ok(remuxed) => {
                 let reason = format!(
-                    "remuxed MP4 ({} bytes) exceeded 50 MiB cap",
-                    remuxed.mp4_bytes.len()
+                    "remuxed MP4 ({} bytes) exceeded {} MiB cap",
+                    remuxed.mp4_bytes.len(),
+                    hls_cap / (1024 * 1024)
                 );
                 if let Some(cover) = self.fetch_optional_cover(poster_url, use_proxy).await {
                     ItemFetchOutcome::ReadyWithDegradedLink {
                         prepared: PreparedUploadItem {
                             kind: MediaAttachmentKind::Image,
-                            bytes: cover.bytes,
+                            payload: MediaPayload::Memory(cover.bytes),
                             mime_type: cover.mime_type,
                             filename: cover.filename,
                             video_meta: VideoMetadata::default(),
@@ -1882,7 +2469,7 @@ impl TelegramSender {
                     ItemFetchOutcome::ReadyWithDegradedLink {
                         prepared: PreparedUploadItem {
                             kind: MediaAttachmentKind::Image,
-                            bytes: cover.bytes,
+                            payload: MediaPayload::Memory(cover.bytes),
                             mime_type: cover.mime_type,
                             filename: cover.filename,
                             video_meta: VideoMetadata::default(),
@@ -1910,12 +2497,14 @@ impl TelegramSender {
         dest: &TelegramDestinationConfig,
         items: &[&MediaAttachment],
         caption: Option<&str>,
+        root_msg_id: &mut Option<i64>,
     ) -> Result<Vec<i64>, TgCallError> {
         let mut all_ids = Vec::with_capacity(items.len());
         let sub_groups = partition_compatible_media(items);
 
         for (group_idx, group) in sub_groups.into_iter().enumerate() {
             let group_caption = if group_idx == 0 { caption } else { None };
+            let reply_to = *root_msg_id;
             if group.len() == 1 {
                 let item = group[0];
                 let (method, field_name) = single_media_method_and_field(item.kind);
@@ -1929,6 +2518,9 @@ impl TelegramSender {
                 if let Some(thread_id) = dest.message_thread_id {
                     payload["message_thread_id"] = json!(thread_id);
                 }
+                if let Some(reply_id) = reply_to {
+                    payload["reply_parameters"] = reply_parameters_json(reply_id);
+                }
                 if let Some(cap) = group_caption.filter(|s| !s.is_empty()) {
                     payload["caption"] = json!(cap);
                     payload["parse_mode"] = json!("HTML");
@@ -1936,6 +2528,9 @@ impl TelegramSender {
                 let id = self
                     .call_json_single_message(client, cfg, method, &payload)
                     .await?;
+                if root_msg_id.is_none() {
+                    *root_msg_id = Some(id);
+                }
                 all_ids.push(id);
             } else {
                 let mut media_arr = Vec::with_capacity(group.len());
@@ -1963,7 +2558,13 @@ impl TelegramSender {
                 if let Some(thread_id) = dest.message_thread_id {
                     payload["message_thread_id"] = json!(thread_id);
                 }
+                if let Some(reply_id) = reply_to {
+                    payload["reply_parameters"] = reply_parameters_json(reply_id);
+                }
                 let ids = self.call_json_media_group(client, cfg, &payload).await?;
+                if root_msg_id.is_none() {
+                    *root_msg_id = ids.first().copied();
+                }
                 all_ids.extend(ids);
             }
         }
@@ -1971,6 +2572,7 @@ impl TelegramSender {
         Ok(all_ids)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_uploaded_multipart(
         &self,
         client: &reqwest::Client,
@@ -1979,21 +2581,33 @@ impl TelegramSender {
         checkpoint_sink: Option<&dyn crate::channels::CheckpointSink>,
         uploaded: &[PreparedUploadItem],
         caption: Option<&str>,
+        limits: TelegramTransferLimits,
+        root_msg_id: &mut Option<i64>,
     ) -> Result<Vec<i64>, TgCallError> {
         let mut all_ids = Vec::with_capacity(uploaded.len());
-        let sub_groups = partition_compatible_uploaded(uploaded);
+        let sub_groups = partition_compatible_uploaded(uploaded, limits.max_multipart_batch_bytes);
 
         for (group_idx, group) in sub_groups.into_iter().enumerate() {
             if let Some(sink) = checkpoint_sink {
                 let _ = sink.renew_lease().await;
             }
             let group_caption = if group_idx == 0 { caption } else { None };
+            let reply_to = *root_msg_id;
+            let group_bytes: u64 = group.iter().map(|i| i.total_upload_bytes()).sum();
+            let upload_timeout = adaptive_transfer_timeout(group_bytes);
+
             if group.len() == 1 {
                 let item = group[0];
                 let (method, field_name) = single_media_method_and_field(item.kind);
                 let mut form = Form::new().text("chat_id", dest.chat_id.trim().to_owned());
                 if let Some(thread_id) = dest.message_thread_id {
                     form = form.text("message_thread_id", thread_id.to_string());
+                }
+                if let Some(reply_id) = reply_to {
+                    form = form.text(
+                        "reply_parameters",
+                        reply_parameters_json(reply_id).to_string(),
+                    );
                 }
                 if let Some(cap) = group_caption.filter(|s| !s.is_empty()) {
                     form = form
@@ -2022,17 +2636,33 @@ impl TelegramSender {
                             .part("cover0", cover_part);
                     }
                 }
-                let part = build_prepared_multipart_part(item)?;
+                let part = build_prepared_multipart_part(item).await?;
                 form = form.part(field_name, part);
 
                 let id = self
-                    .call_multipart_single_message(client, cfg, method, form)
+                    .call_multipart_single_message(
+                        client,
+                        cfg,
+                        method,
+                        form,
+                        upload_timeout,
+                        checkpoint_sink,
+                    )
                     .await?;
+                if root_msg_id.is_none() {
+                    *root_msg_id = Some(id);
+                }
                 all_ids.push(id);
             } else {
                 let mut form = Form::new().text("chat_id", dest.chat_id.trim().to_owned());
                 if let Some(thread_id) = dest.message_thread_id {
                     form = form.text("message_thread_id", thread_id.to_string());
+                }
+                if let Some(reply_id) = reply_to {
+                    form = form.text(
+                        "reply_parameters",
+                        reply_parameters_json(reply_id).to_string(),
+                    );
                 }
 
                 let mut media_arr = Vec::with_capacity(group.len());
@@ -2072,7 +2702,7 @@ impl TelegramSender {
                     }
                     media_arr.push(media_obj);
 
-                    let part = build_prepared_multipart_part(item)?;
+                    let part = build_prepared_multipart_part(item).await?;
                     form = form.part(attach_name, part);
                 }
 
@@ -2085,7 +2715,12 @@ impl TelegramSender {
                 })?;
                 form = form.text("media", media_json);
 
-                let ids = self.call_multipart_media_group(client, cfg, form).await?;
+                let ids = self
+                    .call_multipart_media_group(client, cfg, form, upload_timeout, checkpoint_sink)
+                    .await?;
+                if root_msg_id.is_none() {
+                    *root_msg_id = ids.first().copied();
+                }
                 all_ids.extend(ids);
             }
         }
@@ -2100,6 +2735,19 @@ impl TelegramSender {
         dest: &TelegramDestinationConfig,
         ctx: &DeliveryContext<'_>,
         text: &str,
+    ) -> Result<i64, TgCallError> {
+        self.send_plain_text_fallback_with_reply(client, cfg, dest, ctx, text, None)
+            .await
+    }
+
+    async fn send_plain_text_fallback_with_reply(
+        &self,
+        client: &reqwest::Client,
+        cfg: &TelegramChannelConfig,
+        dest: &TelegramDestinationConfig,
+        ctx: &DeliveryContext<'_>,
+        text: &str,
+        reply_to_message_id: Option<i64>,
     ) -> Result<i64, TgCallError> {
         let mut link_preview_options = json!({
             "is_disabled": !ctx.route_options.link_preview,
@@ -2122,6 +2770,9 @@ impl TelegramSender {
         });
         if let Some(thread_id) = dest.message_thread_id {
             payload["message_thread_id"] = json!(thread_id);
+        }
+        if let Some(reply_id) = reply_to_message_id {
+            payload["reply_parameters"] = reply_parameters_json(reply_id);
         }
 
         self.call_json_single_message(client, cfg, "sendMessage", &payload)
@@ -2167,15 +2818,20 @@ impl TelegramSender {
         cfg: &TelegramChannelConfig,
         method: &str,
         form: Form,
+        timeout: Duration,
+        checkpoint_sink: Option<&dyn crate::channels::CheckpointSink>,
     ) -> Result<i64, TgCallError> {
         let url = api_method_url(cfg, method);
-        let resp = client
-            .post(&url)
-            .timeout(MULTIPART_UPLOAD_TIMEOUT)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(TgCallError::from_reqwest)?;
+        let resp = run_with_lease_heartbeat(checkpoint_sink, async {
+            client
+                .post(&url)
+                .timeout(timeout)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(TgCallError::from_reqwest)
+        })
+        .await?;
         parse_single_message_response(method, resp).await
     }
 
@@ -2184,15 +2840,20 @@ impl TelegramSender {
         client: &reqwest::Client,
         cfg: &TelegramChannelConfig,
         form: Form,
+        timeout: Duration,
+        checkpoint_sink: Option<&dyn crate::channels::CheckpointSink>,
     ) -> Result<Vec<i64>, TgCallError> {
         let url = api_method_url(cfg, "sendMediaGroup");
-        let resp = client
-            .post(&url)
-            .timeout(MULTIPART_UPLOAD_TIMEOUT)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(TgCallError::from_reqwest)?;
+        let resp = run_with_lease_heartbeat(checkpoint_sink, async {
+            client
+                .post(&url)
+                .timeout(timeout)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(TgCallError::from_reqwest)
+        })
+        .await?;
         parse_media_group_response(resp).await
     }
 
@@ -2241,6 +2902,7 @@ impl TelegramSender {
         &self,
         ctx: &DeliveryContext<'_>,
         doc: &mut Document,
+        limits: TelegramTransferLimits,
     ) -> (InputRichMessage, Vec<RichMultipartPart>) {
         let hls_urls: Vec<String> = {
             let mut seen = Vec::new();
@@ -2265,6 +2927,7 @@ impl TelegramSender {
         let mut rewritten_video_ids: HashMap<String, String> = HashMap::new();
         let mut failed_urls: HashMap<String, Option<String>> = HashMap::new();
 
+        let hls_cap = limits.max_hls_remux_bytes;
         for (idx, url) in hls_urls.iter().enumerate() {
             let _permit = self
                 .upload_semaphore
@@ -2276,12 +2939,12 @@ impl TelegramSender {
             match fetch_and_remux_hls_to_mp4(
                 self.media_fetcher.as_ref(),
                 url,
-                MAX_MEDIA_BYTES,
+                hls_cap,
                 ctx.channel.use_proxy,
             )
             .await
             {
-                Ok(remuxed) if remuxed.mp4_bytes.len() <= MAX_MEDIA_BYTES => {
+                Ok(remuxed) if remuxed.mp4_bytes.len() <= hls_cap => {
                     let vid_id = format!("hls_vid_{idx}");
                     let mut cover_ref = None;
                     if let Some(cover) = self
@@ -2975,11 +3638,13 @@ fn strip_trailing_sentence_period(s: &str) -> String {
         .to_owned()
 }
 
-fn max_bytes_for_kind(_kind: MediaAttachmentKind) -> usize {
-    // Allow images up to 50 MiB so >10 MiB artwork (e.g. Pixiv img-original PNGs) can be
-    // downscaled/transcoded to <=10 MiB JPEG photos or promoted to lossless documents instead of
-    // aborting at 10 MiB.
-    MAX_MEDIA_BYTES
+fn max_bytes_for_kind(_kind: MediaAttachmentKind, limits: TelegramTransferLimits) -> u64 {
+    // On standard `api.telegram.org`, all media types share the `50 MiB` ceiling (with static
+    // images `> 10 MiB` downscaled/transcoded to `<= 10 MiB` JPEG photos). On self-hosted
+    // `telegram-bot-api --local`, uploads scale up to `2000 MiB` (with static images up to
+    // `200 MiB` transcoded to inline `<= 10 MiB` JPEG photos and larger/animated/long-strip
+    // assets promoted to streaming lossless `Document` uploads).
+    limits.max_media_bytes
 }
 
 fn single_media_method_and_field(kind: MediaAttachmentKind) -> (&'static str, &'static str) {
@@ -3048,11 +3713,19 @@ struct RichMultipartPart {
 #[derive(Debug, Clone)]
 struct PreparedUploadItem {
     kind: MediaAttachmentKind,
-    bytes: Bytes,
+    payload: MediaPayload,
     mime_type: String,
     filename: String,
     video_meta: VideoMetadata,
     cover: Option<PreparedCover>,
+}
+
+impl PreparedUploadItem {
+    fn total_upload_bytes(&self) -> u64 {
+        self.payload
+            .len()
+            .saturating_add(self.cover.as_ref().map_or(0, |c| c.bytes.len() as u64))
+    }
 }
 
 fn can_try_direct_url_pass(item: &MediaAttachment) -> bool {
@@ -3101,11 +3774,11 @@ fn is_explicit_document_attachment(item: &MediaAttachment) -> bool {
     .any(|ext| path.ends_with(ext))
 }
 
-fn normalize_and_inspect_media(
+async fn normalize_and_inspect_media_payload(
     item: &MediaAttachment,
-    fetched: FetchedMedia,
+    fetched: FetchedMediaPayload,
 ) -> PreparedUploadItem {
-    let sniffed = sniff_media_bytes(&fetched.bytes);
+    let sniffed = sniff_media_bytes(fetched.payload.head_bytes());
 
     let kind = match (item.kind, sniffed) {
         (MediaAttachmentKind::Document, Some((detected_kind, _, _))) => detected_kind,
@@ -3184,18 +3857,30 @@ fn normalize_and_inspect_media(
     };
 
     let video_meta = if kind == MediaAttachmentKind::Video {
-        parse_mp4_metadata(&fetched.bytes)
+        parse_mp4_metadata_for_payload(&fetched.payload).await
     } else {
         VideoMetadata::default()
     };
 
     PreparedUploadItem {
         kind,
-        bytes: fetched.bytes,
+        payload: fetched.payload,
         mime_type,
         filename,
         video_meta,
         cover: None,
+    }
+}
+
+async fn parse_mp4_metadata_for_payload(payload: &MediaPayload) -> VideoMetadata {
+    match payload {
+        MediaPayload::Memory(bytes) => parse_mp4_metadata(bytes),
+        MediaPayload::Spooled { file, .. } => {
+            match read_mp4_moov_payload_from_file(file.path()).await {
+                Some(moov_payload) => parse_mp4_moov_payload(&moov_payload),
+                None => VideoMetadata::default(),
+            }
+        }
     }
 }
 
@@ -3275,10 +3960,16 @@ pub fn sniff_media_bytes(
 /// Lightweight, zero-dependency ISO-BMFF (`MP4` / `MOV` / `M4V`) parser that extracts
 /// display `width`, `height`, and `duration_secs` from `moov -> mvhd / tkhd / stsd`.
 pub fn parse_mp4_metadata(bytes: &[u8]) -> VideoMetadata {
-    let mut meta = VideoMetadata::default();
     let Some(moov_payload) = find_mp4_box_payload(bytes, b"moov") else {
-        return meta;
+        return VideoMetadata::default();
     };
+    parse_mp4_moov_payload(moov_payload)
+}
+
+/// Extract display `width`, `height`, and `duration_secs` directly from the raw payload bytes of
+/// an ISO-BMFF `moov` box (shared by in-memory buffers and seek-based disk-spooled MP4 files).
+pub fn parse_mp4_moov_payload(moov_payload: &[u8]) -> VideoMetadata {
+    let mut meta = VideoMetadata::default();
 
     if let Some(mvhd) = find_mp4_box_payload(moov_payload, b"mvhd") {
         meta.duration_secs = parse_mvhd_or_mdhd_duration(mvhd);
@@ -3494,19 +4185,17 @@ fn parse_stsd_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
 
 fn partition_compatible_uploaded<'a>(
     items: &'a [PreparedUploadItem],
+    max_batch_bytes: u64,
 ) -> Vec<Vec<&'a PreparedUploadItem>> {
     let mut groups: Vec<Vec<&'a PreparedUploadItem>> = Vec::new();
-    let mut group_bytes: Vec<usize> = Vec::new();
+    let mut group_bytes: Vec<u64> = Vec::new();
     for item in items {
         let b = bucket_for(item.kind);
-        let item_size = item
-            .bytes
-            .len()
-            .saturating_add(item.cover.as_ref().map_or(0, |c| c.bytes.len()));
+        let item_size = item.total_upload_bytes();
         if let (Some(last), Some(last_bytes)) = (groups.last_mut(), group_bytes.last_mut())
             && bucket_for(last[0].kind) == b
             && last.len() < MEDIA_GROUP_BATCH_SIZE
-            && last_bytes.saturating_add(item_size) <= MAX_MULTIPART_BATCH_BYTES
+            && last_bytes.saturating_add(item_size) <= max_batch_bytes
         {
             last.push(item);
             *last_bytes = last_bytes.saturating_add(item_size);
@@ -3754,30 +4443,102 @@ fn downgrade_failed_hls_blocks(
     }
 }
 
-fn build_prepared_multipart_part(item: &PreparedUploadItem) -> Result<Part, TgCallError> {
-    let len = item.bytes.len() as u64;
-    let part = Part::stream_with_length(reqwest::Body::from(item.bytes.clone()), len)
-        .file_name(item.filename.clone());
-
+async fn build_prepared_multipart_part(item: &PreparedUploadItem) -> Result<Part, TgCallError> {
     let default_mime = match item.kind {
         MediaAttachmentKind::Image => "image/jpeg",
         MediaAttachmentKind::Video => "video/mp4",
         MediaAttachmentKind::Audio => "audio/mpeg",
         MediaAttachmentKind::Document => "application/octet-stream",
     };
-    part.mime_str(&item.mime_type)
-        .or_else(|_| {
-            Part::stream_with_length(reqwest::Body::from(item.bytes.clone()), len)
-                .file_name(item.filename.clone())
-                .mime_str(default_mime)
-        })
-        .map_err(|err| TgCallError {
-            status_code: None,
-            description: format!("invalid multipart MIME type: {err}"),
-            retry_after_secs: None,
-            network_error: false,
-            ssrf_blocked: None,
-        })
+
+    match item
+        .payload
+        .to_multipart_part(&item.filename, &item.mime_type)
+        .await
+    {
+        Ok(part) => Ok(part),
+        Err(_) => item
+            .payload
+            .to_multipart_part(&item.filename, default_mime)
+            .await
+            .map_err(|err| TgCallError {
+                status_code: None,
+                description: format!("failed to build multipart upload part: {err}"),
+                retry_after_secs: None,
+                network_error: false,
+                ssrf_blocked: None,
+            }),
+    }
+}
+
+fn reply_parameters_json(root_message_id: i64) -> Value {
+    json!({
+        "message_id": root_message_id,
+        "allow_sending_without_reply": true,
+    })
+}
+
+fn is_custom_api_base_url(cfg: &TelegramChannelConfig) -> bool {
+    let Some(raw) = cfg
+        .api_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let normalized = raw.trim_end_matches('/').to_ascii_lowercase();
+    normalized != DEFAULT_TELEGRAM_API_BASE_URL
+}
+
+fn classify_local_mode_probe_response(err_code: i32, desc: &str) -> bool {
+    let lower = desc.to_ascii_lowercase();
+    err_code == 400
+        && lower.contains("chat not found")
+        && !lower.contains("inputfile")
+        && !lower.contains("no photo")
+}
+
+fn is_size_cap_error_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("exceeds maximum allowed size")
+        || lower.contains("exceeded maximum allowed size")
+        || lower.contains("exceeded cap")
+        || lower.contains("exceeds cap")
+        || lower.contains("out of bounds")
+        || lower.contains("byte cap")
+}
+
+fn adaptive_transfer_timeout(expected_bytes: u64) -> Duration {
+    // Allow at least 180s and scale conservatively at 512 KiB/s up to 3600s (1 hour) so
+    // multi-hundred-MiB / 2000 MiB transfers on `--local` Bot API never abort prematurely while
+    // active bytes are still flowing (`30s` per-chunk idle timeout still catches stalls fast).
+    let scaled_secs = expected_bytes / (512 * 1024);
+    Duration::from_secs(scaled_secs).clamp(MULTIPART_UPLOAD_TIMEOUT, MAX_ADAPTIVE_TRANSFER_TIMEOUT)
+}
+
+async fn run_with_lease_heartbeat<F, T>(
+    checkpoint_sink: Option<&dyn crate::channels::CheckpointSink>,
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(sink) = checkpoint_sink else {
+        return fut.await;
+    };
+    tokio::pin!(fut);
+    let mut ticker = tokio::time::interval(Duration::from_secs(30));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            res = &mut fut => return res,
+            _ = ticker.tick() => {
+                let _ = sink.renew_lease().await;
+            }
+        }
+    }
 }
 
 fn format_media_hyperlink(url: &str, index_one_based: usize, locale: AppLocale) -> String {
@@ -5051,7 +5812,7 @@ mod v034_media_tests {
         let items: Vec<PreparedUploadItem> = (0..8)
             .map(|idx| PreparedUploadItem {
                 kind: MediaAttachmentKind::Image,
-                bytes: eight_mib.clone(),
+                payload: MediaPayload::Memory(eight_mib.clone()),
                 mime_type: "image/jpeg".to_owned(),
                 filename: format!("img_{idx}.jpg"),
                 video_meta: VideoMetadata::default(),
@@ -5059,18 +5820,27 @@ mod v034_media_tests {
             })
             .collect();
 
-        let groups = partition_compatible_uploaded(&items);
+        let groups = partition_compatible_uploaded(&items, MAX_MULTIPART_BATCH_BYTES as u64);
         assert_eq!(
             groups.len(),
             2,
-            "64 MiB across 8 photos must split into 2 groups"
+            "64 MiB across 8 photos must split into 2 groups on standard 50 MiB API"
         );
         assert_eq!(groups[0].len(), 5);
         assert_eq!(groups[1].len(), 3);
         for g in &groups {
-            let total: usize = g.iter().map(|i| i.bytes.len()).sum();
-            assert!(total <= MAX_MULTIPART_BATCH_BYTES);
+            let total: u64 = g.iter().map(|i| i.payload.len()).sum();
+            assert!(total <= MAX_MULTIPART_BATCH_BYTES as u64);
         }
+
+        // Under `--local` (1950 MiB multipart cap), all 8 photos fit into a single album call.
+        let local_groups = partition_compatible_uploaded(&items, MAX_LOCAL_MULTIPART_BATCH_BYTES);
+        assert_eq!(
+            local_groups.len(),
+            1,
+            "64 MiB across 8 photos must remain 1 album on --local 2000 MiB Bot API"
+        );
+        assert_eq!(local_groups[0].len(), 8);
     }
 
     #[tokio::test]
@@ -5102,7 +5872,17 @@ mod v034_media_tests {
             .map(|item| {
                 let p = Arc::clone(&posters);
                 let s = sender.clone();
-                async move { s.fetch_and_prepare_media_item(&item, &p, false, 1).await }
+                async move {
+                    s.fetch_and_prepare_media_item(
+                        &item,
+                        &p,
+                        false,
+                        1,
+                        TelegramTransferLimits::standard(),
+                        None,
+                    )
+                    .await
+                }
             })
             .buffered(BATCH_MEDIA_FETCH_CONCURRENCY)
             .collect()
@@ -5110,14 +5890,14 @@ mod v034_media_tests {
         let elapsed = started.elapsed();
 
         let mut ready_count = 0usize;
-        let mut total_bytes = 0usize;
+        let mut total_bytes = 0u64;
         for (idx, out) in outcomes.into_iter().enumerate() {
             match out {
                 ItemFetchOutcome::Ready(prepared) => {
                     assert_eq!(prepared.kind, MediaAttachmentKind::Image);
                     assert_eq!(prepared.mime_type, "image/png");
-                    assert!(prepared.bytes.len() > 1_000_000);
-                    total_bytes += prepared.bytes.len();
+                    assert!(prepared.payload.len() > 1_000_000);
+                    total_bytes += prepared.payload.len();
                     ready_count += 1;
                 }
                 ItemFetchOutcome::Failed { url, reason, .. } => {
