@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -18,11 +19,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use url::Url;
 
+use crate::channels::media_spool::{IN_MEMORY_SPOOL_THRESHOLD, default_media_spool_dir};
 use crate::channels::notion::NotionSender;
 use crate::channels::smtp::SmtpSender;
-use crate::channels::telegram::{FetchedMedia, MediaStreamFetcher, TelegramSender};
+use crate::channels::telegram::{
+    FetchedMedia, FetchedMediaPayload, MediaStreamFetcher, TelegramSender,
+};
 use crate::channels::{
-    ChannelConfig, ChannelKind, ChannelSender, DeliveryCheckpoint, DeliveryContext,
+    ChannelConfig, ChannelKind, ChannelSender, CheckpointSink, DeliveryCheckpoint, DeliveryContext,
     DeliveryOutcome, DestinationConfig, RouteOptions, SmtpDeliveryPlan, SmtpDeliveryRecipient,
 };
 use crate::config::AppConfig;
@@ -90,12 +94,30 @@ const MEDIA_USER_AGENT: &str = "Mozilla/5.0 (compatible; FeedCourier/0.2)";
 #[derive(Debug, Clone)]
 pub struct ProtectedMediaFetcher {
     http: ProtectedHttpClient,
+    spool_dir: PathBuf,
+    in_memory_threshold: usize,
 }
 
 impl ProtectedMediaFetcher {
     /// Wrap a shared [`ProtectedHttpClient`].
     pub fn new(http: ProtectedHttpClient) -> Self {
-        Self { http }
+        Self {
+            http,
+            spool_dir: std::env::temp_dir().join("feedcourier_tmp_media"),
+            in_memory_threshold: IN_MEMORY_SPOOL_THRESHOLD,
+        }
+    }
+
+    /// Override the temporary disk spool directory (typically `{DATA_DIR}/tmp_media`).
+    pub fn with_spool_dir(mut self, spool_dir: PathBuf) -> Self {
+        self.spool_dir = spool_dir;
+        self
+    }
+
+    /// Override the memory-to-disk spill threshold (primarily for tests).
+    pub fn with_in_memory_threshold(mut self, threshold: usize) -> Self {
+        self.in_memory_threshold = threshold;
+        self
     }
 
     /// Underlying [`ProtectedHttpClient`].
@@ -153,6 +175,69 @@ impl MediaStreamFetcher for ProtectedMediaFetcher {
 
         Ok(FetchedMedia {
             bytes: resp.bytes,
+            content_type: normalized_ct,
+            filename,
+        })
+    }
+
+    async fn fetch_media_spooled(
+        &self,
+        url: &str,
+        max_bytes: u64,
+        use_proxy: bool,
+        timeout: Duration,
+        checkpoint_sink: Option<&dyn CheckpointSink>,
+    ) -> AppResult<FetchedMediaPayload> {
+        let trimmed = url.trim();
+        let _ = Url::parse(trimmed)?;
+
+        let req = OutboundRequest::new(trimmed)
+            .use_proxy(use_proxy)
+            .timeout(timeout)
+            .idle_read_timeout(DEFAULT_MEDIA_IDLE_READ_TIMEOUT)
+            .auto_origin_referer(true)
+            .header(USER_AGENT, HeaderValue::from_static(MEDIA_USER_AGENT))
+            .header(ACCEPT, HeaderValue::from_static(MEDIA_ACCEPT_HEADER));
+
+        let resp = self
+            .http
+            .get_spooled(
+                req,
+                max_bytes,
+                &self.spool_dir,
+                self.in_memory_threshold,
+                checkpoint_sink,
+            )
+            .await?;
+
+        if !resp.status.is_success() {
+            let retry_hint = resp
+                .retry_after_secs
+                .map(|s| format!(" (retry_after={s}s)"))
+                .unwrap_or_default();
+            return Err(AppError::Upstream(format!(
+                "media origin '{}' returned HTTP {}{retry_hint}",
+                resp.final_url, resp.status
+            )));
+        }
+        if resp.payload.is_empty() {
+            return Err(AppError::Upstream(format!(
+                "media origin '{}' returned an empty body",
+                resp.final_url
+            )));
+        }
+
+        let normalized_ct = resp
+            .content_type
+            .as_deref()
+            .and_then(|ct| ct.split(';').next())
+            .map(|ct| ct.trim().to_ascii_lowercase())
+            .filter(|ct| !ct.is_empty());
+
+        let filename = derive_media_filename(&resp.final_url, normalized_ct.as_deref());
+
+        Ok(FetchedMediaPayload {
+            payload: resp.payload,
             content_type: normalized_ct,
             filename,
         })
@@ -355,7 +440,10 @@ impl DeliveryDispatcher {
     ) -> AppResult<Self> {
         let net_settings = http.settings();
         let initial_locale = config.locale.unwrap_or_default();
-        let media_fetcher = Arc::new(ProtectedMediaFetcher::new(http.clone()));
+        let media_fetcher = Arc::new(
+            ProtectedMediaFetcher::new(http.clone())
+                .with_spool_dir(default_media_spool_dir(&config.data_dir)),
+        );
         let ingest = IngestEngine::new(db.clone(), http.clone());
         let smtp_sender = SmtpSender::new().with_locale(initial_locale);
         let telegram_sender = TelegramSender::with_ssrf(

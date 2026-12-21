@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "feedcourier"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "ammonia",
  "anyhow",

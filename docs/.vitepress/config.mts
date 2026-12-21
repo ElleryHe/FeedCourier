@@ -19,6 +19,7 @@ const enUserGuideSidebar: DefaultTheme.SidebarItem[] = [
     items: [
       { text: "Project Overview", link: "/guide/introduction" },
       { text: "Quick Start", link: "/guide/quick-start" },
+      { text: "Advanced Deployment", link: "/guide/advanced-deployment" },
       { text: "Configuration & Proxy", link: "/guide/configuration" },
       { text: "Backup & Maintenance", link: "/guide/operations" },
     ],
@@ -76,6 +77,7 @@ const zhUserGuideSidebar: DefaultTheme.SidebarItem[] = [
     items: [
       { text: "项目简介", link: "/zh/guide/introduction" },
       { text: "快速开始", link: "/zh/guide/quick-start" },
+      { text: "进阶部署", link: "/zh/guide/advanced-deployment" },
       { text: "环境配置与代理", link: "/zh/guide/configuration" },
       { text: "数据备份与维护", link: "/zh/guide/operations" },
     ],
@@ -356,7 +358,8 @@ export default withMermaid(
             {
               text: "User Guide",
               link: "/guide/configuration",
-              activeMatch: "^/(guide/(configuration|operations)|channels/|plugins/|mcp/)",
+              activeMatch:
+                "^/(guide/(advanced-deployment|configuration|operations)|channels/|plugins/|mcp/)",
             },
             {
               text: "Architecture",
@@ -400,7 +403,8 @@ export default withMermaid(
             {
               text: "使用手册",
               link: "/zh/guide/configuration",
-              activeMatch: "^/zh/(guide/(configuration|operations)|channels/|plugins/|mcp/)",
+              activeMatch:
+                "^/zh/(guide/(advanced-deployment|configuration|operations)|channels/|plugins/|mcp/)",
             },
             {
               text: "架构手册",

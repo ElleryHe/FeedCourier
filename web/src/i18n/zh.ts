@@ -419,6 +419,7 @@ export const zhCN: Messages = {
       requiredKeys: "映射列：",
       richReady: "支持富文本消息模式",
       richUnsupported: "富文本不支持（自动回退快讯模式）",
+      localLargeFilesReady: "本地大文件 (2000 MiB)",
       fallbackPrefix: (reason: string) => `回退说明：${reason}`,
       cooldownPrefix: (rel: string) => `冷却中（${rel}恢复）`,
       testAccount: "验证账号",

@@ -3906,3 +3906,667 @@ async fn media_mode_retries_transient_failures_caches_url_bypass_hosts_and_trans
         }
     }
 }
+
+#[tokio::test]
+async fn media_mode_reply_to_root_across_batches_mixed_buckets_and_checkpoint_resume() {
+    use feedcourier::channels::telegram::MediaStreamFetcher;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    // 1. 25-photo entry (3 batches: 10 + 10 + 5) via direct URL mode:
+    //    Batch 0 carries caption and NO reply_parameters;
+    //    Batch 1 & Batch 2 carry NO caption and reply_parameters pointing to Batch 0's first ID.
+    let tg_server = MockServer::start().await;
+    let next_id = Arc::new(AtomicI64::new(5001));
+    let recorded_json: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let id_counter = Arc::clone(&next_id);
+    let rec_json = Arc::clone(&recorded_json);
+    Mock::given(method("POST"))
+        .and(path("/botTOK_REPLY/sendMediaGroup"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).expect("json body");
+            let count = body["media"].as_array().map_or(1, Vec::len);
+            rec_json.lock().unwrap().push(body);
+            let mut results = Vec::with_capacity(count);
+            for _ in 0..count {
+                let id = id_counter.fetch_add(1, Ordering::SeqCst);
+                results.push(json!({ "message_id": id }));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": results
+            }))
+        })
+        .mount(&tg_server)
+        .await;
+
+    let sender = TelegramSender::new()
+        .with_ssrf_allowlist(&["127.0.0.1/32"])
+        .expect("allowlist");
+    let feed = sample_feed(80, "Pixiv Gallery");
+    let media_25: Vec<MediaAttachment> = (0..25)
+        .map(|i| MediaAttachment {
+            url: format!("https://cdn.example.com/gallery/img_{i}.jpg"),
+            mime_type: Some("image/jpeg".to_owned()),
+            kind: MediaAttachmentKind::Image,
+            length_bytes: Some(250_000),
+            caption: None,
+            poster_url: None,
+        })
+        .collect();
+    let entry_25 = sample_entry("reply-root-25", media_25);
+    let channel = sample_channel(
+        ChannelKind::Telegram,
+        r#"{"supports_rich_message":true,"supports_local_large_files":false}"#,
+    );
+    let destination = sample_destination();
+    let route = sample_route(
+        80,
+        RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+    );
+    let task = sample_task(route.id);
+    let cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "TOK_REPLY".to_owned(),
+        api_base_url: Some(tg_server.uri()),
+    });
+    let dest_cfg = DestinationConfig::Telegram(TelegramDestinationConfig {
+        chat_id: "-100888".to_owned(),
+        message_thread_id: Some(42),
+    });
+
+    let ctx = DeliveryContext {
+        task: &task,
+        entry: &entry_25,
+        feed: &feed,
+        route: &route,
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: Default::default(),
+        smtp_delivery: None,
+    };
+
+    let out = sender.send(&ctx).await.expect("25-photo delivery");
+    assert!(matches!(out, DeliveryOutcome::Delivered { .. }));
+
+    let calls = recorded_json.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3, "25 images must split into 3 batches");
+    assert!(
+        calls[0].get("reply_parameters").is_none(),
+        "first batch must NOT carry reply_parameters"
+    );
+    assert!(
+        calls[0]["media"][0]["caption"].is_string(),
+        "first batch must carry caption"
+    );
+    for (idx, call) in calls.iter().enumerate().skip(1) {
+        assert_eq!(
+            call["reply_parameters"],
+            json!({ "message_id": 5001, "allow_sending_without_reply": true }),
+            "follow-up batch {idx} must reply to root message 5001"
+        );
+        assert!(
+            call["media"][0].get("caption").is_none(),
+            "follow-up batch {idx} must stay cleanly captionless"
+        );
+    }
+
+    // 2. Checkpoint resumption (`next_batch_offset = 1`, `sent_message_ids = [7777, 7778]`):
+    //    Resumed follow-up batches must reply to the persisted root ID `7777`.
+    recorded_json.lock().unwrap().clear();
+    let media_14: Vec<MediaAttachment> = (0..14)
+        .map(|i| MediaAttachment {
+            url: format!("https://cdn.example.com/resume/img_{i}.jpg"),
+            mime_type: Some("image/jpeg".to_owned()),
+            kind: MediaAttachmentKind::Image,
+            length_bytes: Some(200_000),
+            caption: None,
+            poster_url: None,
+        })
+        .collect();
+    let entry_14 = sample_entry("reply-root-resume", media_14);
+    let ctx_resume = DeliveryContext {
+        task: &task,
+        entry: &entry_14,
+        feed: &feed,
+        route: &route,
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: Some(DeliveryCheckpoint::Telegram {
+            next_batch_offset: 1,
+            sent_message_ids: vec![7777, 7778],
+            degraded_to_compact: false,
+        }),
+        checkpoint_sink: None,
+        overrides: Default::default(),
+        smtp_delivery: None,
+    };
+    let out_resume = sender.send(&ctx_resume).await.expect("resumed delivery");
+    assert!(matches!(out_resume, DeliveryOutcome::Delivered { .. }));
+    let resumed_calls = recorded_json.lock().unwrap().clone();
+    assert_eq!(resumed_calls.len(), 1);
+    assert_eq!(
+        resumed_calls[0]["reply_parameters"],
+        json!({ "message_id": 7777, "allow_sending_without_reply": true }),
+        "resumed batch must reply to checkpointed root message 7777"
+    );
+
+    // 3. Mixed-bucket single batch (`2 Photos + 1 >20:1 Long-Strip Document + 2 Photos`):
+    //    Must split into 3 multipart calls where call #1 is root (6001) and calls #2 & #3 reply to 6001.
+    let mut small_png_buf = Vec::new();
+    image::RgbImage::from_pixel(64, 64, image::Rgb([40, 120, 200]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut small_png_buf),
+            image::ImageFormat::Png,
+        )
+        .expect("encode 64x64 png");
+    let small_png = Bytes::from(small_png_buf);
+
+    let mut strip_png_buf = Vec::new();
+    image::RgbImage::from_pixel(100, 2500, image::Rgb([220, 80, 60]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut strip_png_buf),
+            image::ImageFormat::Png,
+        )
+        .expect("encode 25:1 long-strip png");
+    let strip_png = Bytes::from(strip_png_buf);
+
+    struct StaticMapFetcher(HashMap<String, Bytes>);
+    #[async_trait]
+    impl MediaStreamFetcher for StaticMapFetcher {
+        async fn fetch_media(
+            &self,
+            url: &str,
+            _max_bytes: usize,
+            _use_proxy: bool,
+        ) -> feedcourier::error::AppResult<FetchedMedia> {
+            let bytes = self.0.get(url).cloned().expect("mapped test media");
+            Ok(FetchedMedia {
+                bytes,
+                content_type: Some("image/png".to_owned()),
+                filename: url.rsplit('/').next().unwrap_or("img.png").to_owned(),
+            })
+        }
+    }
+
+    let mix_server = MockServer::start().await;
+    let mix_calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let mix_id = Arc::new(AtomicI64::new(6001));
+
+    let mc1 = Arc::clone(&mix_calls);
+    let id1 = Arc::clone(&mix_id);
+    Mock::given(method("POST"))
+        .and(path("/botTOK_MIX/sendMediaGroup"))
+        .respond_with(move |req: &Request| {
+            let ct = req
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if ct.contains("application/json") {
+                return ResponseTemplate::new(400).set_body_json(json!({
+                    "ok": false,
+                    "error_code": 400,
+                    "description": "Bad Request: failed to get HTTP URL content"
+                }));
+            }
+            mc1.lock().unwrap().push((
+                "sendMediaGroup".to_owned(),
+                String::from_utf8_lossy(&req.body).into_owned(),
+            ));
+            let a = id1.fetch_add(1, Ordering::SeqCst);
+            let b = id1.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": [{ "message_id": a }, { "message_id": b }]
+            }))
+        })
+        .mount(&mix_server)
+        .await;
+
+    let mc2 = Arc::clone(&mix_calls);
+    let id2 = Arc::clone(&mix_id);
+    Mock::given(method("POST"))
+        .and(path("/botTOK_MIX/sendDocument"))
+        .respond_with(move |req: &Request| {
+            mc2.lock().unwrap().push((
+                "sendDocument".to_owned(),
+                String::from_utf8_lossy(&req.body).into_owned(),
+            ));
+            let id = id2.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": { "message_id": id }
+            }))
+        })
+        .mount(&mix_server)
+        .await;
+
+    let urls = [
+        "https://cdn.example.com/mix/p0.png",
+        "https://cdn.example.com/mix/p1.png",
+        "https://cdn.example.com/mix/long_strip.png",
+        "https://cdn.example.com/mix/p3.png",
+        "https://cdn.example.com/mix/p4.png",
+    ];
+    let fetcher = Arc::new(StaticMapFetcher(HashMap::from([
+        (urls[0].to_owned(), small_png.clone()),
+        (urls[1].to_owned(), small_png.clone()),
+        (urls[2].to_owned(), strip_png),
+        (urls[3].to_owned(), small_png.clone()),
+        (urls[4].to_owned(), small_png),
+    ])));
+    let mix_sender = TelegramSender::with_media_fetcher(fetcher)
+        .with_ssrf_allowlist(&["127.0.0.1/32"])
+        .expect("allowlist");
+    let mix_entry = sample_entry(
+        "reply-root-mixed",
+        urls.iter()
+            .map(|u| MediaAttachment {
+                url: (*u).to_owned(),
+                mime_type: Some("image/png".to_owned()),
+                kind: MediaAttachmentKind::Image,
+                length_bytes: None,
+                caption: None,
+                poster_url: None,
+            })
+            .collect(),
+    );
+    let mix_cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "TOK_MIX".to_owned(),
+        api_base_url: Some(mix_server.uri()),
+    });
+    let mix_ctx = DeliveryContext {
+        task: &task,
+        entry: &mix_entry,
+        feed: &feed,
+        route: &route,
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+        channel: &channel,
+        channel_config: &mix_cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: Default::default(),
+        smtp_delivery: None,
+    };
+
+    let mix_out = mix_sender.send(&mix_ctx).await.expect("mixed bucket send");
+    assert!(matches!(mix_out, DeliveryOutcome::Delivered { .. }));
+
+    let recorded_mix = mix_calls.lock().unwrap().clone();
+    assert_eq!(
+        recorded_mix.len(),
+        3,
+        "expected PhotoGroup -> Document -> PhotoGroup"
+    );
+    assert_eq!(recorded_mix[0].0, "sendMediaGroup");
+    assert!(
+        !recorded_mix[0].1.contains("name=\"reply_parameters\""),
+        "first sub-group must NOT include reply_parameters"
+    );
+    assert_eq!(recorded_mix[1].0, "sendDocument");
+    assert!(
+        recorded_mix[1].1.contains("name=\"reply_parameters\"")
+            && recorded_mix[1].1.contains("\"message_id\":6001")
+            && recorded_mix[1]
+                .1
+                .contains("\"allow_sending_without_reply\":true"),
+        "promoted long-strip Document must reply to root message 6001:\n{}",
+        recorded_mix[1].1
+    );
+    assert_eq!(recorded_mix[2].0, "sendMediaGroup");
+    assert!(
+        recorded_mix[2].1.contains("name=\"reply_parameters\"")
+            && recorded_mix[2].1.contains("\"message_id\":6001"),
+        "trailing Photo group must also reply to root message 6001:\n{}",
+        recorded_mix[2].1
+    );
+}
+
+#[tokio::test]
+async fn telegram_local_bot_api_auto_detection_lazy_probe_and_spooled_mp4_streaming() {
+    use feedcourier::channels::telegram::{DefaultMediaStreamFetcher, MediaStreamFetcher};
+    use std::sync::Mutex;
+
+    // 1. Auto-detection during `probe_rich_message_capability`:
+    //    - `--local` server accepts `file:/` and returns `400 Bad Request: chat not found` -> `Some(true)`
+    //    - standard/reverse-proxy server rejects `file:/` with `400 Photo must be uploaded as an InputFile` -> `Some(false)`
+    let local_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/botTOK_LOCAL/getMe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "id": 101, "is_bot": true, "username": "local_2g_bot" }
+        })))
+        .mount(&local_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/botTOK_LOCAL/sendRichMessage"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "Bad Request: chat_id is empty"
+        })))
+        .mount(&local_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/botTOK_LOCAL/setChatPhoto"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "Bad Request: chat not found"
+        })))
+        .mount(&local_server)
+        .await;
+
+    let proxy_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/botTOK_PROXY/getMe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "id": 102, "is_bot": true, "username": "proxy_50m_bot" }
+        })))
+        .mount(&proxy_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/botTOK_PROXY/sendRichMessage"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "Bad Request: chat_id is empty"
+        })))
+        .mount(&proxy_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/botTOK_PROXY/setChatPhoto"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "Bad Request: Photo must be uploaded as an InputFile"
+        })))
+        .mount(&proxy_server)
+        .await;
+
+    let sender = TelegramSender::new()
+        .with_ssrf_allowlist(&["127.0.0.1/32"])
+        .expect("allowlist");
+
+    let local_caps = sender
+        .probe_capabilities(
+            &TelegramChannelConfig {
+                bot_token: "TOK_LOCAL".to_owned(),
+                api_base_url: Some(local_server.uri()),
+            },
+            false,
+        )
+        .await
+        .expect("probe --local server");
+    assert!(local_caps.supports_rich_message);
+    assert_eq!(local_caps.supports_local_large_files, Some(true));
+
+    let proxy_caps = sender
+        .probe_capabilities(
+            &TelegramChannelConfig {
+                bot_token: "TOK_PROXY".to_owned(),
+                api_base_url: Some(proxy_server.uri()),
+            },
+            false,
+        )
+        .await
+        .expect("probe reverse proxy server");
+    assert!(proxy_caps.supports_rich_message);
+    assert_eq!(proxy_caps.supports_local_large_files, Some(false));
+
+    // 2. End-to-end disk-spooled streaming + seek-based trailing-`moov` MP4 metadata extraction
+    //    + zero leftover `.part` files + lazy `--local` probe unlocking declared `80 MiB` video
+    //    on a legacy v0.3.4 channel (`supports_local_large_files` absent from `capabilities_json`).
+    let media_origin = MockServer::start().await;
+    let spool_dir =
+        std::env::temp_dir().join(format!("fc-tg-spool-e2e-{:016x}", rand::random::<u64>()));
+
+    // Build synthetic MP4 with `ftyp` + `64 KiB` `mdat` + trailing `moov` (1280x720, 42s)
+    // so a `16 KiB` in-memory threshold forces disk spooling AND seek-based trailing `moov` read!
+    let mut mp4 = Vec::new();
+    // ftyp (20 bytes)
+    mp4.extend_from_slice(&20u32.to_be_bytes());
+    mp4.extend_from_slice(b"ftyp");
+    mp4.extend_from_slice(b"isom\0\0\x02\0isom");
+    // mdat (8 + 65536 bytes)
+    let mdat_len = 64 * 1024usize;
+    mp4.extend_from_slice(&((8 + mdat_len) as u32).to_be_bytes());
+    mp4.extend_from_slice(b"mdat");
+    mp4.resize(mp4.len() + mdat_len, 0x33);
+    // mvhd v0 (timescale=1000, duration=42000 -> 42s)
+    let mut mvhd_payload = vec![0u8; 20];
+    mvhd_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd_payload[16..20].copy_from_slice(&42_000u32.to_be_bytes());
+    let mut mvhd_box = Vec::new();
+    mvhd_box.extend_from_slice(&((8 + mvhd_payload.len()) as u32).to_be_bytes());
+    mvhd_box.extend_from_slice(b"mvhd");
+    mvhd_box.extend_from_slice(&mvhd_payload);
+    // tkhd v0 (identity matrix + 1280x720 fixed 16.16)
+    let mut tkhd_payload = vec![0u8; 84];
+    tkhd_payload[40..44].copy_from_slice(&(1i32 << 16).to_be_bytes()); // a = 1.0
+    tkhd_payload[56..60].copy_from_slice(&(1i32 << 16).to_be_bytes()); // d = 1.0
+    tkhd_payload[76..80].copy_from_slice(&(1280u32 << 16).to_be_bytes());
+    tkhd_payload[80..84].copy_from_slice(&(720u32 << 16).to_be_bytes());
+    let mut tkhd_box = Vec::new();
+    tkhd_box.extend_from_slice(&((8 + tkhd_payload.len()) as u32).to_be_bytes());
+    tkhd_box.extend_from_slice(b"tkhd");
+    tkhd_box.extend_from_slice(&tkhd_payload);
+    let mut trak_box = Vec::new();
+    trak_box.extend_from_slice(&((8 + tkhd_box.len()) as u32).to_be_bytes());
+    trak_box.extend_from_slice(b"trak");
+    trak_box.extend_from_slice(&tkhd_box);
+    let mut moov_box = Vec::new();
+    moov_box.extend_from_slice(&((8 + mvhd_box.len() + trak_box.len()) as u32).to_be_bytes());
+    moov_box.extend_from_slice(b"moov");
+    moov_box.extend_from_slice(&mvhd_box);
+    moov_box.extend_from_slice(&trak_box);
+    mp4.extend_from_slice(&moov_box);
+
+    Mock::given(method("GET"))
+        .and(path("/big_video.mp4"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "video/mp4")
+                .set_body_bytes(mp4),
+        )
+        .mount(&media_origin)
+        .await;
+
+    let uploaded_video_body: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let body_capture = Arc::clone(&uploaded_video_body);
+    Mock::given(method("POST"))
+        .and(path("/botTOK_LOCAL/sendVideo"))
+        .respond_with(move |req: &Request| {
+            *body_capture.lock().unwrap() = String::from_utf8_lossy(&req.body).into_owned();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": { "message_id": 9100 }
+            }))
+        })
+        .mount(&local_server)
+        .await;
+
+    let spooled_fetcher: Arc<dyn MediaStreamFetcher> = Arc::new(
+        DefaultMediaStreamFetcher::new()
+            .with_allow_private_for_tests(true)
+            .with_spool_dir(spool_dir.clone())
+            .with_in_memory_threshold(16 * 1024),
+    );
+    let spooled_sender = TelegramSender::with_media_fetcher(spooled_fetcher)
+        .with_ssrf_allowlist(&["127.0.0.1/32"])
+        .expect("allowlist");
+
+    let feed = sample_feed(81, "Large Video Feed");
+    // Declared 80 MiB triggers the lazy `--local` probe on a legacy v0.3.4 channel lacking
+    // `supports_local_large_files`!
+    let video_entry = sample_entry(
+        "local-80m-video",
+        vec![MediaAttachment {
+            url: format!("{}/big_video.mp4", media_origin.uri()),
+            mime_type: Some("video/mp4".to_owned()),
+            kind: MediaAttachmentKind::Video,
+            length_bytes: Some(80 * 1024 * 1024),
+            caption: None,
+            poster_url: None,
+        }],
+    );
+    let legacy_channel = sample_channel(ChannelKind::Telegram, r#"{"supports_rich_message":true}"#);
+    let destination = sample_destination();
+    let route = sample_route(
+        81,
+        RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+    );
+    let task = sample_task(route.id);
+    let local_cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "TOK_LOCAL".to_owned(),
+        api_base_url: Some(local_server.uri()),
+    });
+    let dest_cfg = DestinationConfig::Telegram(TelegramDestinationConfig {
+        chat_id: "-100999".to_owned(),
+        message_thread_id: None,
+    });
+    let ctx_local = DeliveryContext {
+        task: &task,
+        entry: &video_entry,
+        feed: &feed,
+        route: &route,
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+        channel: &legacy_channel,
+        channel_config: &local_cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: Default::default(),
+        smtp_delivery: None,
+    };
+
+    let out = spooled_sender
+        .send(&ctx_local)
+        .await
+        .expect("lazy --local 80 MiB spooled video delivery");
+    match out {
+        DeliveryOutcome::Delivered {
+            updated_capabilities,
+            diagnostic,
+            ..
+        } => {
+            let caps = updated_capabilities.expect("lazy probe must persist updated capabilities");
+            assert_eq!(caps["supports_local_large_files"], json!(true));
+            assert!(
+                !diagnostic.unwrap_or_default().contains("[warn] "),
+                "80 MiB declared video on --local must NOT degrade"
+            );
+        }
+        other => panic!("expected Delivered on --local, got {other:?}"),
+    }
+
+    let video_mp = uploaded_video_body.lock().unwrap().clone();
+    assert!(
+        video_mp.contains("name=\"width\"\r\n\r\n1280")
+            && video_mp.contains("name=\"height\"\r\n\r\n720")
+            && video_mp.contains("name=\"duration\"\r\n\r\n42")
+            && video_mp.contains("name=\"supports_streaming\"\r\n\r\ntrue"),
+        "spooled MP4 upload must extract trailing-moov dimensions/duration via seek:\n{video_mp}"
+    );
+
+    // Zero leftover `.part` files after upload finishes!
+    let leftovers: Vec<_> = std::fs::read_dir(&spool_dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "spooled temp files must be deleted after upload: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&spool_dir);
+
+    // 3. Same 80 MiB declared video against the `50 MiB` reverse proxy (`setChatPhoto` rejects
+    //    `file:/`): lazy probe caches `supports_local_large_files = false` and degrades cleanly.
+    Mock::given(method("POST"))
+        .and(path("/botTOK_PROXY/sendMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "message_id": 9200 }
+        })))
+        .mount(&proxy_server)
+        .await;
+
+    let proxy_cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "TOK_PROXY".to_owned(),
+        api_base_url: Some(proxy_server.uri()),
+    });
+    let ctx_proxy = DeliveryContext {
+        task: &task,
+        entry: &video_entry,
+        feed: &feed,
+        route: &route,
+        route_options: RouteOptions {
+            telegram_mode: TelegramDeliveryMode::MediaMode,
+            ..RouteOptions::default()
+        },
+        channel: &legacy_channel,
+        channel_config: &proxy_cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: Default::default(),
+        smtp_delivery: None,
+    };
+    let out_proxy = spooled_sender
+        .send(&ctx_proxy)
+        .await
+        .expect("lazy proxy 80 MiB degrade");
+    match out_proxy {
+        DeliveryOutcome::Delivered {
+            updated_capabilities,
+            diagnostic,
+            ..
+        } => {
+            let caps = updated_capabilities.expect("lazy probe must persist false on 50 MiB proxy");
+            assert_eq!(caps["supports_local_large_files"], json!(false));
+            let diag = diagnostic.unwrap_or_default();
+            assert!(
+                diag.contains("[warn] ") && diag.contains("exceeds 50 MiB"),
+                "80 MiB video on 50 MiB reverse proxy must degrade cleanly with [warn]: {diag}"
+            );
+        }
+        other => panic!("expected Delivered (Warn) on 50 MiB proxy, got {other:?}"),
+    }
+}

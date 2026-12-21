@@ -429,6 +429,7 @@ export const en = {
       requiredKeys: "Keys:",
       richReady: "Rich Message Supported",
       richUnsupported: "Rich Message Unsupported (Compact Fallback)",
+      localLargeFilesReady: "Local Bot API (2000 MiB)",
       fallbackPrefix: (reason: string) => `Fallback: ${reason}`,
       cooldownPrefix: (rel: string) => `Cooldown ${rel}`,
       testAccount: "Verify Account",

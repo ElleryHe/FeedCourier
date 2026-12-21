@@ -17,6 +17,15 @@ async fn main() -> AppResult<()> {
     let config = AppConfig::from_env()?;
     let log_store = init_logging(&config).await;
 
+    let cleaned_spool =
+        feedcourier::channels::media_spool::cleanup_stale_media_spool_dir(&config.data_dir);
+    if cleaned_spool > 0 {
+        tracing::info!(
+            removed_files = cleaned_spool,
+            "removed stale temporary media spool files on startup"
+        );
+    }
+
     let master_key = MasterKey::from_config(&config)?;
     let db = Database::from_config(&config).await?;
 

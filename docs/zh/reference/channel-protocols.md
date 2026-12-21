@@ -94,6 +94,7 @@ flowchart TD
 - 在创建或测试 Telegram **账号**（`POST /api/v1/channels` 或未传 `destination_id` 的 `POST /api/v1/channels/{id}/test`）时，`probe_capabilities` 先调用 `getMe` 校验 Token 并读取 `bot_username`（留空账号名时自动作为默认名称），随后向 `/bot<token>/sendRichMessage` 发送空负载 `{}` 进行无副作用探测：
   - 若服务端返回 `400 Bad Request`（提示缺少 `chat_id` 参数），表明目标服务端支持 Bot API `10.2+` / `10.4` 的 `sendRichMessage` 方法，记录 `supports_rich_message: true` 与 `bot_api_version: "10.4"`；
   - 若自建 Local Bot API Server 版本低于 `10.2` 并返回 `404 Not Found`（或未知方法描述），则记录 `supports_rich_message: false` 与 `bot_api_version: "<10.2"`，持久化至 `channels.capabilities_json`。
+- **自动 `--local`（`2000 MiB`）大文件能力探测（`probe_local_file_mode`）**：当配置了自定义 `api_base_url` 时（默认官方 `https://api.telegram.org` 直接记为 `false`、零额外请求），额外向 `/bot<token>/setChatPhoto` 发送零副作用探测请求（`chat_id: 0`、`photo: "file:///__feedcourier_local_probe__"`）：自建 `tdlib/telegram-bot-api --local` 会解析 `file:/` 协议并进入 `check_chat(0)` 返回 `400 Bad Request: chat not found`（记录 `supports_local_large_files: true`）；而官方反代或未加 `--local` 的节点会直接返回 `400 Photo must be uploaded as an InputFile`（记录 `supports_local_large_files: false`）。从 `<= v0.3.4` 升级的存量自定义地址渠道在首次投递时会自动懒探测一次并持久化结果。
 - 创建目的地时留空备注名会自动调用 `getChat` 获取群组/频道标题；`POST /api/v1/destinations/{id}/test` 向具体目的地的 `chat_id`（及可选 `message_thread_id`）发送验证消息。
 - 当 `supports_rich_message` 为 `false`，或运行期调用 `sendRichMessage` 遭遇方法不支持错误或正文实体语法类 `400 Bad Request`（排除 `chat_id` 与权限类错误）时，`TelegramSender` 自动降级调用 `CompactCard`（`sendMessage`，`parse_mode: "HTML"`）。
 
@@ -117,11 +118,11 @@ flowchart TD
   - 对直播流（缺少 `#EXT-X-ENDLIST`）、DRM 加密流（`#EXT-X-KEY` != `NONE`）或超过 50 MiB 的流干净返回错误并触发优雅降级（回退为封面图 + 链接），绝不阻塞投递。
 - **按类型智能分流、文件头魔数嗅探与纯 Rust MP4 元数据提取**：
   - **阶段 1（图片、音频与明确后缀文档的 URL 直传）**：优先将原始 URL 提交给 Telegram 服务器（`sendPhoto` / `sendAudio` / `sendDocument` / `sendMediaGroup`），遇防盗链或拉取失败时自动转入阶段 2。
-  - **阶段 2（内存流式 `multipart/form-data` 上传与视频流式化管线）**：视频（`Video`）及无明确后缀的通用 `<enclosure>` 附件跳过 Telegram URL 直传（避免无 `.mp4` 后缀或 `application/octet-stream` 视频被 Telegram 静默降级为不可预览的 `Document` 文件并返回 `200 OK`），向全局信号量 `GLOBAL_MEDIA_UPLOAD_SEMAPHORE`（`MAX_CONCURRENT_MEDIA_UPLOADS = 2`）申请许可后，由 `ProtectedMediaFetcher` 携带源站 `Referer` 将字节流读取至内存 `Bytes` 缓冲区；通过 `sniff_media_bytes` 嗅探容器魔数（`ftyp`/`moov`、WebM EBML、JPEG/PNG/GIF/WebP、MP3/Ogg、PDF）将误判的附件自动升级并将视频 MIME/后缀统一归一化为 `video/mp4` + `.mp4`，同时由零外部依赖的 `parse_mp4_metadata` 解析 ISO-BMFF `moov -> mvhd / tkhd / stsd` Box（支持 90°/270° 手机竖屏旋转矩阵自动对调宽高），在 `sendVideo` 与 `sendMediaGroup`（`InputMediaVideo`）中注入 `supports_streaming: true`、`width`、`height`、`duration` 以及来自 `poster_url` 的可选 `cover` 封面。
-  - **体积上限与超限降级**：图片上限为 `MAX_PHOTO_BYTES = 10 MiB`，视频/音频/文档上限为 `MAX_MEDIA_BYTES = 50 MiB`。若超出上限则立即中止下载流，并以 ` · <a href="...">媒体 N</a>`（`Media N`）超链接形式紧凑追加在文案末尾。
-- **`sendMediaGroup` 10 项分批与 `checkpoint_json` 续传**：
-  - 当单篇文章包含超过 `MEDIA_GROUP_BATCH_SIZE = 10` 个媒体项时，自动拆分为每组最多 10 项的多个批次（仅首批次携带三行文案）；
-  - 每组发送成功后立即调用 `CheckpointSink::save_checkpoint` 更新 `next_batch_offset` 与 `sent_message_ids`。若后续批次触发 `429 Too Many Requests` 或进程重启，恢复执行时直接从 `media_items[next_batch_offset..]` 继续发送。
+  - **阶段 2（混合内存/磁盘流式 `multipart/form-data` 上传与视频流式化管线）**：视频（`Video`）、无明确后缀的通用 `<enclosure>` 附件与 URL 回退项按源域名串行（同源 1 并发）并受全局信号量 `GLOBAL_MEDIA_UPLOAD_SEMAPHORE`（`MAX_CONCURRENT_MEDIA_UPLOADS = 4`）约束。`ProtectedMediaFetcher::fetch_media_spooled` 将 `<= 16 MiB` 媒体保留在内存（`MediaPayload::Memory`），超过 `16 MiB` 自动落盘至 `{DATA_DIR}/tmp_media/` 下的 RAII 临时文件（Unix `0600` 权限、全局 `4 GiB` 临时空间配额、`Drop` 与启动阶段自动清理），通过文件 `Seek` 跳过 `mdat` 直接读取 `moov` 提取 MP4 旋转校正后的宽高与时长，并以 `Part::stream_with_length(Body::wrap_stream(ReaderStream))` 按 `64 KiB` 分块直传，配合按体积自适应超时（`180s`–`3600s`）与每 `30s` 自动租约续期心跳。
+  - **体积上限与静态大图转码**：九宫格预览 `Photo` 遵循 Telegram 核心协议的 `MAX_PHOTO_BYTES = 10 MiB`（`宽+高 <= 10,000`、长宽比 `<= 20:1`）约束，超限静态大图（官方上限 `50 MiB`、`--local` 模式放宽至 `200 MiB`）在 OOM 安全边界内缩放转码为 `<= 10 MiB` 高质量 RGB JPEG；视频、音频、文档、`> 20:1` 长条漫、`> 10 MiB` 动图与 `> 200 MiB` 原图在官方接口上限为 `50 MiB`（相册单次多部分上限 `45 MiB`），在自动识别的 `--local` 节点上自动放宽至 **`2000 MiB`**（`MAX_LOCAL_MEDIA_BYTES`，相册单次多部分上限 `1950 MiB`，HLS 封装上限 `200 MiB`）。
+- **多消息拆分、Reply-to-Root 归组与 `checkpoint_json` 续传**：
+  - 当单篇文章因 `> 10` 项分批、不兼容媒体类型子分组（`Photo/Video` vs `Document` vs `Audio`）、多部分体量拆分或溢出降级外链而拆分为多条消息时，首条消息正常发出并携带精简文案，**所有后续拆分消息均携带 `reply_parameters: { "message_id": root_msg_id, "allow_sending_without_reply": true }` 作为首条回复发出**（后续图片组保持无底部文字气泡）；
+  - 每组发送成功后立即调用 `CheckpointSink::save_checkpoint` 更新 `next_batch_offset` 与 `sent_message_ids`。若后续批次触发 `429 Too Many Requests` 或进程重启，恢复执行时从 `media_items[next_batch_offset..]` 继续并仍以 `sent_message_ids[0]` 作为回复锚点。
 
 ---
 
