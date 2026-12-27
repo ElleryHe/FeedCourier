@@ -52,7 +52,7 @@ Telegram 官方云端接口（`https://api.telegram.org`）在服务端硬性限
 ```yaml
 services:
   feedcourier:
-    image: elleryhe/feedcourier:latest # 或锁定版本 elleryhe/feedcourier:0.3.5
+    image: elleryhe/feedcourier:latest # 或锁定版本 elleryhe/feedcourier:0.3.6
     container_name: feedcourier
     restart: unless-stopped
     ports:
@@ -70,6 +70,7 @@ services:
       - telegram-bot-api
 
   telegram-bot-api:
+    # 第三方社区维护镜像（基于 tdlib/telegram-bot-api 官方开源代码构建，并非 Telegram 官方镜像）
     image: aiogram/telegram-bot-api:latest
     container_name: telegram-bot-api
     restart: unless-stopped
@@ -81,6 +82,10 @@ services:
     volumes:
       - ./tg-bot-api-data:/var/lib/telegram-bot-api
 ```
+
+::: info 关于 `aiogram/telegram-bot-api:latest` 镜像来源说明
+`aiogram/telegram-bot-api:latest` 是由**第三方社区维护的 Docker 构建镜像**（基于 Telegram 官方开源的 [`tdlib/telegram-bot-api`](https://github.com/tdlib/telegram-bot-api) 源码打包），**并非 Telegram 官方发布的镜像**。如果您的部署环境对容器供应链可信度有更高要求，建议直接从 [`tdlib/telegram-bot-api`](https://github.com/tdlib/telegram-bot-api) 官方源码仓库自行编译构建。
+:::
 
 启动服务：
 
@@ -121,5 +126,5 @@ curl -s "https://api.telegram.org/bot<你的_BOT_TOKEN>/logOut"
 | :--- | :--- | :--- |
 | 验证 `http://telegram-bot-api:8081` 报 `SSRF blocked` | FeedCourier 默认拦截内网与 Docker 桥接网段 | 将 `telegram-bot-api` 加入 `SSRF_ALLOWLIST`（或在 WebUI **Settings → 网络与代理 → SSRF 白名单** 补充） |
 | 账号验证通过，但未显示 **`本地大文件 (2000 MiB)`** 徽章 | `telegram-bot-api` 未开启 `--local`，或地址实际反代至官方 `api.telegram.org` | 确认容器环境变量已设 `TELEGRAM_LOCAL: "1"`（或启动参数带 `--local`），重启后重新点击**验证账号** |
-| 渠道提示 **富文本不支持（自动回退快讯模式）** | 所拉取的 `telegram-bot-api` 镜像版本低于 Bot API `10.2` | 更新至最新版 `aiogram/telegram-bot-api` 镜像（或使用媒体模式/快讯模式，不影响 `2000 MiB` 大文件上传） |
+| 渠道提示 **富文本不支持（自动回退快讯模式）** | 所拉取的 `telegram-bot-api` 镜像版本低于 Bot API `10.2` | 更新至最新版第三方 `aiogram/telegram-bot-api` 镜像或从 [`tdlib/telegram-bot-api`](https://github.com/tdlib/telegram-bot-api) 源码重新编译（或使用媒体模式/快讯模式，不影响 `2000 MiB` 大文件上传） |
 | 大文件上传报 HTTP `413 Payload Too Large` | FeedCourier 与 `telegram-bot-api` 之间额外经过了带默认请求体限制的 Nginx / Caddy 反代 | 优先让 FeedCourier 通过 Docker 内网直连 `http://telegram-bot-api:8081`，或在中间反代显式配置 `client_max_body_size 2100m;` |

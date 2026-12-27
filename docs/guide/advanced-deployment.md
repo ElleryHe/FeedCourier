@@ -52,7 +52,7 @@ Save the following `docker-compose.yml` (notice that `telegram-bot-api` is **not
 ```yaml
 services:
   feedcourier:
-    image: elleryhe/feedcourier:latest # or elleryhe/feedcourier:0.3.5
+    image: elleryhe/feedcourier:latest # or elleryhe/feedcourier:0.3.6
     container_name: feedcourier
     restart: unless-stopped
     ports:
@@ -70,6 +70,7 @@ services:
       - telegram-bot-api
 
   telegram-bot-api:
+    # Community/third-party Docker build of tdlib/telegram-bot-api (not an official Telegram image)
     image: aiogram/telegram-bot-api:latest
     container_name: telegram-bot-api
     restart: unless-stopped
@@ -81,6 +82,10 @@ services:
     volumes:
       - ./tg-bot-api-data:/var/lib/telegram-bot-api
 ```
+
+::: info Third-Party Docker Image Notice (`aiogram/telegram-bot-api:latest`)
+`aiogram/telegram-bot-api:latest` is a **community / third-party maintained Docker build** compiled from the official open-source [`tdlib/telegram-bot-api`](https://github.com/tdlib/telegram-bot-api) repository—it is **not** an official container image published by Telegram. For deployments with stricter supply-chain requirements, consider building the binary or container image directly from [`tdlib/telegram-bot-api`](https://github.com/tdlib/telegram-bot-api) source.
+:::
 
 Start both containers:
 
@@ -121,5 +126,5 @@ After `{"ok":true,"result":true}`, wait a few seconds and verify the account in 
 | :--- | :--- | :--- |
 | `SSRF blocked` when verifying `http://telegram-bot-api:8081` | FeedCourier blocks private/Docker IPs by default | Add `telegram-bot-api` to `SSRF_ALLOWLIST` (or WebUI **Settings → Network & Proxy → SSRF Allowlist**) |
 | Account verifies OK, but **`Local Bot API (2000 MiB)`** badge does not appear | `telegram-bot-api` was started without `--local`, or `api_base_url` proxies to `api.telegram.org` | Ensure `TELEGRAM_LOCAL: "1"` (or `--local` CLI flag) is enabled on `telegram-bot-api`, restart it, and click **Verify Account** again |
-| Rich Message shows **Compact Fallback** on `telegram-bot-api` | The pinned `telegram-bot-api` image predates Bot API `10.2+` (`sendRichMessage`) | Pull a newer `aiogram/telegram-bot-api` image (or use `MediaMode` / `CompactCard` routes—`2000 MiB` media uploads work regardless) |
+| Rich Message shows **Compact Fallback** on `telegram-bot-api` | The pinned `telegram-bot-api` image predates Bot API `10.2+` (`sendRichMessage`) | Pull a newer community `aiogram/telegram-bot-api` image or rebuild from [`tdlib/telegram-bot-api`](https://github.com/tdlib/telegram-bot-api) source (or use `MediaMode` / `CompactCard` routes—`2000 MiB` media uploads work regardless) |
 | Upload fails with HTTP `413 Payload Too Large` | An extra Nginx / Caddy proxy sits between FeedCourier and `telegram-bot-api` with a default body limit | Connect FeedCourier directly to `http://telegram-bot-api:8081` over the internal Docker network, or set `client_max_body_size 2100m;` on the proxy |
