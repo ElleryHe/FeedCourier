@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-27
+
+### Security
+
+- **Resolve All 13 Dependabot Alerts in Documentation Toolchain (`docs/pnpm-workspace.yaml`, `docs/pnpm-lock.yaml`, `.github/dependabot.yml`)**:
+  - Added targeted `pnpm` overrides in `docs/pnpm-workspace.yaml` (`vite@^6.4.6`, `dompurify@^3.5.0`, `katex@^0.19.0`) and refreshed `docs/pnpm-lock.yaml`, upgrading transitive `vite` (`5.4.21 → 6.4.6`, also upgrading `esbuild` from `0.21.5` to `0.25.12`), `dompurify` (`3.4.17 → 3.5.2`), and `katex` (`0.16.47 → 0.19.2`) while preserving stable `vitepress@1.6.4` and `mermaid@11`, bringing `pnpm audit` to **0 vulnerabilities** across both `docs/` and `web/`.
+  - Added a Dependabot ignore rule for `mermaid >= 12.0.0` in `.github/dependabot.yml` while `vitepress-plugin-mermaid@2.0.17` requires `mermaid` `10 || 11`.
+
+### Documentation
+
+- **Third-Party Docker Image Clarification (`docs/guide/advanced-deployment.md`, `docs/zh/guide/advanced-deployment.md`)**:
+  - Explicitly documented that `aiogram/telegram-bot-api:latest` in Pattern 1 is a community/third-party Docker build compiled from the official open-source `tdlib/telegram-bot-api` server (not an official Telegram-published container image), and noted that security-sensitive deployments can build directly from `tdlib/telegram-bot-api` source.
+
 ## [0.3.5] - 2026-12-21
 
 ### Added

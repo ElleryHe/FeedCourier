@@ -27,6 +27,11 @@ updates:
         applies-to: version-updates
         patterns:
           - "*"
+    ignore:
+      # vitepress-plugin-mermaid@2.0.17 declares peerDependencies mermaid: "10 || 11"
+      - dependency-name: "mermaid"
+        versions:
+          - ">= 12.0.0"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
