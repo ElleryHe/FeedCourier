@@ -7,6 +7,16 @@ all-features = true
 [advisories]
 version = 2
 yanked = "warn"
+ignore = [
+    # Transitive via sqlx-sqlite 0.9.1 (latest stable) which still pins libsqlite3-sys 0.37.x.
+    # CVE-2026-119375 only affects opening an untrusted DB + crafted -wal pair; FeedCourier only
+    # opens its own private DATA_DIR SQLite files. Remove once sqlx upgrades to libsqlite3-sys >= 0.39.
+    { id = "RUSTSEC-2026-0459", reason = "Blocked on upstream sqlx-sqlite > 0.9.1 upgrading libsqlite3-sys to >= 0.39; FeedCourier only opens private DATA_DIR SQLite files" },
+    # Unmaintained informational advisories; chrono/chrono-tz are required by sqlx ("chrono" feature)
+    # and rmcp/schemars. Remove once upstream crates and schedule windows migrate to jiff.
+    { id = "RUSTSEC-2026-0543", reason = "Unmaintained informational advisory; chrono is required by sqlx/rmcp/schemars" },
+    { id = "RUSTSEC-2026-0555", reason = "Unmaintained informational advisory; chrono-tz pairs with chrono for IANA schedule windows" },
+]
 
 [licenses]
 version = 2

@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowRight,
   BookOpen,
   Check,
   ChevronLeft,
@@ -47,6 +48,7 @@ import type {
   TelegramDeliveryMode,
   UpdateFeedRequest,
 } from "@/api/types";
+import type { NavSection } from "@/components/layout/AppShell";
 import {
   Badge,
   type BadgeVariant,
@@ -59,6 +61,7 @@ import {
   Input,
   Label,
   Modal,
+  QueryErrorState,
   Select,
   Switch,
   TagInput,
@@ -79,6 +82,7 @@ import {
 
 export interface FeedsViewProps {
   initialStatusFilter?: FeedHealthStatus | "all";
+  onNavigateSection?: (section: NavSection) => void;
 }
 
 type FeedSortMode = "created_desc" | "created_asc" | "name_asc" | "name_desc";
@@ -166,7 +170,10 @@ function healthBadge(
   }
 }
 
-export function FeedsView({ initialStatusFilter = "all" }: FeedsViewProps) {
+export function FeedsView({
+  initialStatusFilter = "all",
+  onNavigateSection,
+}: FeedsViewProps) {
   const { m, locale } = useI18n();
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -573,6 +580,13 @@ export function FeedsView({ initialStatusFilter = "all" }: FeedsViewProps) {
         <Card className="p-8 text-center text-xs text-zinc-500">
           {m.feeds.loading}
         </Card>
+      ) : feedsQuery.isError ? (
+        <QueryErrorState
+          label={m.feeds.loadError}
+          error={feedsQuery.error}
+          onRetry={() => void feedsQuery.refetch()}
+          isFetching={feedsQuery.isFetching}
+        />
       ) : totalItems === 0 ? (
         <EmptyState
           icon={Rss}
@@ -914,6 +928,7 @@ export function FeedsView({ initialStatusFilter = "all" }: FeedsViewProps) {
             setPreviewOpen(false);
             openCreateModal(settings);
           }}
+          onNavigateSection={onNavigateSection}
         />
       )}
 
@@ -1271,6 +1286,7 @@ function FeedPreviewModal({
   initialUseProxy,
   feedId,
   onSubscribe,
+  onNavigateSection,
 }: {
   open: boolean;
   onClose: () => void;
@@ -1284,6 +1300,7 @@ function FeedPreviewModal({
     fetch_full_content: boolean;
     use_proxy: boolean;
   }) => void;
+  onNavigateSection?: (section: NavSection) => void;
 }) {
   const { m, locale: uiLocale } = useI18n();
   const toast = useToast();
@@ -1666,9 +1683,23 @@ function FeedPreviewModal({
             </div>
 
             {allDestinations.length === 0 ? (
-              <p className="text-xs text-zinc-500">
-                {m.feeds.preview.debugNoDestination}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                <span>{m.feeds.preview.debugNoDestination}</span>
+                {onNavigateSection && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      onClose();
+                      onNavigateSection("channels");
+                    }}
+                  >
+                    {m.feeds.preview.goToChannels}
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+              </div>
             ) : (
               <>
                 <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">

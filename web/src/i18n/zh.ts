@@ -28,6 +28,10 @@ export const zhCN: Messages = {
     unexpectedError: "发生未知错误",
     invalidRegex: "正则表达式语法无效",
     requestFailedHttp: (status: number) => `请求失败（HTTP ${status}）`,
+    errorBoundaryTitle: "当前页面渲染异常",
+    errorBoundaryDesc:
+      "组件发生未预期的渲染错误。你可以尝试重试渲染当前视图，或刷新整个页面。",
+    reloadPage: "刷新页面",
   },
 
   locale: {
@@ -55,6 +59,8 @@ export const zhCN: Messages = {
     signOut: "退出登录",
     signedOut: "已退出登录",
     signOutFailed: "退出登录失败",
+    sessionExpiredTitle: "登录会话已过期",
+    sessionExpiredDesc: "请重新登录后继续操作。",
     connecting: "正在连接 FeedCourier 服务…",
     backendUnreachableTitle: "无法连接后端服务",
     backendUnreachablePrefix: "无法访问",
@@ -174,6 +180,30 @@ export const zhCN: Messages = {
     cooldownsDesc:
       "下游服务触发的速率限制等待期（SMTP 421/45x、Telegram retry_after、Notion 429），同一账号下的所有目的地共享冷却状态。",
     noCooldowns: "所有投递通道均处于正常发送状态，当前无冷却锁。",
+    cooldownsNoChannels:
+      "尚未配置任何投递通道。先添加 SMTP、Telegram 或 Notion 通道即可开始自动推送。",
+    goToChannels: "前往配置通道",
+    cooldownsUnavailable: "概览数据暂时无法加载，当前无法获取通道限流冷却状态。",
+    onboarding: {
+      title: "快速开始使用 FeedCourier",
+      subtitle: "按顺序完成以下 3 步，即可自动抓取订阅源并将更新推送到目标通道。",
+      progress: (done: number, total: number) => `已完成 ${done} / ${total}`,
+      doneBadge: "已完成",
+      stepFeedsTitle: "添加第一个订阅源",
+      stepFeedsDesc: "添加 RSS、Atom 或 JSON Feed 地址，或直接导入 OPML 订阅列表。",
+      stepFeedsCta: "添加订阅源",
+      stepChannelsTitle: "配置投递通道与目标目的地",
+      stepChannelsDesc:
+        "连接 SMTP、Telegram、Notion 或插件账号，并至少添加一个推送目的地。",
+      stepChannelsCta: "配置通道",
+      stepRoutesTitle: "创建第一条路由规则",
+      stepRoutesDesc: "将订阅源或标签关联到推送目的地，并按需设置过滤与推送时段。",
+      stepRoutesCta: "创建路由",
+      telemetryToggleTitle: "系统监控与维护面板",
+      telemetryToggleDesc: "订阅源统计、发件箱队列状态、去重缓存与在线备份。",
+      showTelemetry: "展开详情",
+      hideTelemetry: "收起详情",
+    },
     resumes: (rel: string) => `${rel}恢复`,
     maintenanceTitle: "SQLite 数据库维护",
     maintenanceDescPrefix: "立即清理已过保留期的文章正文缓存，或在线下载零停机的",
@@ -226,6 +256,7 @@ export const zhCN: Messages = {
       pageOf: (page: number, total: number) => `第 ${page} / ${total} 页`,
     },
     loading: "正在加载订阅源…",
+    loadError: "无法加载订阅源列表：",
     emptyTitle: "尚未添加任何订阅源",
     emptyFilteredTitle: "没有符合当前筛选条件的订阅源",
     emptyDesc:
@@ -344,6 +375,7 @@ export const zhCN: Messages = {
       debugTimezonePlaceholder: (sysTz: string) => `继承系统时区（${sysTz}）`,
       debugTelegramMode: "Telegram 展示模式",
       debugNoDestination: "请先创建投递账号并添加至少一个目的地，才能使用调试推送。",
+      goToChannels: "前往投递通道",
       debugInvalidTimezone: "请选择有效的 IANA 时区，或留空以继承系统时区。",
       pushLatest: "推送最新一篇",
       pushThisItem: "推送此条",
@@ -401,6 +433,7 @@ export const zhCN: Messages = {
       "该账号下尚未添加目的地。请添加一个目的地（会话、收件人组或 Notion 数据库），以便路由绑定投递。",
     publicUrlMissingBanner:
       "自动 RFC 8058 一键退订与点击验证链接需要在「系统设置」中配置 PUBLIC_URL。未配置前，邮件将回退至 mailto: 退订及手动输入 6 位验证码。",
+    configurePublicUrlBtn: "前往系统与 MCP",
     card: {
       server: "服务器：",
       fromAddress: "发件地址：",
@@ -690,6 +723,7 @@ export const zhCN: Messages = {
       "将指定订阅源或标签组绑定到投递目的地，按路由独立配置关键词/正则过滤、推送时区与 Telegram 展示模式。",
     newRoute: "新建路由",
     loading: "正在加载路由规则…",
+    loadError: "无法加载路由规则：",
     filterKindLabel: "渠道类型",
     filterAccountLabel: "所属账号",
     allKinds: "全部渠道类型",
@@ -698,6 +732,10 @@ export const zhCN: Messages = {
     emptyTitle: "尚未配置任何路由规则",
     emptyDesc:
       "创建路由规则以将订阅源（按具体订阅源或 #标签匹配）连接到已配置的 SMTP、Telegram 或 Notion 目的地。",
+    emptyNeedChannelDesc:
+      "创建第一条路由前，请先在「投递通道」中至少添加一个通道账号与推送目的地。",
+    goToChannels: "前往投递通道",
+    goToFeeds: "前往订阅源",
     emptyFilteredTitle: "没有符合当前筛选条件的路由",
     emptyFilteredDesc: "请尝试切换上方的渠道类型或所属账号筛选。",
     createFirst: "创建第一条路由",
@@ -750,6 +788,7 @@ export const zhCN: Messages = {
       namePlaceholder: "技术订阅 → Telegram 富文本",
       destinationLabel: "目标投递目的地",
       noDestinationsOption: "— 请先在投递通道页面添加目的地 —",
+      noDestinationsHint: "路由需要绑定推送目的地，请先创建通道账号与目的地。",
       sourceHeading: "来源匹配条件（指定订阅源 或 匹配标签）",
       selectAll: (count: number) => `全选（${count}）`,
       matchTagsLabel: "匹配标签（命中任一标签的订阅源自动纳入）",
@@ -1302,6 +1341,8 @@ export const zhCN: Messages = {
     issueToken: "签发令牌",
     errEmptyTokenLabel: "请填写便于识别的令牌名称（如 Claude Desktop）。",
     loadingTokens: "正在加载 MCP 令牌…",
+    loadError: "无法加载系统设置：",
+    loadTokensError: "无法加载 MCP 令牌列表：",
     emptyTokensInline:
       "尚未签发任何 MCP 令牌。在上方创建一个只读或管理令牌，即可接入 Claude Desktop、Grok Build 等客户端。",
     colName: "名称",
@@ -1320,6 +1361,7 @@ export const zhCN: Messages = {
     revealDesc:
       "SQLite 数据库仅保存令牌的 SHA-256 哈希摘要，关闭此弹窗后将无法再次查看完整明文令牌。",
     revealConfirm: "我已妥善保存",
+    revealAckLabel: "我已复制或妥善保存此明文令牌，知晓关闭后无法再次查看。",
     plaintextLabel: (scope: string) => `Bearer 明文令牌（${scope}）`,
     copyToken: "复制令牌",
     clientJsonLabel: "客户端接入配置",
@@ -1341,6 +1383,7 @@ export const zhCN: Messages = {
       title: "账户与安全",
       desc: "修改管理员用户名与密码，并通过 TOTP 两步验证加固登录。",
       loading: "正在加载账户信息…",
+      loadError: "无法加载账户安全信息：",
       usernameLabel: "用户名",
       usernameEnvPrefix: "用户名由环境变量",
       usernameEnvSuffix: "托管，每次重启都会覆盖已保存的值；如需修改请调整该环境变量。",
@@ -1387,6 +1430,7 @@ export const zhCN: Messages = {
       codesDownload: "下载 .txt",
       codesCopied: "备用恢复码已复制",
       codesSaved: "我已妥善保存",
+      codesAckLabel: "我已妥善保存全部备用恢复码，知晓关闭后无法再次查看。",
       regenTitle: "重新生成恢复码",
       regenDesc: "将签发 10 条新的恢复码，并使所有旧恢复码立即永久失效。",
       regenConfirm: "重新生成",

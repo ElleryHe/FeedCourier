@@ -22,9 +22,11 @@ FeedCourier 使用 GitHub Actions 流水线（`.github/workflows/ci.yml` 与 `.g
    - 执行 `cargo test --all-targets` 单元与集成测试（覆盖四级去重、SSRF 拦截、DNS Rebinding、租约恢复、三大通道协议与 MCP 提示词注入防护）；
    - 执行 `cargo build --release --locked` 验证 Release 构建。
 3. **开源许可证与供应链审计（`license-audit`）**：
-   - 运行 `cargo-deny check licenses bans sources`，验证所有第三方 Crate 依赖与主程序 `AGPL-3.0` 及子库 `telegram-rich`（`MIT OR Apache-2.0`）许可证兼容。
+   - 运行 `cargo deny check advisories licenses bans sources`，校验 RustSec 安全公告、yanked crate 以及所有第三方 Crate 依赖与主程序 `AGPL-3.0` 和子库 `telegram-rich`（`MIT OR Apache-2.0`）的许可证兼容性。
 4. **VitePress 双语文档站构建与死链检测（`docs`）**：
    - 运行 `pnpm --dir docs build`，通过 VitePress 构建期死链检测排查中英文内部断链或语法错误。
+5. **容器入口校验与合入总门禁（`docker-web-stage` & `CI Gate`）**：
+   - 验证 `docker-entrypoint.sh` 降权逻辑与 Dockerfile 构建阶段，最终通过 **`CI Gate`** 汇总任务（`if: always()`）要求上述全部 5 个任务均为 `success` 才放行；在 `main` 分支的 `protect-main` 规则集中将其设为必需状态检查，防止失败构建合入并触发自动发版。
 
 ---
 
@@ -60,6 +62,9 @@ flowchart LR
   - `<major>.<minor>`（如 `0.3`）
   - `<major>`（自 `1.0.0` 正式版起启用）
   - `latest`（仅对不带 `-rc` / `-beta` / `-alpha` 后缀的正式版标签更新）
+- **发布环境隔离与标签保护**：
+  - `docker-build`、`docker` 与 `release` 任务绑定至 **`release`** GitHub Environment，可在仓库设置中限制仅 `main` 分支与 `v*.*.*` 标签可部署并将 Docker Hub 凭据收口到该环境；
+  - 建议配置 `v*.*.*` Tag Ruleset 禁止删除与覆盖既有版本标签（保持 `github-actions[bot]` 创建新标签的权限）。
 
 ### 第三步：自动打标、`CHANGELOG.md` 提取与 `SHA256SUMS.txt` 发布
 - 当四平台二进制包与多架构容器镜像**全部构建成功**后，`release` 任务才会在当前 `main` 提交上自动创建并推送附注标签 `v<version>`（避免中途构建失败留下残缺标签，且使用内置 `GITHUB_TOKEN` 推送不会重复触发二次流水线）；

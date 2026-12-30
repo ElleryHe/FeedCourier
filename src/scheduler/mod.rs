@@ -56,6 +56,9 @@ pub const DEFAULT_MAX_DELIVERY_ATTEMPTS: i64 = 6;
 /// Default maximum concurrent feed polls per poller tick.
 pub const DEFAULT_FEED_POLL_CONCURRENCY: usize = 4;
 
+/// Default maximum concurrent in-flight outbox deliveries across distinct credential groups.
+pub const DEFAULT_OUTBOX_CONCURRENCY: usize = 4;
+
 /// Default maximum due feeds claimed per poller tick.
 pub const DEFAULT_DUE_FEED_BATCH_LIMIT: i64 = 64;
 
@@ -348,6 +351,7 @@ struct DispatcherInner {
     task_lease_secs: i64,
     max_delivery_attempts: i64,
     poll_concurrency: usize,
+    outbox_concurrency: usize,
     poller_tick: Duration,
     outbox_tick: Duration,
     maintenance_tick: Duration,
@@ -395,6 +399,7 @@ impl Clone for DispatcherInner {
             task_lease_secs: self.task_lease_secs,
             max_delivery_attempts: self.max_delivery_attempts,
             poll_concurrency: self.poll_concurrency,
+            outbox_concurrency: self.outbox_concurrency,
             poller_tick: self.poller_tick,
             outbox_tick: self.outbox_tick,
             maintenance_tick: self.maintenance_tick,
@@ -426,6 +431,7 @@ impl fmt::Debug for DeliveryDispatcher {
             .field("task_lease_secs", &self.inner.task_lease_secs)
             .field("max_delivery_attempts", &self.inner.max_delivery_attempts)
             .field("poll_concurrency", &self.inner.poll_concurrency)
+            .field("outbox_concurrency", &self.inner.outbox_concurrency)
             .finish()
     }
 }
@@ -487,6 +493,7 @@ impl DeliveryDispatcher {
                 task_lease_secs: DEFAULT_TASK_LEASE_SECS,
                 max_delivery_attempts: DEFAULT_MAX_DELIVERY_ATTEMPTS,
                 poll_concurrency: DEFAULT_FEED_POLL_CONCURRENCY,
+                outbox_concurrency: DEFAULT_OUTBOX_CONCURRENCY,
                 poller_tick: DEFAULT_POLLER_TICK,
                 outbox_tick: DEFAULT_OUTBOX_TICK,
                 maintenance_tick: DEFAULT_MAINTENANCE_TICK,
@@ -622,6 +629,13 @@ impl DeliveryDispatcher {
     pub fn with_poll_concurrency(mut self, concurrency: usize) -> Self {
         let inner = Arc::make_mut(&mut self.inner);
         inner.poll_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Override maximum concurrent in-flight outbox deliveries across distinct credential groups.
+    pub fn with_outbox_concurrency(mut self, concurrency: usize) -> Self {
+        let inner = Arc::make_mut(&mut self.inner);
+        inner.outbox_concurrency = concurrency.max(1);
         self
     }
 
@@ -860,20 +874,27 @@ impl DeliveryDispatcher {
     /// Returns `Ok(true)` if a task was claimed and transitioned (`delivered`, `deferred`,
     /// `retrying`, or `dead_letter`), or `Ok(false)` when no eligible task is currently due.
     pub async fn process_next_outbox_task(&self) -> AppResult<bool> {
+        let Some((task, now)) = self.claim_next_eligible_outbox_task().await? else {
+            return Ok(false);
+        };
+        self.run_claimed_outbox_task(task, now).await
+    }
+
+    async fn claim_next_eligible_outbox_task(&self) -> AppResult<Option<(DeliveryTask, i64)>> {
         let now = now_unix();
         let queue_state = self.inner.db.effective_outbox_queue_state(now).await?;
         if queue_state.is_blocking(now) {
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(task) = self
+        let task = self
             .inner
             .db
             .claim_next_delivery_task(now, self.inner.task_lease_secs)
-            .await?
-        else {
-            return Ok(false);
-        };
+            .await?;
+        Ok(task.map(|t| (t, now)))
+    }
 
+    async fn run_claimed_outbox_task(&self, task: DeliveryTask, now: i64) -> AppResult<bool> {
         let existing_checkpoint = match task.checkpoint() {
             Ok(cp) => cp,
             Err(err) => {
@@ -1734,13 +1755,15 @@ impl DeliveryDispatcher {
         })
     }
 
-    /// Drain up to `max_tasks` currently due outbox tasks sequentially.
+    /// Drain up to `max_tasks` currently due outbox tasks with bounded concurrency across
+    /// distinct `credential_group_key` values.
     pub async fn drain_due_outbox_tasks(&self, max_tasks: usize) -> AppResult<usize> {
         self.drain_due_outbox_tasks_inner(max_tasks, None).await
     }
 
-    /// Drain up to `max_tasks` currently due outbox tasks sequentially, checking `cancel` before
-    /// claiming each task so graceful shutdown finishes the current delivery without starting another.
+    /// Drain up to `max_tasks` currently due outbox tasks with bounded concurrency across
+    /// distinct `credential_group_key` values, checking `cancel` before claiming each task so
+    /// graceful shutdown lets in-flight deliveries finish without claiming new ones.
     pub async fn drain_due_outbox_tasks_cancellable(
         &self,
         max_tasks: usize,
@@ -1755,16 +1778,99 @@ impl DeliveryDispatcher {
         max_tasks: usize,
         cancel: Option<&CancellationToken>,
     ) -> AppResult<usize> {
-        let mut processed = 0usize;
-        while processed < max_tasks {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                break;
-            }
-            if !self.process_next_outbox_task().await? {
-                break;
-            }
-            processed += 1;
+        if max_tasks == 0 {
+            return Ok(0);
         }
+
+        let concurrency = self.inner.outbox_concurrency.max(1).min(max_tasks);
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut join_set: tokio::task::JoinSet<AppResult<bool>> = tokio::task::JoinSet::new();
+        let mut claimed = 0usize;
+        let mut processed = 0usize;
+        let mut first_err: Option<AppError> = None;
+
+        loop {
+            let cancelled = cancel.is_some_and(CancellationToken::is_cancelled);
+
+            // Claim eligible tasks while worker slots and batch budget remain.
+            while !cancelled && first_err.is_none() && claimed < max_tasks {
+                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                    break;
+                };
+                match self.claim_next_eligible_outbox_task().await {
+                    Ok(Some((task, now))) => {
+                        claimed += 1;
+                        let dispatcher = self.clone();
+                        join_set.spawn(async move {
+                            let _permit = permit;
+                            dispatcher.run_claimed_outbox_task(task, now).await
+                        });
+                    }
+                    Ok(None) => {
+                        drop(permit);
+                        break;
+                    }
+                    Err(err) => {
+                        drop(permit);
+                        first_err = Some(err);
+                        break;
+                    }
+                }
+            }
+
+            if join_set.is_empty() {
+                break;
+            }
+
+            // Wait for any in-flight delivery to finish (releasing its credential group and
+            // worker slot for immediate re-claim). If free slots remain, also wake immediately
+            // when newly enqueued tasks or queue resume trigger `outbox_wakeup`.
+            let can_claim_more = !cancelled
+                && first_err.is_none()
+                && claimed < max_tasks
+                && semaphore.available_permits() > 0;
+
+            let completed = if can_claim_more {
+                tokio::select! {
+                    biased;
+                    res = join_set.join_next() => res,
+                    _ = self.inner.outbox_wakeup.notified() => None,
+                }
+            } else {
+                join_set.join_next().await
+            };
+
+            if let Some(join_res) = completed {
+                match join_res {
+                    Ok(Ok(true)) => {
+                        processed += 1;
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(err)) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    Err(join_err) => {
+                        if join_err.is_panic() {
+                            self.inner
+                                .outbox_panics
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        error!(error = %join_err, "outbox worker task failed unexpectedly");
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        if claimed >= max_tasks && !cancel.is_some_and(CancellationToken::is_cancelled) {
+            self.notify_outbox();
+        }
+
         Ok(processed)
     }
 

@@ -98,7 +98,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-          command-arguments: licenses bans sources
+          command-arguments: advisories licenses bans sources
 
   docs:
     name: Docs Site (VitePress & Links)
@@ -167,3 +167,40 @@ jobs:
             grep -q "^version = \"0.0.0\"$" /recipe/Cargo.toml
             awk "/^name = \"feedcourier\"\$/{f=1;next} f && /^version = /{exit (\$0 != \"version = \\\"0.0.0\\\"\")}" /recipe/Cargo.lock
           '
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-24.04
+    needs:
+      - web
+      - rust
+      - license-audit
+      - docs
+      - docker-web-stage
+    if: always()
+    steps:
+      - name: Verify all required CI checks passed
+        env:
+          WEB_RESULT: ${{ needs.web.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
+          LICENSE_AUDIT_RESULT: ${{ needs.license-audit.result }}
+          DOCS_RESULT: ${{ needs.docs.result }}
+          DOCKER_WEB_STAGE_RESULT: ${{ needs.docker-web-stage.result }}
+        run: |
+          set -euo pipefail
+          echo "web=${WEB_RESULT}"
+          echo "rust=${RUST_RESULT}"
+          echo "license-audit=${LICENSE_AUDIT_RESULT}"
+          echo "docs=${DOCS_RESULT}"
+          echo "docker-web-stage=${DOCKER_WEB_STAGE_RESULT}"
+          for result in \
+            "${WEB_RESULT}" \
+            "${RUST_RESULT}" \
+            "${LICENSE_AUDIT_RESULT}" \
+            "${DOCS_RESULT}" \
+            "${DOCKER_WEB_STAGE_RESULT}"; do
+            if [[ "${result}" != "success" ]]; then
+              echo "::error::One or more required CI jobs did not succeed."
+              exit 1
+            fi
+          done

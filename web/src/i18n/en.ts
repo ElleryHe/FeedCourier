@@ -26,6 +26,10 @@ export const en = {
     unexpectedError: "Unexpected error occurred",
     invalidRegex: "Invalid regular expression",
     requestFailedHttp: (status: number) => `Request failed with HTTP ${status}`,
+    errorBoundaryTitle: "Something went wrong in this view",
+    errorBoundaryDesc:
+      "An unexpected rendering error occurred. You can retry rendering this view or reload the page.",
+    reloadPage: "Reload Page",
   },
 
   locale: {
@@ -53,6 +57,8 @@ export const en = {
     signOut: "Sign out",
     signedOut: "Signed out",
     signOutFailed: "Sign out failed",
+    sessionExpiredTitle: "Session expired",
+    sessionExpiredDesc: "Please sign in again to continue.",
     connecting: "Connecting to FeedCourier…",
     backendUnreachableTitle: "Backend API Unreachable",
     backendUnreachablePrefix: "Could not reach",
@@ -176,6 +182,35 @@ export const en = {
       "Downstream rate-limit pauses (SMTP 421/45x, Telegram retry_after, Notion 429) shared across all destinations of the same account.",
     noCooldowns:
       "All delivery channels are sending normally — no active cooldowns.",
+    cooldownsNoChannels:
+      "No delivery channels configured yet. Add an SMTP, Telegram, or Notion channel to start delivering updates.",
+    goToChannels: "Configure Channels",
+    cooldownsUnavailable:
+      "Channel cooldown status is temporarily unavailable while overview metrics cannot be loaded.",
+    onboarding: {
+      title: "Get Started with FeedCourier",
+      subtitle:
+        "Complete these three steps to fetch your first feed and deliver updates automatically.",
+      progress: (done: number, total: number) => `${done} of ${total} completed`,
+      doneBadge: "Done",
+      stepFeedsTitle: "Add a subscription feed",
+      stepFeedsDesc:
+        "Subscribe to an RSS, Atom, or JSON Feed URL, or import an OPML file.",
+      stepFeedsCta: "Add Feed",
+      stepChannelsTitle: "Configure a delivery channel and destination",
+      stepChannelsDesc:
+        "Connect an SMTP, Telegram, Notion, or plugin account and add at least one destination.",
+      stepChannelsCta: "Set Up Channel",
+      stepRoutesTitle: "Create your first routing rule",
+      stepRoutesDesc:
+        "Link your feeds or tags to a delivery destination with optional filters and schedules.",
+      stepRoutesCta: "Create Route",
+      telemetryToggleTitle: "System Telemetry & Maintenance",
+      telemetryToggleDesc:
+        "Subscription counts, delivery queue status, deduplication store, and backups.",
+      showTelemetry: "Show details",
+      hideTelemetry: "Hide details",
+    },
     resumes: (rel: string) => `Resumes ${rel}`,
     maintenanceTitle: "SQLite WAL Maintenance",
     maintenanceDescPrefix: "Clean up expired article bodies immediately or download an online",
@@ -228,6 +263,7 @@ export const en = {
       pageOf: (page: number, total: number) => `Page ${page} / ${total}`,
     },
     loading: "Loading subscriptions…",
+    loadError: "Unable to load subscriptions:",
     emptyTitle: "No feeds configured yet",
     emptyFilteredTitle: "No feeds match your current filter",
     emptyDesc:
@@ -351,6 +387,7 @@ export const en = {
       debugTelegramMode: "Telegram mode",
       debugNoDestination:
         "Create a delivery account with at least one destination first to use debug push.",
+      goToChannels: "Go to Channels",
       debugInvalidTimezone:
         "Select a valid IANA timezone or leave blank to inherit the system timezone.",
       pushLatest: "Push Latest",
@@ -411,6 +448,7 @@ export const en = {
       "No destinations attached yet. Add a destination (chat, recipient list, or Notion database) so routes can deliver through this account.",
     publicUrlMissingBanner:
       "Automatic RFC 8058 one-click unsubscribe and verification links require PUBLIC_URL in System Settings. Until configured, emails fall back to mailto: unsubscribe and manual 6-digit verification codes.",
+    configurePublicUrlBtn: "Open System & MCP",
     card: {
       server: "Server:",
       fromAddress: "From:",
@@ -711,6 +749,7 @@ export const en = {
       "Connect feeds or tag groups to delivery destinations with keyword/regex filters, per-route timezone, and Telegram presentation modes.",
     newRoute: "New Route",
     loading: "Loading routing rules…",
+    loadError: "Unable to load routing rules:",
     filterKindLabel: "Channel type",
     filterAccountLabel: "Account",
     allKinds: "All channel types",
@@ -719,6 +758,10 @@ export const en = {
     emptyTitle: "No delivery routes configured",
     emptyDesc:
       "Create a route to connect subscriptions (by feed selection or #tags) to an SMTP, Telegram, or Notion destination.",
+    emptyNeedChannelDesc:
+      "Before creating your first route, add at least one delivery channel and destination under Channels.",
+    goToChannels: "Go to Channels",
+    goToFeeds: "Go to Feeds",
     emptyFilteredTitle: "No routes match your current filter",
     emptyFilteredDesc:
       "Try switching the channel type or account filter above.",
@@ -774,6 +817,8 @@ export const en = {
       namePlaceholder: "Tech Feeds → Telegram",
       destinationLabel: "Target Destination",
       noDestinationsOption: "— Configure a channel destination first —",
+      noDestinationsHint:
+        "Routes need a target destination. Create a channel and destination first.",
       sourceHeading: "Source Selector (Explicit Feeds OR Tag Match)",
       selectAll: (count: number) => `Select all (${count})`,
       matchTagsLabel: "Match Tags",
@@ -1364,6 +1409,8 @@ export const en = {
     errEmptyTokenLabel:
       "Enter a descriptive token label (e.g. Claude Desktop).",
     loadingTokens: "Loading MCP tokens…",
+    loadError: "Unable to load system settings:",
+    loadTokensError: "Unable to load MCP tokens:",
     emptyTokensInline:
       "No MCP tokens issued yet. Create a readonly or admin token above to connect Claude Desktop, Grok Build, or another MCP client.",
     colName: "Name",
@@ -1382,6 +1429,8 @@ export const en = {
     revealDesc:
       "Only the SHA-256 hash is stored in SQLite. This plaintext token is shown only once.",
     revealConfirm: "I Have Saved This Token",
+    revealAckLabel:
+      "I have copied or saved this token securely and understand it cannot be shown again.",
     plaintextLabel: (scope: string) => `Plaintext Bearer Token (${scope})`,
     copyToken: "Copy Token",
     clientJsonLabel: "Client Configuration",
@@ -1403,6 +1452,7 @@ export const en = {
       title: "Account & Security",
       desc: "Change the administrator username and password, and protect sign-in with TOTP two-factor authentication.",
       loading: "Loading account…",
+      loadError: "Unable to load account settings:",
       usernameLabel: "Username",
       usernameEnvPrefix: "Managed by the",
       usernameEnvSuffix:
@@ -1455,6 +1505,8 @@ export const en = {
       codesDownload: "Download .txt",
       codesCopied: "Recovery codes copied",
       codesSaved: "I've Saved These Codes",
+      codesAckLabel:
+        "I have saved all recovery codes securely and understand they will not be shown again.",
       regenTitle: "Regenerate Recovery Codes",
       regenDesc:
         "Issues 10 new codes and permanently invalidates all existing ones.",

@@ -1863,3 +1863,136 @@ async fn migration_0005_preserves_delivery_tasks_sequence_and_captures_pre_v0_3_
 
     db.close().await;
 }
+
+#[tokio::test]
+async fn list_delivery_task_details_uses_status_id_composite_index_without_temp_btree() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("tasks_index.db");
+    let db = Database::connect(&db_path, 2).await.expect("connect db");
+
+    let feed = db
+        .create_feed(&NewFeed::new("https://example.com/rss.xml"))
+        .await
+        .expect("create feed");
+    let channel = db
+        .create_channel(&NewChannel {
+            name: "Index Channel".to_string(),
+            kind: ChannelKind::Telegram,
+            encrypted_config: vec![1, 2, 3],
+            credential_group_key: "tg_idx_group".to_string(),
+            capabilities_json: "{}".to_string(),
+            min_interval_secs: 5,
+            jitter_max_secs: 0,
+            hourly_quota: None,
+            daily_quota: None,
+            use_proxy: false,
+            enabled: true,
+        })
+        .await
+        .expect("create channel");
+    let dest = db
+        .create_destination(&NewDestination {
+            channel_id: channel.id,
+            name: "Index Dest".to_string(),
+            encrypted_config: vec![4, 5, 6],
+            enabled: true,
+        })
+        .await
+        .expect("create dest");
+    let route = db
+        .create_route(&NewRoute {
+            name: "Index Route".to_string(),
+            feed_ids: vec![feed.id],
+            match_tags: vec![],
+            channel_id: channel.id,
+            destination_id: dest.id,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            include_regex: None,
+            exclude_regex: None,
+            options: RouteOptions::default(),
+            enabled: true,
+        })
+        .await
+        .expect("create route");
+
+    let mut delivered_ids = Vec::new();
+    for idx in 1..=5 {
+        let EntryInsertOutcome::Inserted(entry) = db
+            .insert_entry_if_new(&NewEntry {
+                feed_id: feed.id,
+                fingerprint_sha256: sample_fingerprint(&format!("idx-task-entry-{idx}")),
+                published_at: Some(1_700_000_000 + idx),
+                discovered_at: 1_700_000_000 + idx,
+                title: Some(format!("Task Entry {idx}")),
+                canonical_url: None,
+                author: None,
+                content_html: Some("<p>body</p>".to_string()),
+                first_sentence: None,
+                summary_text: None,
+                media: vec![],
+            })
+            .await
+            .expect("insert entry")
+        else {
+            panic!("unexpected duplicate");
+        };
+        let task = db
+            .enqueue_delivery_task(route.id, channel.id, dest.id, entry.id, 1_700_000_000 + idx)
+            .await
+            .unwrap()
+            .unwrap();
+        if idx <= 4 {
+            db.mark_task_delivered(task.id, 1_700_000_100 + idx, Some(200), None, None)
+                .await
+                .unwrap();
+            delivered_ids.push(task.id);
+        }
+    }
+
+    // Verify EXPLAIN QUERY PLAN uses `idx_delivery_tasks_status_id` with zero temp B-tree sort.
+    let plan_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        r#"
+        EXPLAIN QUERY PLAN
+        SELECT dt.id
+        FROM delivery_tasks dt
+        JOIN routes r ON r.id = dt.route_id
+        JOIN channels c ON c.id = dt.channel_id
+        JOIN channel_destinations cd ON cd.id = dt.destination_id
+        JOIN entries e ON e.id = dt.entry_id
+        WHERE dt.status = ?1
+        ORDER BY dt.id DESC
+        LIMIT ?2
+        "#,
+    )
+    .bind(DeliveryTaskStatus::Delivered)
+    .bind(2_i64)
+    .fetch_all(db.read_pool())
+    .await
+    .expect("explain query plan");
+
+    let details: Vec<&str> = plan_rows.iter().map(|r| r.3.as_str()).collect();
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("idx_delivery_tasks_status_id")),
+        "expected idx_delivery_tasks_status_id in query plan, got: {details:?}"
+    );
+    assert!(
+        !details
+            .iter()
+            .any(|d| d.contains("USE TEMP B-TREE FOR ORDER BY")),
+        "unexpected temp B-tree sort in query plan: {details:?}"
+    );
+
+    // Verify functional DESC ordering & pagination remain exact.
+    let page = db
+        .list_delivery_task_details(Some(DeliveryTaskStatus::Delivered), 2)
+        .await
+        .expect("list delivered tasks");
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].id, delivered_ids[3]);
+    assert_eq!(page[1].id, delivered_ids[2]);
+
+    db.close().await;
+}

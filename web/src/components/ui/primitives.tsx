@@ -1,4 +1,4 @@
-import { Loader2, type LucideIcon, Plus, X } from "lucide-react";
+import { AlertTriangle, Loader2, type LucideIcon, Plus, RefreshCw, X } from "lucide-react";
 import {
   type ButtonHTMLAttributes,
   type HTMLAttributes,
@@ -9,11 +9,12 @@ import {
   type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
   useEffect,
+  useRef,
   useState,
 } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "@/i18n";
-import { cn } from "@/lib/utils";
+import { cn, errorMessage } from "@/lib/utils";
 
 // ---------------------------------------------------------------------------
 // Button
@@ -223,11 +224,94 @@ export function FieldHint({
 }
 
 export function FieldError({ message }: { message?: string | null }) {
+  const ref = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    if (!message || !ref.current) return;
+    if (typeof ref.current.scrollIntoView === "function") {
+      ref.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [message]);
+
   if (!message) return null;
   return (
-    <p className="mt-1 text-xs font-medium text-rose-600 dark:text-rose-400">
+    <p
+      ref={ref}
+      role="alert"
+      className="mt-1 text-xs font-medium text-rose-600 dark:text-rose-400"
+    >
       {message}
     </p>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// QueryErrorState
+// ---------------------------------------------------------------------------
+
+export interface QueryErrorStateProps {
+  label: string;
+  error: unknown;
+  onRetry: () => void;
+  isFetching?: boolean;
+  variant?: "card" | "inline";
+  className?: string;
+}
+
+export function QueryErrorState({
+  label,
+  error,
+  onRetry,
+  isFetching = false,
+  variant = "card",
+  className,
+}: QueryErrorStateProps) {
+  const { m } = useI18n();
+  const detail = errorMessage(error);
+  const body = (
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex min-w-0 items-center gap-2.5 text-xs text-rose-700 dark:text-rose-300">
+        <AlertTriangle className="h-4 w-4 shrink-0" />
+        <span className="break-words">
+          {label} {detail}
+        </span>
+      </div>
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={onRetry}
+        loading={isFetching}
+      >
+        <RefreshCw className="h-3.5 w-3.5" />
+        {m.common.retry}
+      </Button>
+    </div>
+  );
+
+  if (variant === "inline") {
+    return (
+      <div
+        role="alert"
+        className={cn(
+          "rounded-lg border border-rose-200 bg-rose-50/50 px-3.5 py-3 dark:border-rose-900/60 dark:bg-rose-950/20",
+          className,
+        )}
+      >
+        {body}
+      </div>
+    );
+  }
+
+  return (
+    <Card
+      role="alert"
+      className={cn(
+        "border-rose-200 bg-rose-50/50 p-4 dark:border-rose-900/60 dark:bg-rose-950/20",
+        className,
+      )}
+    >
+      {body}
+    </Card>
   );
 }
 
@@ -462,6 +546,7 @@ export interface ModalProps {
   title: string;
   description?: string;
   size?: "sm" | "md" | "lg" | "xl" | "2xl";
+  dismissible?: boolean;
   children: ReactNode;
   footer?: ReactNode;
 }
@@ -480,15 +565,20 @@ export function Modal({
   title,
   description,
   size = "lg",
+  dismissible = true,
   children,
   footer,
 }: ModalProps) {
   const { m } = useI18n();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
     const handleKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && dismissible) {
+        onCloseRef.current();
+      }
     };
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
@@ -497,7 +587,7 @@ export function Modal({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", handleKey);
     };
-  }, [open, onClose]);
+  }, [open, dismissible]);
 
   if (!open) return null;
 
@@ -505,7 +595,7 @@ export function Modal({
     <div className="fixed inset-0 z-40 flex items-center justify-center p-4 sm:p-6">
       <div
         className="fixed inset-0 bg-zinc-950/50 backdrop-blur-[2px]"
-        onClick={onClose}
+        onClick={dismissible ? () => onCloseRef.current() : undefined}
         aria-hidden="true"
       />
       <div
@@ -528,14 +618,16 @@ export function Modal({
               </p>
             )}
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={m.common.closeDialog}
-            className="rounded-md p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          {dismissible && (
+            <button
+              type="button"
+              onClick={() => onCloseRef.current()}
+              aria-label={m.common.closeDialog}
+              className="rounded-md p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
         <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
         {footer && (
@@ -581,6 +673,7 @@ export function ConfirmDialog({
       onClose={onClose}
       title={title}
       size="sm"
+      dismissible={!loading}
       footer={
         <>
           <Button variant="outline" onClick={onClose} disabled={loading}>

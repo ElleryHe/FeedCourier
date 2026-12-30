@@ -73,7 +73,7 @@ Takes an empty object `{}` (no parameters).
     {
       "id": "link-rewrite",
       "name": "Link Rewrite (YOURLS)",
-      "version": "0.3.6",
+      "version": "0.3.7",
       "api_version": "1",
       "kind": "processor",
       "runtime": "builtin",

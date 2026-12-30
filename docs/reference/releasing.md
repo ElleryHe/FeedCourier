@@ -24,7 +24,10 @@ Every push to `main` or `develop` and every pull request runs:
    - `cargo clippy --all-targets --locked -- -D warnings`
    - `cargo test --all-targets --locked` (unit and integration tests covering 4-tier deduplication, `NOT EXISTS` GC, SSRF connect-time guards, SMTP `Force-From`, Telegram 10.4 modes, Notion `2026-03-11` Markdown v2, REST API, and MCP tools)
 4. **License & Dependency Supply-Chain Audit**:
-   - `cargo deny check` (`deny.toml` verifying `AGPL-3.0` compatibility and advisory checks)
+   - `cargo deny check advisories licenses bans sources` (`deny.toml` verifying RustSec advisories, yanked crates, `AGPL-3.0` compatibility, bans, and sources)
+5. **Dockerfile & Entrypoint Check (`docker-web-stage`)** and **Merge Gate (`CI Gate`)**:
+   - Verifies `docker-entrypoint.sh` privilege drop and Docker build stages, then aggregates all five jobs into the single **`CI Gate`** check (`if: always()`).
+   - Configure the `protect-main` branch ruleset on `main` to require **`CI Gate`** (with up-to-date branch enforcement) so unverified pull requests cannot merge and trigger automated releases.
 
 ---
 
@@ -69,6 +72,9 @@ In parallel, `docker-build` compiles `linux/amd64` natively on `ubuntu-24.04` an
   - `DOCKERHUB_USERNAME` *(Secret)* — Docker Hub account username.
   - `DOCKERHUB_TOKEN` *(Secret)* — Docker Hub Personal Access Token (`Read & Write` scope).
   - `DOCKERHUB_REPO` *(Optional Variable)* — Overrides the target repository name (defaults to `<DOCKERHUB_USERNAME>/feedcourier`).
+- **Publishing Environment & Tag Protection**:
+  - `docker-build`, `docker`, and `release` target the **`release`** GitHub Environment so Docker Hub credentials and release publishing can be scoped strictly to `main` and `v*.*.*` tags via Environment deployment rules.
+  - Protect `v*.*.*` tags with a GitHub Tag Ruleset blocking tag deletions and updates (while allowing `github-actions[bot]` to create new release tags on `main`).
 
 ---
 

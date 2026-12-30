@@ -15,7 +15,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.ref }}
@@ -299,6 +299,7 @@ jobs:
 
   docker-build:
     name: Container Image (${{ matrix.platform }})
+    environment: release
     runs-on: ${{ matrix.os }}
     needs:
       - prepare
@@ -389,6 +390,7 @@ jobs:
 
   docker:
     name: Multi-Arch Container Manifest (Docker Hub)
+    environment: release
     runs-on: ubuntu-24.04
     needs:
       - prepare
@@ -465,7 +467,10 @@ jobs:
 
   release:
     name: Publish Git Tag & GitHub Release
+    environment: release
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     needs:
       - prepare
       - binaries

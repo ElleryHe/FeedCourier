@@ -4275,3 +4275,338 @@ async fn paused_queue_titleless_entry_reports_unpurged_summary_and_delivers_on_r
     assert_eq!(done.status, DeliveryTaskStatus::Delivered);
     assert_eq!(done.last_status_code, Some(200));
 }
+
+#[tokio::test]
+async fn concurrent_outbox_workers_bypass_stalled_channel_and_serialize_shared_credential_group() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    // 1. Barrier-controlled local Telegram Bot API mock:
+    //    - `/botSLOW_TOKEN/...` notifies `slow_started` and blocks until `release_slow` fires.
+    //    - `/botFAST_TOKEN/...` responds immediately with 200 OK.
+    //    - `/botSHARED_TOKEN/...` tracks active concurrent requests (asserting max == 1) and
+    //      sleeps briefly so any concurrent claim on the same credential group would collide.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let api_base = format!("http://{addr}");
+
+    let slow_started = Arc::new(Notify::new());
+    let release_slow = Arc::new(Notify::new());
+    let shared_in_flight = Arc::new(AtomicUsize::new(0));
+    let shared_max_in_flight = Arc::new(AtomicUsize::new(0));
+    let shared_completed = Arc::new(AtomicUsize::new(0));
+
+    let srv_slow_started = Arc::clone(&slow_started);
+    let srv_release_slow = Arc::clone(&release_slow);
+    let srv_shared_in_flight = Arc::clone(&shared_in_flight);
+    let srv_shared_max = Arc::clone(&shared_max_in_flight);
+    let srv_shared_completed = Arc::clone(&shared_completed);
+
+    let mock_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let slow_started = Arc::clone(&srv_slow_started);
+            let release_slow = Arc::clone(&srv_release_slow);
+            let shared_in_flight = Arc::clone(&srv_shared_in_flight);
+            let shared_max = Arc::clone(&srv_shared_max);
+            let shared_completed = Arc::clone(&srv_shared_completed);
+
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+
+                if req.contains("/botSLOW_TOKEN/") {
+                    slow_started.notify_one();
+                    release_slow.notified().await;
+                } else if req.contains("/botSHARED_TOKEN/") {
+                    let cur = shared_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    shared_max.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    shared_in_flight.fetch_sub(1, Ordering::SeqCst);
+                    shared_completed.fetch_add(1, Ordering::SeqCst);
+                }
+
+                let body = r#"{"ok":true,"result":{"message_id":42}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+
+    let h = TestHarness::with_builder(|d| {
+        let mut net = d.http().settings();
+        net.ssrf_allowlist = vec!["127.0.0.1".to_string()];
+        let http = ProtectedHttpClient::new(net).expect("loopback http");
+        let media = Arc::new(ProtectedMediaFetcher::new(http.clone()));
+        let tg = feedcourier::channels::telegram::TelegramSender::with_ssrf(
+            None,
+            media,
+            http.ssrf_policy(),
+            http.ssrf_dns_resolver(),
+        );
+        d.with_telegram_sender(tg).with_outbox_concurrency(4)
+    })
+    .await;
+
+    let now = now_unix();
+    let feed =
+        h.db.create_feed(&NewFeed::new("https://example.com/concurrent.xml"))
+            .await
+            .unwrap();
+
+    // Helper to create a Telegram channel + destination + route.
+    let create_tg_pipeline = |name: &str, token: &str, chat_id: &str, min_interval_secs: i64| {
+        let db = h.db.clone();
+        let key = h.master_key.clone();
+        let api_base = api_base.clone();
+        let name = name.to_string();
+        let token = token.to_string();
+        let chat_id = chat_id.to_string();
+        async move {
+            let acct = ChannelConfig::Telegram(TelegramChannelConfig {
+                bot_token: token,
+                api_base_url: Some(api_base),
+            });
+            let ch = db
+                .create_channel(&NewChannel {
+                    name: name.clone(),
+                    kind: ChannelKind::Telegram,
+                    encrypted_config: key.encrypt_json(&acct).unwrap(),
+                    credential_group_key: acct.credential_group_key(),
+                    capabilities_json: r#"{"supports_rich_message":true}"#.to_string(),
+                    min_interval_secs,
+                    jitter_max_secs: 0,
+                    hourly_quota: None,
+                    daily_quota: None,
+                    use_proxy: false,
+                    enabled: true,
+                })
+                .await
+                .unwrap();
+            let dest = db
+                .create_destination(&NewDestination {
+                    channel_id: ch.id,
+                    name: format!("{name} Dest"),
+                    encrypted_config: key
+                        .encrypt_json(&DestinationConfig::Telegram(TelegramDestinationConfig {
+                            chat_id,
+                            message_thread_id: None,
+                        }))
+                        .unwrap(),
+                    enabled: true,
+                })
+                .await
+                .unwrap();
+            let route = db
+                .create_route(&NewRoute {
+                    name: format!("{name} Route"),
+                    feed_ids: vec![feed.id],
+                    match_tags: vec![],
+                    channel_id: ch.id,
+                    destination_id: dest.id,
+                    include_keywords: vec![],
+                    exclude_keywords: vec![],
+                    include_regex: None,
+                    exclude_regex: None,
+                    options: RouteOptions::default(),
+                    enabled: true,
+                })
+                .await
+                .unwrap();
+            (ch, dest, route)
+        }
+    };
+
+    let (ch_slow, dest_slow, route_slow) =
+        create_tg_pipeline("Slow A", "SLOW_TOKEN", "-1001", 0).await;
+    let (ch_fast, dest_fast, route_fast) =
+        create_tg_pipeline("Fast B", "FAST_TOKEN", "-1002", 0).await;
+
+    // Enqueue older slow task first (so serial execution would block Fast B behind Slow A).
+    let insert_entry = |slug: &str, ts: i64| {
+        let db = h.db.clone();
+        let slug = slug.to_string();
+        async move {
+            match db
+                .insert_entry_if_new(&NewEntry {
+                    feed_id: feed.id,
+                    fingerprint_sha256: sha256_hex(slug.as_bytes()),
+                    published_at: Some(ts),
+                    discovered_at: ts,
+                    title: Some(format!("Title {slug}")),
+                    canonical_url: Some(format!("https://example.com/{slug}")),
+                    author: None,
+                    content_html: Some("<p>Body</p>".to_string()),
+                    first_sentence: Some("Body".to_string()),
+                    summary_text: Some("Body".to_string()),
+                    media: vec![],
+                })
+                .await
+                .unwrap()
+            {
+                feedcourier::db::models::EntryInsertOutcome::Inserted(e) => e.id,
+                _ => panic!("expected new entry"),
+            }
+        }
+    };
+
+    let e_slow = insert_entry("slow-a-1", now - 100).await;
+    let e_fast = insert_entry("fast-b-1", now - 50).await;
+    let t_slow =
+        h.db.enqueue_delivery_task(route_slow.id, ch_slow.id, dest_slow.id, e_slow, now - 10)
+            .await
+            .unwrap()
+            .unwrap();
+    let t_fast =
+        h.db.enqueue_delivery_task(route_fast.id, ch_fast.id, dest_fast.id, e_fast, now - 10)
+            .await
+            .unwrap()
+            .unwrap();
+
+    // Start bounded concurrent drain in background.
+    let dispatcher = h.dispatcher.clone();
+    let drain_task = tokio::spawn(async move { dispatcher.drain_due_outbox_tasks(10).await });
+
+    // Wait until Slow A is actively stalled inside its HTTP request.
+    tokio::time::timeout(Duration::from_secs(3), slow_started.notified())
+        .await
+        .expect("Slow A must be claimed and reach mock server");
+
+    // Fast B MUST complete BEFORE Slow A is released (proving non-blocking concurrency).
+    let mut fast_done = false;
+    for _ in 0..40 {
+        let cur_fast = h.db.get_delivery_task(t_fast.id).await.unwrap().unwrap();
+        if cur_fast.status == DeliveryTaskStatus::Delivered {
+            fast_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        fast_done,
+        "Fast B must finish while Slow A is still stalled on a different credential group"
+    );
+    let slow_mid = h.db.get_delivery_task(t_slow.id).await.unwrap().unwrap();
+    assert_eq!(
+        slow_mid.status,
+        DeliveryTaskStatus::Delivering,
+        "Slow A must still be Delivering when Fast B finishes"
+    );
+
+    // Release Slow A and confirm the drain completes cleanly.
+    release_slow.notify_one();
+    let drained = tokio::time::timeout(Duration::from_secs(3), drain_task)
+        .await
+        .expect("drain finishes promptly after release")
+        .unwrap()
+        .unwrap();
+    assert_eq!(drained, 2);
+    assert_eq!(
+        h.db.get_delivery_task(t_slow.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        DeliveryTaskStatus::Delivered
+    );
+
+    // 2. Credential-group serialization + prompt re-scan + pacing preservation:
+    //    Two channels sharing `SHARED_TOKEN` (same `credential_group_key`).
+    //    Part A (`min_interval_secs = 0`): both tasks finish in one drain, never in parallel (`max == 1`).
+    let (ch_sh1, dest_sh1, route_sh1) =
+        create_tg_pipeline("Shared 1", "SHARED_TOKEN", "-2001", 0).await;
+    let (ch_sh2, dest_sh2, route_sh2) =
+        create_tg_pipeline("Shared 2", "SHARED_TOKEN", "-2002", 0).await;
+    assert_eq!(ch_sh1.credential_group_key, ch_sh2.credential_group_key);
+
+    let e_sh1 = insert_entry("shared-1", now - 30).await;
+    let e_sh2 = insert_entry("shared-2", now - 20).await;
+    let t_sh1 =
+        h.db.enqueue_delivery_task(route_sh1.id, ch_sh1.id, dest_sh1.id, e_sh1, now - 5)
+            .await
+            .unwrap()
+            .unwrap();
+    let t_sh2 =
+        h.db.enqueue_delivery_task(route_sh2.id, ch_sh2.id, dest_sh2.id, e_sh2, now - 5)
+            .await
+            .unwrap()
+            .unwrap();
+
+    let shared_drained = h.dispatcher.drain_due_outbox_tasks(10).await.unwrap();
+    assert_eq!(shared_drained, 2);
+    assert_eq!(
+        shared_max_in_flight.load(Ordering::SeqCst),
+        1,
+        "tasks sharing one credential_group_key must NEVER execute concurrently"
+    );
+    assert_eq!(shared_completed.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        h.db.get_delivery_task(t_sh1.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        DeliveryTaskStatus::Delivered
+    );
+    assert_eq!(
+        h.db.get_delivery_task(t_sh2.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        DeliveryTaskStatus::Delivered
+    );
+
+    //    Part B (`min_interval_secs = 60`): after task 3 delivers and updates pacing_next_allowed_at,
+    //    task 4 on the same credential group is re-claimed only after task 3 completes and is
+    //    cleanly Deferred by pacing rather than racing ahead.
+    let (ch_p1, dest_p1, route_p1) =
+        create_tg_pipeline("Paced 1", "PACED_TOKEN", "-3001", 60).await;
+    let (ch_p2, dest_p2, route_p2) =
+        create_tg_pipeline("Paced 2", "PACED_TOKEN", "-3002", 60).await;
+    assert_eq!(ch_p1.credential_group_key, ch_p2.credential_group_key);
+
+    let e_p1 = insert_entry("paced-1", now - 15).await;
+    let e_p2 = insert_entry("paced-2", now - 10).await;
+    let t_p1 =
+        h.db.enqueue_delivery_task(route_p1.id, ch_p1.id, dest_p1.id, e_p1, now - 5)
+            .await
+            .unwrap()
+            .unwrap();
+    let t_p2 =
+        h.db.enqueue_delivery_task(route_p2.id, ch_p2.id, dest_p2.id, e_p2, now - 5)
+            .await
+            .unwrap()
+            .unwrap();
+
+    let paced_drained = h.dispatcher.drain_due_outbox_tasks(10).await.unwrap();
+    assert_eq!(paced_drained, 2);
+    assert_eq!(
+        h.db.get_delivery_task(t_p1.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        DeliveryTaskStatus::Delivered
+    );
+    let p2_after = h.db.get_delivery_task(t_p2.id).await.unwrap().unwrap();
+    assert_eq!(
+        p2_after.status,
+        DeliveryTaskStatus::Deferred,
+        "second task on paced credential group must be deferred after first updates pacing"
+    );
+    assert!(p2_after.next_attempt_at > now);
+
+    mock_server.abort();
+}

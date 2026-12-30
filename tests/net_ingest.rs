@@ -808,19 +808,31 @@ async fn ingest_silent_init_routing_readability_304_preview_and_circuit_breaker(
     );
 
     // Verify both enqueued tasks in `delivery_tasks` belong to `route_rust` (`item-3` and `item-4`).
+    // Credential-group exclusion prevents claiming `task_2` until `task_1` completes on the same channel.
     let task_1 = db
         .claim_next_delivery_task(now_unix() + 10, 60)
         .await
         .unwrap()
         .expect("claim task 1");
+    assert_eq!(task_1.route_id, route_rust.id);
+    assert_eq!(task_1.status, DeliveryTaskStatus::Delivering);
+    assert!(
+        db.claim_next_delivery_task(now_unix() + 10, 60)
+            .await
+            .unwrap()
+            .is_none(),
+        "same credential_group_key must not be claimed concurrently while task_1 is delivering"
+    );
+    db.mark_task_delivered(task_1.id, now_unix() + 11, Some(200), None, None)
+        .await
+        .unwrap();
+
     let task_2 = db
-        .claim_next_delivery_task(now_unix() + 10, 60)
+        .claim_next_delivery_task(now_unix() + 12, 60)
         .await
         .unwrap()
         .expect("claim task 2");
-    assert_eq!(task_1.route_id, route_rust.id);
     assert_eq!(task_2.route_id, route_rust.id);
-    assert_eq!(task_1.status, DeliveryTaskStatus::Delivering);
     let entry_for_task_2 = db.get_entry(task_2.entry_id).await.unwrap().unwrap();
     assert_eq!(
         entry_for_task_2.title.as_deref(),
@@ -1506,4 +1518,119 @@ async fn idle_read_timeout_allows_slow_trickle_stream_and_aborts_stalled_stream(
     );
 
     server_task.abort();
+}
+
+#[tokio::test]
+async fn ingest_candidate_fingerprint_lookup_handles_empty_duplicates_chunking_and_index_plan() {
+    use std::fmt::Write as _;
+
+    let (_tmp, db) = open_test_db().await;
+    let server = MockServer::start().await;
+    let http = loopback_allowlisted_client();
+    let engine = IngestEngine::new(db.clone(), http);
+
+    // 1. Empty feed (0 candidates) must cleanly short-circuit without invalid `IN ()` SQL.
+    let empty_rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Empty Feed</title></channel></rss>"#;
+    Mock::given(method("GET"))
+        .and(path("/empty.xml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/rss+xml")
+                .set_body_string(empty_rss),
+        )
+        .mount(&server)
+        .await;
+
+    let mut nf_empty = NewFeed::new(format!("{}/empty.xml", server.uri()));
+    nf_empty.silent_init = false;
+    let empty_feed = db.create_feed(&nf_empty).await.expect("create empty feed");
+    let empty_out = engine
+        .poll_feed(empty_feed.id, false, false)
+        .await
+        .expect("poll empty feed");
+    assert_eq!(empty_out.new_entries, 0);
+
+    // 2. Large feed with > 500 unique items (540 unique + 10 duplicate GUIDs inside the same
+    //    document = 550 items) exercises chunked `IN (...)` lookup across 2 SQLite chunks.
+    let build_large_rss = |count: usize, include_intra_dups: bool| -> String {
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Large Feed</title>"#,
+        );
+        for idx in 1..=count {
+            let _ = write!(
+                xml,
+                "<item><guid>large-item-{idx}</guid><title>Entry {idx}</title><link>https://example.com/large/{idx}</link></item>"
+            );
+        }
+        if include_intra_dups {
+            for idx in 1..=10 {
+                let _ = write!(
+                    xml,
+                    "<item><guid>large-item-{idx}</guid><title>Entry {idx} Dup</title><link>https://example.com/large/{idx}</link></item>"
+                );
+            }
+        }
+        xml.push_str("</channel></rss>");
+        xml
+    };
+
+    Mock::given(method("GET"))
+        .and(path("/large.xml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/rss+xml")
+                .set_body_string(build_large_rss(540, true)),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let mut nf_large = NewFeed::new(format!("{}/large.xml", server.uri()));
+    nf_large.silent_init = false;
+    let large_feed = db.create_feed(&nf_large).await.expect("create large feed");
+
+    let first_poll = engine
+        .poll_feed(large_feed.id, false, false)
+        .await
+        .expect("first large poll");
+    assert_eq!(first_poll.new_entries, 540);
+
+    // Second poll contains all 540 existing items + 5 brand-new items (545 total > 500 chunk size).
+    Mock::given(method("GET"))
+        .and(path("/large.xml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/rss+xml")
+                .set_body_string(build_large_rss(545, false)),
+        )
+        .mount(&server)
+        .await;
+
+    let second_poll = engine
+        .poll_feed(large_feed.id, false, false)
+        .await
+        .expect("second large poll");
+    assert_eq!(
+        second_poll.new_entries, 5,
+        "only the 5 newly published items beyond the 540 existing ones must be inserted"
+    );
+
+    // 3. Verify SQLite resolves the candidate-scoped query using the covering UNIQUE auto-index.
+    let plan_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN SELECT fingerprint_sha256 FROM entries WHERE feed_id = ?1 AND fingerprint_sha256 IN (?2, ?3)",
+    )
+    .bind(large_feed.id)
+    .bind("fp-a")
+    .bind("fp-b")
+    .fetch_all(db.read_pool())
+    .await
+    .expect("explain candidate fingerprint plan");
+    let details: Vec<&str> = plan_rows.iter().map(|r| r.3.as_str()).collect();
+    assert!(
+        details.iter().any(|d| d.contains(
+            "USING COVERING INDEX sqlite_autoindex_entries_1 (feed_id=? AND fingerprint_sha256=?)"
+        )),
+        "expected covering unique index lookup for candidate fingerprints, got: {details:?}"
+    );
 }

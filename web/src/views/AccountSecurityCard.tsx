@@ -11,7 +11,7 @@ import {
   Smartphone,
   UserCog,
 } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { api } from "@/api/client";
 import type { AccountDto, TotpSetupResponse } from "@/api/types";
 import {
@@ -27,6 +27,7 @@ import {
   Input,
   Label,
   Modal,
+  QueryErrorState,
 } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { useI18n } from "@/i18n";
@@ -132,8 +133,15 @@ function EnableTotpModal({
   const [code, setCode] = useState("");
   const [setup, setSetup] = useState<TotpSetupResponse | null>(null);
   const [codes, setCodes] = useState<string[]>([]);
+  const [codesAcknowledged, setCodesAcknowledged] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [secretCopied, setSecretCopied] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setCodesAcknowledged(false);
+    }
+  }, [open]);
 
   const setupMutation = useMutation({
     mutationFn: () => api.account.totpSetup({ current_password: password }),
@@ -150,6 +158,7 @@ function EnableTotpModal({
     mutationFn: (value: string) => api.account.totpEnable({ code: value }),
     onSuccess: (res) => {
       setCodes(res.recovery_codes);
+      setCodesAcknowledged(false);
       setSetup(null);
       setStep("codes");
       setError(null);
@@ -209,13 +218,27 @@ function EnableTotpModal({
         </Button>
       </>
     ) : (
-      <Button onClick={onClose}>{m.settings.account.codesSaved}</Button>
+      <div className="flex w-full flex-wrap items-center justify-between gap-3">
+        <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-600 select-none dark:text-zinc-300">
+          <input
+            type="checkbox"
+            checked={codesAcknowledged}
+            onChange={(e) => setCodesAcknowledged(e.target.checked)}
+            className="h-3.5 w-3.5 rounded border-zinc-300 text-zinc-900 focus:ring-2 focus:ring-zinc-400/30 dark:border-zinc-700 dark:bg-zinc-950"
+          />
+          <span>{m.settings.account.codesAckLabel}</span>
+        </label>
+        <Button disabled={!codesAcknowledged} onClick={onClose}>
+          {m.settings.account.codesSaved}
+        </Button>
+      </div>
     );
 
   return (
     <Modal
       open={open}
       onClose={onClose}
+      dismissible={step !== "codes"}
       title={
         step === "codes"
           ? m.settings.account.codesTitle
@@ -332,13 +355,21 @@ function RegenerateCodesModal({
   const queryClient = useQueryClient();
   const [password, setPassword] = useState("");
   const [codes, setCodes] = useState<string[] | null>(null);
+  const [codesAcknowledged, setCodesAcknowledged] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setCodesAcknowledged(false);
+    }
+  }, [open]);
 
   const mutation = useMutation({
     mutationFn: () =>
       api.account.regenerateRecoveryCodes({ current_password: password }),
     onSuccess: (res) => {
       setCodes(res.recovery_codes);
+      setCodesAcknowledged(false);
       setPassword("");
       toast.success(m.settings.account.toastRegenerated);
       void queryClient.invalidateQueries({ queryKey: ["account"] });
@@ -360,6 +391,7 @@ function RegenerateCodesModal({
     <Modal
       open={open}
       onClose={onClose}
+      dismissible={!codes}
       title={
         codes ? m.settings.account.codesTitle : m.settings.account.regenTitle
       }
@@ -369,7 +401,20 @@ function RegenerateCodesModal({
       size="md"
       footer={
         codes ? (
-          <Button onClick={onClose}>{m.settings.account.codesSaved}</Button>
+          <div className="flex w-full flex-wrap items-center justify-between gap-3">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-600 select-none dark:text-zinc-300">
+              <input
+                type="checkbox"
+                checked={codesAcknowledged}
+                onChange={(e) => setCodesAcknowledged(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-zinc-300 text-zinc-900 focus:ring-2 focus:ring-zinc-400/30 dark:border-zinc-700 dark:bg-zinc-950"
+              />
+              <span>{m.settings.account.codesAckLabel}</span>
+            </label>
+            <Button disabled={!codesAcknowledged} onClick={onClose}>
+              {m.settings.account.codesSaved}
+            </Button>
+          </div>
         ) : (
           <>
             <Button variant="outline" onClick={onClose}>
@@ -622,12 +667,18 @@ export function AccountSecurityCard() {
       </CardHeader>
 
       <CardContent className="space-y-5">
-        {accountQuery.isLoading || !account ? (
+        {accountQuery.isLoading ? (
           <div className="py-6 text-center text-xs text-zinc-500">
-            {accountQuery.isError
-              ? errorMessage(accountQuery.error)
-              : m.settings.account.loading}
+            {m.settings.account.loading}
           </div>
+        ) : accountQuery.isError || !account ? (
+          <QueryErrorState
+            variant="inline"
+            label={m.settings.account.loadError}
+            error={accountQuery.error}
+            onRetry={() => void accountQuery.refetch()}
+            isFetching={accountQuery.isFetching}
+          />
         ) : (
           <>
             {/* Credentials */}

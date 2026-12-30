@@ -284,9 +284,16 @@ impl IngestEngine {
         let mut candidates = prepare_candidates(&parsed_feed, &resp.final_url, &meta);
         order_candidates_oldest_first(&mut candidates);
 
-        // Check which fingerprints already exist on this feed so we never waste Readability HTTP
-        // fetches on already-ingested historical items.
-        let existing_fps = self.load_existing_fingerprints(feed.id).await?;
+        // Check which candidate fingerprints already exist on this feed so we never waste
+        // Readability HTTP fetches on already-ingested historical items (without loading the
+        // feed's full historical fingerprint set).
+        let candidate_fps: Vec<&str> = candidates
+            .iter()
+            .map(|cand| cand.fingerprint_sha256.as_str())
+            .collect();
+        let existing_fps = self
+            .load_existing_fingerprints(feed.id, &candidate_fps)
+            .await?;
         for cand in &mut candidates {
             cand.already_exists = existing_fps.contains(&cand.fingerprint_sha256);
         }
@@ -686,13 +693,42 @@ impl IngestEngine {
             .await
     }
 
-    async fn load_existing_fingerprints(&self, feed_id: i64) -> AppResult<HashSet<String>> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT fingerprint_sha256 FROM entries WHERE feed_id = ?1")
-                .bind(feed_id)
-                .fetch_all(self.db.read_pool())
-                .await?;
-        Ok(rows.into_iter().map(|(fp,)| fp).collect())
+    async fn load_existing_fingerprints(
+        &self,
+        feed_id: i64,
+        candidate_fingerprints: &[&str],
+    ) -> AppResult<HashSet<String>> {
+        const CHUNK_SIZE: usize = 500;
+
+        if candidate_fingerprints.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let mut seen = HashSet::with_capacity(candidate_fingerprints.len());
+        let unique_fps: Vec<&str> = candidate_fingerprints
+            .iter()
+            .copied()
+            .filter(|fp| seen.insert(*fp))
+            .collect();
+
+        let mut existing = HashSet::with_capacity(unique_fps.len());
+        for chunk in unique_fps.chunks(CHUNK_SIZE) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT fingerprint_sha256 FROM entries WHERE feed_id = ",
+            );
+            qb.push_bind(feed_id);
+            qb.push(" AND fingerprint_sha256 IN (");
+            let mut separated = qb.separated(", ");
+            for fp in chunk {
+                separated.push_bind(*fp);
+            }
+            separated.push_unseparated(")");
+
+            let rows: Vec<(String,)> = qb.build_query_as().fetch_all(self.db.read_pool()).await?;
+            existing.extend(rows.into_iter().map(|(fp,)| fp));
+        }
+
+        Ok(existing)
     }
 
     async fn load_compiled_routes_for_feed(&self, feed: &Feed) -> AppResult<Vec<CompiledRoute>> {

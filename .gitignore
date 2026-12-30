@@ -28,3 +28,9 @@ master.key
 .env
 .env.*
 !.env.example
+
+# Local Stitch CLI workspace binding, wiki & capture cache
+.stitch.json
+.stitch/
+docs/.stitch.json
+docs/.stitch/
