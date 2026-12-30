@@ -26,7 +26,15 @@ FeedCourier 使用 GitHub Actions 流水线（`.github/workflows/ci.yml` 与 `.g
 4. **VitePress 双语文档站构建与死链检测（`docs`）**：
    - 运行 `pnpm --dir docs build`，通过 VitePress 构建期死链检测排查中英文内部断链或语法错误。
 5. **容器入口校验与合入总门禁（`docker-web-stage` & `CI Gate`）**：
-   - 验证 `docker-entrypoint.sh` 降权逻辑与 Dockerfile 构建阶段，最终通过 **`CI Gate`** 汇总任务（`if: always()`）要求上述全部 5 个任务均为 `success` 才放行；在 `main` 分支的 `protect-main` 规则集中将其设为必需状态检查，防止失败构建合入并触发自动发版。
+   - 验证 `docker-entrypoint.sh` 降权逻辑与 Dockerfile 构建阶段，最终通过 **`CI Gate`** 汇总任务（`if: always()`）要求上述全部 5 个任务均为 `success` 才放行；**`develop`** 与 **`main`** 分支的规则集均要求通过 **`CI Gate`**，且 **`main`** 额外强制要求 **`Allow only develop -> main PRs`**（`.github/workflows/main-pr-guard.yml`），防止非发版 PR 直接合入并触发自动发版。
+
+---
+
+## 分支模型与自动回合并闭环（`develop` + `main`）
+
+- **`develop`（持久集成开发分支）**：承载全部日常细粒度提交历史、外部贡献者 PR 与自动化 Bot PR（Dependabot / Stitch Loop）。仓库管理员保留直推豁免，所有 Bot 与外部 PR 均须通过 **`CI Gate`** 后合入。
+- **`main`（默认展示与唯一发版分支）**：仅接受来自本仓 `develop` 的发版 PR，通过 **Squash and merge** 保持「每版本 1 条提交」的极简历史。
+- **自动单向回合并（`.github/workflows/sync-main-to-develop.yml`）**：每次 `main` 更新后，使用最小权限 GitHub App 令牌（仅限 `contents: write`，仅在 `develop` 规则集放行、绝不放行 `main`）对 `develop` 自动执行 `git merge --no-ff origin/main`。常规 Squash 发版零文件差异时自动附加 `[skip ci]` 零冗余开销对齐 `merge-base`，真实 Hotfix 改动则自动在 `develop` 触发全套 CI 校验。
 
 ---
 
@@ -95,7 +103,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
 ```
 
-3. **发起 PR 合入 `main` 分支**：合并后 GitHub Actions 将自动创建 `v<version>` 附注标签，构建四平台归档与双架构 Docker 镜像，并发布 GitHub Release。
+3. **发起 `develop → main` 发版 PR 并执行 Squash and merge**：合并后 GitHub Actions 将自动创建 `v<version>` 附注标签、构建四平台归档与双架构 Docker 镜像、发布 GitHub Release，并由 `sync-main-to-develop.yml` 自动零差异（`[skip ci]`）回合并至 `develop`。
 
 ---
 

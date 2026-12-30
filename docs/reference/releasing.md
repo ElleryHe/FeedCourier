@@ -27,7 +27,15 @@ Every push to `main` or `develop` and every pull request runs:
    - `cargo deny check advisories licenses bans sources` (`deny.toml` verifying RustSec advisories, yanked crates, `AGPL-3.0` compatibility, bans, and sources)
 5. **Dockerfile & Entrypoint Check (`docker-web-stage`)** and **Merge Gate (`CI Gate`)**:
    - Verifies `docker-entrypoint.sh` privilege drop and Docker build stages, then aggregates all five jobs into the single **`CI Gate`** check (`if: always()`).
-   - Configure the `protect-main` branch ruleset on `main` to require **`CI Gate`** (with up-to-date branch enforcement) so unverified pull requests cannot merge and trigger automated releases.
+   - Both **`develop`** and **`main`** enforce **`CI Gate`** via GitHub Rulesets; **`main`** additionally enforces **`Allow only develop -> main PRs`** (`.github/workflows/main-pr-guard.yml`) so only curated release PRs from `develop` can merge and trigger automated releases.
+
+---
+
+## Branching & Back-Merge Workflow (`develop` + `main`)
+
+- **`develop`** carries full day-to-day commit history, contributor PRs, and automated bot PRs (Dependabot & Stitch Loop). Repository admins hold direct-push bypass on `develop`, while all bots and contributors must pass **`CI Gate`** via PR.
+- **`main`** stays the default branch and keeps a clean one-commit-per-release history via **Squash and merge** from `develop → main`.
+- After every push to `main`, **`.github/workflows/sync-main-to-develop.yml`** uses a scoped GitHub App token (`contents: write`, granted bypass on `develop` only—never `main`) to back-merge `origin/main` into `develop` with `git merge --no-ff`. Routine zero-diff release alignments append `[skip ci]`, while real hotfix diffs automatically trigger CI on `develop`.
 
 ---
 
@@ -99,7 +107,7 @@ When preparing a new release (e.g., merging `develop` into `main`), keep all ver
    cargo clippy --all-targets --locked -- -D warnings
    cargo test --all-targets --locked
    ```
-3. **Open and merge the PR into `main`**: Once merged, GitHub Actions automatically tags `v<version>`, builds all four platform archives, publishes the multi-arch Docker Hub manifest, and creates the GitHub Release.
+3. **Open and Squash-merge the `develop → main` PR**: Once merged, GitHub Actions automatically tags `v<version>`, builds all four platform archives, publishes the multi-arch Docker Hub manifest, creates the GitHub Release, and back-merges `main` into `develop` (`[skip ci]`) via `sync-main-to-develop.yml`.
 
 ---
 

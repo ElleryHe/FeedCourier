@@ -1,0 +1,114 @@
+name: sync-main-to-develop
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  SOURCE_BRANCH: main
+  TARGET_BRANCH: develop
+
+jobs:
+  sync:
+    name: Back-merge main into develop
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check GitHub App credentials
+        id: preflight
+        env:
+          APP_ID: ${{ vars.BRANCH_SYNC_APP_ID || secrets.BRANCH_SYNC_APP_ID }}
+          HAS_PRIVATE_KEY: ${{ secrets.BRANCH_SYNC_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [ -z "$APP_ID" ] || [ "$HAS_PRIVATE_KEY" != "true" ]; then
+            echo "BRANCH_SYNC_APP_ID / BRANCH_SYNC_APP_PRIVATE_KEY not configured; skipping branch sync."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Generate scoped GitHub App token
+        id: app-token
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.BRANCH_SYNC_APP_ID || secrets.BRANCH_SYNC_APP_ID }}
+          private-key: ${{ secrets.BRANCH_SYNC_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Checkout target branch
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+
+      - name: Merge source branch into target branch
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags origin "${SOURCE_BRANCH}" "${TARGET_BRANCH}"
+
+          if git merge-base --is-ancestor "origin/${SOURCE_BRANCH}" HEAD; then
+            echo "${TARGET_BRANCH} already contains origin/${SOURCE_BRANCH}; nothing to do."
+            {
+              echo "### Branch Sync"
+              echo "- \`${TARGET_BRANCH}\` already contains \`${SOURCE_BRANCH}\` (\`$(git rev-parse --short "origin/${SOURCE_BRANCH}")\`). No merge needed."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          BOT_NAME="${APP_SLUG}[bot]"
+          BOT_ID="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/users/${APP_SLUG}%5Bbot%5D" \
+            | python3 -c 'import sys, json; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null || true)"
+          if [ -n "$BOT_ID" ]; then
+            BOT_EMAIL="${BOT_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+          else
+            BOT_EMAIL="${APP_SLUG}[bot]@users.noreply.github.com"
+          fi
+
+          git config user.name "$BOT_NAME"
+          git config user.email "$BOT_EMAIL"
+
+          SOURCE_SHA="$(git rev-parse --short "origin/${SOURCE_BRANCH}")"
+
+          if ! git merge --no-ff --no-commit "origin/${SOURCE_BRANCH}"; then
+            git merge --abort || true
+            echo "::error::Merge conflict syncing ${SOURCE_BRANCH} (${SOURCE_SHA}) into ${TARGET_BRANCH}. Resolve manually locally."
+            exit 1
+          fi
+
+          if git diff --cached --quiet; then
+            COMMIT_MSG="chore(git): align ${TARGET_BRANCH} with ${SOURCE_BRANCH} (${SOURCE_SHA}) [skip ci]"
+            MODE="zero-diff alignment ([skip ci])"
+          else
+            COMMIT_MSG="chore(git): merge ${SOURCE_BRANCH} (${SOURCE_SHA}) into ${TARGET_BRANCH}"
+            MODE="content merge (CI triggered)"
+          fi
+
+          git commit -m "$COMMIT_MSG"
+          git push origin "HEAD:${TARGET_BRANCH}"
+
+          NEW_SHA="$(git rev-parse --short HEAD)"
+          echo "Synced ${SOURCE_BRANCH} (${SOURCE_SHA}) -> ${TARGET_BRANCH} (${NEW_SHA}) [${MODE}]"
+          {
+            echo "### Branch Sync Completed"
+            echo "- Source: \`${SOURCE_BRANCH}\` (\`${SOURCE_SHA}\`)"
+            echo "- Target: \`${TARGET_BRANCH}\` (\`${NEW_SHA}\`)"
+            echo "- Mode: ${MODE}"
+          } >> "$GITHUB_STEP_SUMMARY"
