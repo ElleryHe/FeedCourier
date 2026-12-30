@@ -1711,8 +1711,10 @@ impl Database {
     /// 1. Due tasks in `queued`, `retrying`, or `deferred` with `next_attempt_at <= now`, AND
     /// 2. Orphaned/crashed `delivering` tasks whose `lease_until <= now` (automatic crash recovery).
     ///
-    /// Channels or destinations that are disabled, or parent channels currently inside
-    /// `cooldown_until > now`, are skipped.
+    /// Channels or destinations that are disabled, parent channels currently inside
+    /// `cooldown_until > now`, or any channel whose `credential_group_key` already has an active
+    /// non-expired `delivering` task are skipped so concurrent workers never race on shared
+    /// credentials, quotas, or pacing windows.
     /// Existing `checkpoint_json` is preserved intact so the worker reconciles state before sending.
     pub async fn claim_next_delivery_task(
         &self,
@@ -1778,6 +1780,14 @@ impl Database {
                   AND c.enabled = 1
                   AND cd.enabled = 1
                   AND (c.cooldown_until IS NULL OR c.cooldown_until <= ?2)
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM delivery_tasks active_dt
+                      JOIN channels active_c ON active_c.id = active_dt.channel_id
+                      WHERE active_dt.status = 'delivering'
+                        AND (active_dt.lease_until IS NULL OR active_dt.lease_until > ?2)
+                        AND active_c.credential_group_key = c.credential_group_key
+                  )
                   AND (
                       (dt.status IN ('queued', 'retrying', 'deferred') AND dt.next_attempt_at <= ?2)
                       OR (dt.status = 'delivering' AND dt.lease_until IS NOT NULL AND dt.lease_until <= ?2)

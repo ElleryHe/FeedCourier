@@ -808,19 +808,31 @@ async fn ingest_silent_init_routing_readability_304_preview_and_circuit_breaker(
     );
 
     // Verify both enqueued tasks in `delivery_tasks` belong to `route_rust` (`item-3` and `item-4`).
+    // Credential-group exclusion prevents claiming `task_2` until `task_1` completes on the same channel.
     let task_1 = db
         .claim_next_delivery_task(now_unix() + 10, 60)
         .await
         .unwrap()
         .expect("claim task 1");
+    assert_eq!(task_1.route_id, route_rust.id);
+    assert_eq!(task_1.status, DeliveryTaskStatus::Delivering);
+    assert!(
+        db.claim_next_delivery_task(now_unix() + 10, 60)
+            .await
+            .unwrap()
+            .is_none(),
+        "same credential_group_key must not be claimed concurrently while task_1 is delivering"
+    );
+    db.mark_task_delivered(task_1.id, now_unix() + 11, Some(200), None, None)
+        .await
+        .unwrap();
+
     let task_2 = db
-        .claim_next_delivery_task(now_unix() + 10, 60)
+        .claim_next_delivery_task(now_unix() + 12, 60)
         .await
         .unwrap()
         .expect("claim task 2");
-    assert_eq!(task_1.route_id, route_rust.id);
     assert_eq!(task_2.route_id, route_rust.id);
-    assert_eq!(task_1.status, DeliveryTaskStatus::Delivering);
     let entry_for_task_2 = db.get_entry(task_2.entry_id).await.unwrap().unwrap();
     assert_eq!(
         entry_for_task_2.title.as_deref(),
