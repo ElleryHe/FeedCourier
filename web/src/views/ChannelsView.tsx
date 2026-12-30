@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -49,6 +50,7 @@ import {
   type UpdateChannelRequest,
   type UpdateDestinationRequest,
 } from "@/api/types";
+import type { NavSection } from "@/components/layout/AppShell";
 import { PluginIcon } from "@/components/plugins/PluginIcon";
 import {
   buildValidatedSchemaConfig,
@@ -213,7 +215,11 @@ function revokedMethodLabel(method: string, m: Messages): string {
   }
 }
 
-export function ChannelsView() {
+export interface ChannelsViewProps {
+  onNavigateSection?: (section: NavSection) => void;
+}
+
+export function ChannelsView({ onNavigateSection }: ChannelsViewProps = {}) {
   const { m, locale } = useI18n();
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -749,11 +755,24 @@ export function ChannelsView() {
                   {ch.kind === "smtp" &&
                     settingsQuery.data &&
                     !settingsQuery.data.public_url && (
-                      <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
-                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                        <span className="leading-relaxed">
-                          {m.channels.publicUrlMissingBanner}
-                        </span>
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                        <div className="flex min-w-0 flex-1 items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span className="leading-relaxed">
+                            {m.channels.publicUrlMissingBanner}
+                          </span>
+                        </div>
+                        {onNavigateSection && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => onNavigateSection("settings")}
+                          >
+                            {m.channels.configurePublicUrlBtn}
+                            <ArrowRight className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
                       </div>
                     )}
                 </div>

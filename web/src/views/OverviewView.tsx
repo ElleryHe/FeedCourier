@@ -2,7 +2,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Archive,
+  ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
   Clock,
   Database,
   Download,
@@ -15,6 +19,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { useState } from "react";
 import { api } from "@/api/client";
 import type { FeedHealthStatus, TaskStatus } from "@/api/types";
 import type { NavSection } from "@/components/layout/AppShell";
@@ -57,6 +62,18 @@ export function OverviewView({
     queryFn: () => api.overview.get(),
     refetchInterval: 15_000,
   });
+
+  const channelsQuery = useQuery({
+    queryKey: ["channels"],
+    queryFn: () => api.channels.list(),
+  });
+
+  const routesQuery = useQuery({
+    queryKey: ["routes"],
+    queryFn: () => api.routes.list(),
+  });
+
+  const [telemetryExpanded, setTelemetryExpanded] = useState(false);
 
   const queueQuery = useQuery({
     queryKey: ["task-queue"],
@@ -108,6 +125,70 @@ export function OverviewView({
   const data = overviewQuery.data;
   const metricsUnavailable =
     overviewQuery.isLoading || (overviewQuery.isError && !data);
+
+  const totalFeeds =
+    (data?.feeds.active ?? 0) +
+    (data?.feeds.backoff ?? 0) +
+    (data?.feeds.circuit_open ?? 0) +
+    (data?.feeds.paused ?? 0);
+  const totalTasks =
+    (data?.tasks.queued ?? 0) +
+    (data?.tasks.delivering ?? 0) +
+    (data?.tasks.retrying ?? 0) +
+    (data?.tasks.deferred ?? 0) +
+    (data?.tasks.dead_letter ?? 0) +
+    (data?.tasks.ignored ?? 0) +
+    (data?.tasks.delivered ?? 0);
+  const channelsList = channelsQuery.data;
+  const routesList = routesQuery.data;
+  const totalChannels = channelsList?.length ?? 0;
+  const totalDestinations = (channelsList ?? []).reduce(
+    (sum, ch) => sum + ch.destinations.length,
+    0,
+  );
+  const totalRoutes = routesList?.length ?? 0;
+
+  const setupDataReady = Boolean(data && channelsList && routesList);
+  const hasFeeds = totalFeeds > 0;
+  const hasDestinations = totalDestinations > 0;
+  const hasRoutes = totalRoutes > 0;
+  const completedSetupSteps =
+    Number(hasFeeds) + Number(hasDestinations) + Number(hasRoutes);
+  const setupIncomplete = setupDataReady && completedSetupSteps < 3;
+  const allTelemetryZero =
+    setupDataReady &&
+    totalFeeds === 0 &&
+    totalTasks === 0 &&
+    (data?.entries.total_fingerprints ?? 0) === 0 &&
+    (data?.entries.active_payloads ?? 0) === 0;
+  const shouldCollapseTelemetry = setupIncomplete && allTelemetryZero;
+
+  const setupSteps = [
+    {
+      key: "feeds",
+      done: hasFeeds,
+      title: m.overview.onboarding.stepFeedsTitle,
+      desc: m.overview.onboarding.stepFeedsDesc,
+      cta: m.overview.onboarding.stepFeedsCta,
+      onClick: () => onNavigateSection("feeds"),
+    },
+    {
+      key: "channels",
+      done: hasDestinations,
+      title: m.overview.onboarding.stepChannelsTitle,
+      desc: m.overview.onboarding.stepChannelsDesc,
+      cta: m.overview.onboarding.stepChannelsCta,
+      onClick: () => onNavigateSection("channels"),
+    },
+    {
+      key: "routes",
+      done: hasRoutes,
+      title: m.overview.onboarding.stepRoutesTitle,
+      desc: m.overview.onboarding.stepRoutesDesc,
+      cta: m.overview.onboarding.stepRoutesCta,
+      onClick: () => onNavigateSection("routes"),
+    },
+  ];
 
   const feedCards: Array<{
     key: FeedHealthStatus;
@@ -268,7 +349,147 @@ export function OverviewView({
         />
       )}
 
-      {/* Feed Health Section */}
+      {/* Contextual Getting Started Checklist (shown until feeds, destinations & routes exist) */}
+      {setupIncomplete && (
+        <Card className="border-emerald-200/80 bg-gradient-to-br from-emerald-50/50 via-white to-white dark:border-emerald-900/50 dark:from-emerald-950/20 dark:via-zinc-900 dark:to-zinc-900">
+          <CardHeader>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle>{m.overview.onboarding.title}</CardTitle>
+                <CardDescription className="mt-1">
+                  {m.overview.onboarding.subtitle}
+                </CardDescription>
+              </div>
+              <Badge variant={completedSetupSteps > 0 ? "info" : "outline"}>
+                {m.overview.onboarding.progress(completedSetupSteps, 3)}
+              </Badge>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-2.5">
+            {setupSteps.map((step, index) => (
+              <div
+                key={step.key}
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-3 transition-colors",
+                  step.done
+                    ? "border-emerald-200/70 bg-emerald-50/40 dark:border-emerald-900/40 dark:bg-emerald-950/20"
+                    : "border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950/40",
+                )}
+              >
+                <div className="flex min-w-0 items-start gap-3">
+                  {step.done ? (
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <Circle className="mt-0.5 h-4 w-4 shrink-0 text-zinc-400 dark:text-zinc-500" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                      <span>
+                        {index + 1}. {step.title}
+                      </span>
+                      {step.done && (
+                        <Badge variant="success">
+                          {m.overview.onboarding.doneBadge}
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+                      {step.desc}
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  variant={step.done ? "ghost" : "outline"}
+                  size="sm"
+                  onClick={step.onClick}
+                >
+                  {step.cta}
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Compact Delivery Channels Status Card when telemetry is collapsed on fresh install */}
+      {shouldCollapseTelemetry && !telemetryExpanded && (
+        <Card>
+          <CardHeader>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Send className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                <CardTitle>{m.overview.cooldownsTitle}</CardTitle>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigateSection("channels")}
+                className="cursor-pointer text-xs text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+              >
+                {m.overview.channelsLink}
+              </button>
+            </div>
+            <CardDescription>{m.overview.cooldownsDesc}</CardDescription>
+          </CardHeader>
+          <CardContent>
+            {totalChannels === 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed border-zinc-200 px-3.5 py-4 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+                <span>{m.overview.cooldownsNoChannels}</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onNavigateSection("channels")}
+                >
+                  {m.overview.goToChannels}
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2.5 rounded-lg border border-dashed border-zinc-200 px-3.5 py-4 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+                <Sparkles className="h-4 w-4 shrink-0 text-emerald-500" />
+                <span>{m.overview.noCooldowns}</span>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Collapsible Telemetry & Maintenance Toggle on Empty First-Run */}
+      {shouldCollapseTelemetry && (
+        <Card>
+          <button
+            type="button"
+            aria-expanded={telemetryExpanded}
+            onClick={() => setTelemetryExpanded((prev) => !prev)}
+            className="flex w-full cursor-pointer items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors hover:bg-zinc-50/70 dark:hover:bg-zinc-800/40"
+          >
+            <div className="flex items-center gap-2.5">
+              {telemetryExpanded ? (
+                <ChevronDown className="h-4 w-4 text-zinc-500" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-zinc-500" />
+              )}
+              <div>
+                <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                  {m.overview.onboarding.telemetryToggleTitle}
+                </div>
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  {m.overview.onboarding.telemetryToggleDesc}
+                </div>
+              </div>
+            </div>
+            <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
+              {telemetryExpanded
+                ? m.overview.onboarding.hideTelemetry
+                : m.overview.onboarding.showTelemetry}
+            </span>
+          </button>
+        </Card>
+      )}
+
+      {(!shouldCollapseTelemetry || telemetryExpanded) && (
+        <div className="space-y-6">
+          {/* Feed Health Section */}
       <section className="space-y-2.5">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-semibold tracking-wider text-zinc-500 uppercase dark:text-zinc-400">
@@ -415,6 +636,18 @@ export function OverviewView({
                 <AlertTriangle className="h-4 w-4 shrink-0" />
                 <span>{m.overview.cooldownsUnavailable}</span>
               </div>
+            ) : channelsList && totalChannels === 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed border-zinc-200 px-3.5 py-4 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+                <span>{m.overview.cooldownsNoChannels}</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onNavigateSection("channels")}
+                >
+                  {m.overview.goToChannels}
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
             ) : !data || data.active_cooldowns.length === 0 ? (
               <div className="flex items-center gap-2.5 rounded-lg border border-dashed border-zinc-200 px-3.5 py-5 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
                 <Sparkles className="h-4 w-4 shrink-0 text-emerald-500" />
@@ -489,6 +722,8 @@ export function OverviewView({
           </CardContent>
         </Card>
       </div>
+        </div>
+      )}
     </div>
   );
 }

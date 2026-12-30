@@ -182,8 +182,35 @@ export const en = {
       "Downstream rate-limit pauses (SMTP 421/45x, Telegram retry_after, Notion 429) shared across all destinations of the same account.",
     noCooldowns:
       "All delivery channels are sending normally — no active cooldowns.",
+    cooldownsNoChannels:
+      "No delivery channels configured yet. Add an SMTP, Telegram, or Notion channel to start delivering updates.",
+    goToChannels: "Configure Channels",
     cooldownsUnavailable:
       "Channel cooldown status is temporarily unavailable while overview metrics cannot be loaded.",
+    onboarding: {
+      title: "Get Started with FeedCourier",
+      subtitle:
+        "Complete these three steps to fetch your first feed and deliver updates automatically.",
+      progress: (done: number, total: number) => `${done} of ${total} completed`,
+      doneBadge: "Done",
+      stepFeedsTitle: "Add a subscription feed",
+      stepFeedsDesc:
+        "Subscribe to an RSS, Atom, or JSON Feed URL, or import an OPML file.",
+      stepFeedsCta: "Add Feed",
+      stepChannelsTitle: "Configure a delivery channel and destination",
+      stepChannelsDesc:
+        "Connect an SMTP, Telegram, Notion, or plugin account and add at least one destination.",
+      stepChannelsCta: "Set Up Channel",
+      stepRoutesTitle: "Create your first routing rule",
+      stepRoutesDesc:
+        "Link your feeds or tags to a delivery destination with optional filters and schedules.",
+      stepRoutesCta: "Create Route",
+      telemetryToggleTitle: "System Telemetry & Maintenance",
+      telemetryToggleDesc:
+        "Subscription counts, delivery queue status, deduplication store, and backups.",
+      showTelemetry: "Show details",
+      hideTelemetry: "Hide details",
+    },
     resumes: (rel: string) => `Resumes ${rel}`,
     maintenanceTitle: "SQLite WAL Maintenance",
     maintenanceDescPrefix: "Clean up expired article bodies immediately or download an online",
@@ -360,6 +387,7 @@ export const en = {
       debugTelegramMode: "Telegram mode",
       debugNoDestination:
         "Create a delivery account with at least one destination first to use debug push.",
+      goToChannels: "Go to Channels",
       debugInvalidTimezone:
         "Select a valid IANA timezone or leave blank to inherit the system timezone.",
       pushLatest: "Push Latest",
@@ -420,6 +448,7 @@ export const en = {
       "No destinations attached yet. Add a destination (chat, recipient list, or Notion database) so routes can deliver through this account.",
     publicUrlMissingBanner:
       "Automatic RFC 8058 one-click unsubscribe and verification links require PUBLIC_URL in System Settings. Until configured, emails fall back to mailto: unsubscribe and manual 6-digit verification codes.",
+    configurePublicUrlBtn: "Open System & MCP",
     card: {
       server: "Server:",
       fromAddress: "From:",
@@ -729,6 +758,10 @@ export const en = {
     emptyTitle: "No delivery routes configured",
     emptyDesc:
       "Create a route to connect subscriptions (by feed selection or #tags) to an SMTP, Telegram, or Notion destination.",
+    emptyNeedChannelDesc:
+      "Before creating your first route, add at least one delivery channel and destination under Channels.",
+    goToChannels: "Go to Channels",
+    goToFeeds: "Go to Feeds",
     emptyFilteredTitle: "No routes match your current filter",
     emptyFilteredDesc:
       "Try switching the channel type or account filter above.",
@@ -784,6 +817,8 @@ export const en = {
       namePlaceholder: "Tech Feeds → Telegram",
       destinationLabel: "Target Destination",
       noDestinationsOption: "— Configure a channel destination first —",
+      noDestinationsHint:
+        "Routes need a target destination. Create a channel and destination first.",
       sourceHeading: "Source Selector (Explicit Feeds OR Tag Match)",
       selectAll: (count: number) => `Select all (${count})`,
       matchTagsLabel: "Match Tags",

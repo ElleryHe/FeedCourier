@@ -40,6 +40,7 @@ import type {
   UpdateRouteRequest,
 } from "@/api/types";
 import { PluginIcon } from "@/components/plugins/PluginIcon";
+import type { NavSection } from "@/components/layout/AppShell";
 import {
   buildValidatedSchemaConfig,
   initSchemaFieldValues,
@@ -178,7 +179,11 @@ function cleanPluginOptionsForSubmit(
   return out;
 }
 
-export function RoutesView() {
+export interface RoutesViewProps {
+  onNavigateSection?: (section: NavSection) => void;
+}
+
+export function RoutesView({ onNavigateSection }: RoutesViewProps = {}) {
   const { m, locale: uiLocale } = useI18n();
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -409,23 +414,43 @@ export function RoutesView() {
           isFetching={routesQuery.isFetching}
         />
       ) : allRoutes.length === 0 ? (
-        <EmptyState
-          icon={GitFork}
-          title={m.routes.emptyTitle}
-          description={m.routes.emptyDesc}
-          action={
-            <Button
-              size="sm"
-              onClick={() => {
-                setEditingRoute(null);
-                setEditorOpen(true);
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              {m.routes.createFirst}
-            </Button>
-          }
-        />
+        !channelsQuery.isLoading &&
+        !channelsQuery.isError &&
+        destinationsById.size === 0 &&
+        onNavigateSection ? (
+          <EmptyState
+            icon={GitFork}
+            title={m.routes.emptyTitle}
+            description={m.routes.emptyNeedChannelDesc}
+            action={
+              <Button
+                size="sm"
+                onClick={() => onNavigateSection("channels")}
+              >
+                {m.routes.goToChannels}
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            }
+          />
+        ) : (
+          <EmptyState
+            icon={GitFork}
+            title={m.routes.emptyTitle}
+            description={m.routes.emptyDesc}
+            action={
+              <Button
+                size="sm"
+                onClick={() => {
+                  setEditingRoute(null);
+                  setEditorOpen(true);
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {m.routes.createFirst}
+              </Button>
+            }
+          />
+        )
       ) : filteredRoutes.length === 0 ? (
         <EmptyState
           icon={GitFork}
@@ -746,6 +771,7 @@ export function RoutesView() {
           knownTags={allFeedTags}
           systemTimezone={systemTimezone}
           legacyLocale={legacyLocale}
+          onNavigateSection={onNavigateSection}
         />
       )}
 
@@ -779,6 +805,7 @@ function RouteEditorModal({
   knownTags,
   systemTimezone,
   legacyLocale,
+  onNavigateSection,
 }: {
   open: boolean;
   onClose: () => void;
@@ -789,6 +816,7 @@ function RouteEditorModal({
   knownTags: string[];
   systemTimezone: string;
   legacyLocale: Locale | null;
+  onNavigateSection?: (section: NavSection) => void;
 }) {
   const { m, locale: uiLocale } = useI18n();
   const toast = useToast();
@@ -1317,6 +1345,23 @@ function RouteEditorModal({
                 ))
               )}
             </Select>
+            {channelsWithDestinations.length === 0 && onNavigateSection && (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                <span>{m.routes.editor.noDestinationsHint}</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    onClose();
+                    onNavigateSection("channels");
+                  }}
+                >
+                  {m.routes.goToChannels}
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1362,9 +1407,23 @@ function RouteEditorModal({
           <div>
             <Label>{m.routes.editor.explicitFeedsLabel(feedIds.length)}</Label>
             {feeds.length === 0 ? (
-              <p className="mt-1 text-xs text-zinc-400">
-                {m.routes.editor.noFeedsHint}
-              </p>
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-200/80 bg-zinc-50/70 px-3 py-2 text-xs text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950/40 dark:text-zinc-400">
+                <span>{m.routes.editor.noFeedsHint}</span>
+                {onNavigateSection && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      onClose();
+                      onNavigateSection("feeds");
+                    }}
+                  >
+                    {m.routes.goToFeeds}
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+              </div>
             ) : (
               <div className="mt-1.5 grid max-h-36 gap-1.5 overflow-y-auto rounded-lg border border-zinc-200 bg-zinc-50/50 p-2 sm:grid-cols-2 dark:border-zinc-800 dark:bg-zinc-950">
                 {feeds.map((f) => {

@@ -180,7 +180,30 @@ export const zhCN: Messages = {
     cooldownsDesc:
       "下游服务触发的速率限制等待期（SMTP 421/45x、Telegram retry_after、Notion 429），同一账号下的所有目的地共享冷却状态。",
     noCooldowns: "所有投递通道均处于正常发送状态，当前无冷却锁。",
+    cooldownsNoChannels:
+      "尚未配置任何投递通道。先添加 SMTP、Telegram 或 Notion 通道即可开始自动推送。",
+    goToChannels: "前往配置通道",
     cooldownsUnavailable: "概览数据暂时无法加载，当前无法获取通道限流冷却状态。",
+    onboarding: {
+      title: "快速开始使用 FeedCourier",
+      subtitle: "按顺序完成以下 3 步，即可自动抓取订阅源并将更新推送到目标通道。",
+      progress: (done: number, total: number) => `已完成 ${done} / ${total}`,
+      doneBadge: "已完成",
+      stepFeedsTitle: "添加第一个订阅源",
+      stepFeedsDesc: "添加 RSS、Atom 或 JSON Feed 地址，或直接导入 OPML 订阅列表。",
+      stepFeedsCta: "添加订阅源",
+      stepChannelsTitle: "配置投递通道与目标目的地",
+      stepChannelsDesc:
+        "连接 SMTP、Telegram、Notion 或插件账号，并至少添加一个推送目的地。",
+      stepChannelsCta: "配置通道",
+      stepRoutesTitle: "创建第一条路由规则",
+      stepRoutesDesc: "将订阅源或标签关联到推送目的地，并按需设置过滤与推送时段。",
+      stepRoutesCta: "创建路由",
+      telemetryToggleTitle: "系统监控与维护面板",
+      telemetryToggleDesc: "订阅源统计、发件箱队列状态、去重缓存与在线备份。",
+      showTelemetry: "展开详情",
+      hideTelemetry: "收起详情",
+    },
     resumes: (rel: string) => `${rel}恢复`,
     maintenanceTitle: "SQLite 数据库维护",
     maintenanceDescPrefix: "立即清理已过保留期的文章正文缓存，或在线下载零停机的",
@@ -352,6 +375,7 @@ export const zhCN: Messages = {
       debugTimezonePlaceholder: (sysTz: string) => `继承系统时区（${sysTz}）`,
       debugTelegramMode: "Telegram 展示模式",
       debugNoDestination: "请先创建投递账号并添加至少一个目的地，才能使用调试推送。",
+      goToChannels: "前往投递通道",
       debugInvalidTimezone: "请选择有效的 IANA 时区，或留空以继承系统时区。",
       pushLatest: "推送最新一篇",
       pushThisItem: "推送此条",
@@ -409,6 +433,7 @@ export const zhCN: Messages = {
       "该账号下尚未添加目的地。请添加一个目的地（会话、收件人组或 Notion 数据库），以便路由绑定投递。",
     publicUrlMissingBanner:
       "自动 RFC 8058 一键退订与点击验证链接需要在「系统设置」中配置 PUBLIC_URL。未配置前，邮件将回退至 mailto: 退订及手动输入 6 位验证码。",
+    configurePublicUrlBtn: "前往系统与 MCP",
     card: {
       server: "服务器：",
       fromAddress: "发件地址：",
@@ -707,6 +732,10 @@ export const zhCN: Messages = {
     emptyTitle: "尚未配置任何路由规则",
     emptyDesc:
       "创建路由规则以将订阅源（按具体订阅源或 #标签匹配）连接到已配置的 SMTP、Telegram 或 Notion 目的地。",
+    emptyNeedChannelDesc:
+      "创建第一条路由前，请先在「投递通道」中至少添加一个通道账号与推送目的地。",
+    goToChannels: "前往投递通道",
+    goToFeeds: "前往订阅源",
     emptyFilteredTitle: "没有符合当前筛选条件的路由",
     emptyFilteredDesc: "请尝试切换上方的渠道类型或所属账号筛选。",
     createFirst: "创建第一条路由",
@@ -759,6 +788,7 @@ export const zhCN: Messages = {
       namePlaceholder: "技术订阅 → Telegram 富文本",
       destinationLabel: "目标投递目的地",
       noDestinationsOption: "— 请先在投递通道页面添加目的地 —",
+      noDestinationsHint: "路由需要绑定推送目的地，请先创建通道账号与目的地。",
       sourceHeading: "来源匹配条件（指定订阅源 或 匹配标签）",
       selectAll: (count: number) => `全选（${count}）`,
       matchTagsLabel: "匹配标签（命中任一标签的订阅源自动纳入）",

@@ -256,12 +256,15 @@ export function App() {
           <FeedsView
             key={`feeds-${feedFilterPreset.nonce}`}
             initialStatusFilter={feedFilterPreset.status}
+            onNavigateSection={navigate}
           />
         )}
 
-        {section === "channels" && <ChannelsView />}
+        {section === "channels" && (
+          <ChannelsView onNavigateSection={navigate} />
+        )}
 
-        {section === "routes" && <RoutesView />}
+        {section === "routes" && <RoutesView onNavigateSection={navigate} />}
 
         {section === "plugins" && <PluginsView />}
 
