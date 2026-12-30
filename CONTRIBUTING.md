@@ -31,8 +31,8 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 
-# 3. Audit dependency licenses, crate bans, and registry sources
-cargo deny check licenses bans sources
+# 3. Audit dependency advisories, licenses, crate bans, and registry sources
+cargo deny check advisories licenses bans sources
 ```
 
 For iterative frontend work, run the Rust gateway (`DATA_DIR=./data LISTEN_ADDR=127.0.0.1:8080 cargo run`)

@@ -15,7 +15,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.ref }}
@@ -466,6 +466,8 @@ jobs:
   release:
     name: Publish Git Tag & GitHub Release
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     needs:
       - prepare
       - binaries
