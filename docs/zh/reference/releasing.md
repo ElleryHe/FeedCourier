@@ -64,6 +64,7 @@ flowchart LR
   - `latest`（仅对不带 `-rc` / `-beta` / `-alpha` 后缀的正式版标签更新）
 - **发布环境隔离与标签保护**：
   - `docker-build`、`docker` 与 `release` 任务绑定至 **`release`** GitHub Environment，可在仓库设置中限制仅 `main` 分支与 `v*.*.*` 标签可部署并将 Docker Hub 凭据收口到该环境；
+  - 可在 `release` 环境额外配置可选 Secret `SITE_DISPATCH_TOKEN`（仅授权 `ElleryHe/feedcourier-site` 的 `Contents: Read & Write` 细粒度 PAT），发版完成后即刻发送 `repository_dispatch` 自动刷新 `feedcourier.com` 版本标签（未配置时自动跳过，由官网 6 小时定时任务兜底同步）；
   - 建议配置 `v*.*.*` Tag Ruleset 禁止删除与覆盖既有版本标签（保持 `github-actions[bot]` 创建新标签的权限）。
 
 ### 第三步：自动打标、`CHANGELOG.md` 提取与 `SHA256SUMS.txt` 发布
