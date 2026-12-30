@@ -59,6 +59,7 @@ import {
   Input,
   Label,
   Modal,
+  QueryErrorState,
   Select,
   Switch,
   TagInput,
@@ -573,6 +574,13 @@ export function FeedsView({ initialStatusFilter = "all" }: FeedsViewProps) {
         <Card className="p-8 text-center text-xs text-zinc-500">
           {m.feeds.loading}
         </Card>
+      ) : feedsQuery.isError ? (
+        <QueryErrorState
+          label={m.feeds.loadError}
+          error={feedsQuery.error}
+          onRetry={() => void feedsQuery.refetch()}
+          isFetching={feedsQuery.isFetching}
+        />
       ) : totalItems === 0 ? (
         <EmptyState
           icon={Rss}

@@ -26,6 +26,10 @@ export const en = {
     unexpectedError: "Unexpected error occurred",
     invalidRegex: "Invalid regular expression",
     requestFailedHttp: (status: number) => `Request failed with HTTP ${status}`,
+    errorBoundaryTitle: "Something went wrong in this view",
+    errorBoundaryDesc:
+      "An unexpected rendering error occurred. You can retry rendering this view or reload the page.",
+    reloadPage: "Reload Page",
   },
 
   locale: {
@@ -53,6 +57,8 @@ export const en = {
     signOut: "Sign out",
     signedOut: "Signed out",
     signOutFailed: "Sign out failed",
+    sessionExpiredTitle: "Session expired",
+    sessionExpiredDesc: "Please sign in again to continue.",
     connecting: "Connecting to FeedCourier…",
     backendUnreachableTitle: "Backend API Unreachable",
     backendUnreachablePrefix: "Could not reach",
@@ -176,6 +182,8 @@ export const en = {
       "Downstream rate-limit pauses (SMTP 421/45x, Telegram retry_after, Notion 429) shared across all destinations of the same account.",
     noCooldowns:
       "All delivery channels are sending normally — no active cooldowns.",
+    cooldownsUnavailable:
+      "Channel cooldown status is temporarily unavailable while overview metrics cannot be loaded.",
     resumes: (rel: string) => `Resumes ${rel}`,
     maintenanceTitle: "SQLite WAL Maintenance",
     maintenanceDescPrefix: "Clean up expired article bodies immediately or download an online",
@@ -228,6 +236,7 @@ export const en = {
       pageOf: (page: number, total: number) => `Page ${page} / ${total}`,
     },
     loading: "Loading subscriptions…",
+    loadError: "Unable to load subscriptions:",
     emptyTitle: "No feeds configured yet",
     emptyFilteredTitle: "No feeds match your current filter",
     emptyDesc:
@@ -711,6 +720,7 @@ export const en = {
       "Connect feeds or tag groups to delivery destinations with keyword/regex filters, per-route timezone, and Telegram presentation modes.",
     newRoute: "New Route",
     loading: "Loading routing rules…",
+    loadError: "Unable to load routing rules:",
     filterKindLabel: "Channel type",
     filterAccountLabel: "Account",
     allKinds: "All channel types",
@@ -1364,6 +1374,8 @@ export const en = {
     errEmptyTokenLabel:
       "Enter a descriptive token label (e.g. Claude Desktop).",
     loadingTokens: "Loading MCP tokens…",
+    loadError: "Unable to load system settings:",
+    loadTokensError: "Unable to load MCP tokens:",
     emptyTokensInline:
       "No MCP tokens issued yet. Create a readonly or admin token above to connect Claude Desktop, Grok Build, or another MCP client.",
     colName: "Name",
@@ -1382,6 +1394,8 @@ export const en = {
     revealDesc:
       "Only the SHA-256 hash is stored in SQLite. This plaintext token is shown only once.",
     revealConfirm: "I Have Saved This Token",
+    revealAckLabel:
+      "I have copied or saved this token securely and understand it cannot be shown again.",
     plaintextLabel: (scope: string) => `Plaintext Bearer Token (${scope})`,
     copyToken: "Copy Token",
     clientJsonLabel: "Client Configuration",
@@ -1403,6 +1417,7 @@ export const en = {
       title: "Account & Security",
       desc: "Change the administrator username and password, and protect sign-in with TOTP two-factor authentication.",
       loading: "Loading account…",
+      loadError: "Unable to load account settings:",
       usernameLabel: "Username",
       usernameEnvPrefix: "Managed by the",
       usernameEnvSuffix:
@@ -1455,6 +1470,8 @@ export const en = {
       codesDownload: "Download .txt",
       codesCopied: "Recovery codes copied",
       codesSaved: "I've Saved These Codes",
+      codesAckLabel:
+        "I have saved all recovery codes securely and understand they will not be shown again.",
       regenTitle: "Regenerate Recovery Codes",
       regenDesc:
         "Issues 10 new codes and permanently invalidates all existing ones.",

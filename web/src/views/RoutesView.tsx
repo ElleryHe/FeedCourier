@@ -57,6 +57,7 @@ import {
   Input,
   Label,
   Modal,
+  QueryErrorState,
   Select,
   Switch,
   TagInput,
@@ -400,6 +401,13 @@ export function RoutesView() {
         <Card className="p-8 text-center text-xs text-zinc-500">
           {m.routes.loading}
         </Card>
+      ) : routesQuery.isError ? (
+        <QueryErrorState
+          label={m.routes.loadError}
+          error={routesQuery.error}
+          onRetry={() => void routesQuery.refetch()}
+          isFetching={routesQuery.isFetching}
+        />
       ) : allRoutes.length === 0 ? (
         <EmptyState
           icon={GitFork}

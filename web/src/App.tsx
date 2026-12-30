@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, onUnauthorized } from "@/api/client";
 import {
   DEFAULT_LICENSE,
@@ -15,6 +15,7 @@ import {
   useThemeMode,
 } from "@/components/layout/AppShell";
 import { ComplianceFooter } from "@/components/layout/ComplianceFooter";
+import { ErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { Button, Card, CardContent } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { LocaleSwitchButton, useI18n } from "@/i18n";
@@ -82,13 +83,33 @@ export function App() {
     retry: 1,
   });
 
+  const authenticated = authQuery.data?.authenticated === true;
+  const authenticatedRef = useRef(authenticated);
+  authenticatedRef.current = authenticated;
+  const mRef = useRef(m);
+  mRef.current = m;
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const sessionExpiredNotifiedRef = useRef(false);
+
+  useEffect(() => {
+    if (authenticated) {
+      sessionExpiredNotifiedRef.current = false;
+    }
+  }, [authenticated]);
+
   useEffect(() => {
     return onUnauthorized(() => {
+      if (authenticatedRef.current && !sessionExpiredNotifiedRef.current) {
+        sessionExpiredNotifiedRef.current = true;
+        toastRef.current.warning(
+          mRef.current.shell.sessionExpiredTitle,
+          mRef.current.shell.sessionExpiredDesc,
+        );
+      }
       void queryClient.invalidateQueries({ queryKey: ["auth-status"] });
     });
   }, [queryClient]);
-
-  const authenticated = authQuery.data?.authenticated === true;
 
   const overviewBadgeQuery = useQuery({
     queryKey: ["overview"],
@@ -210,47 +231,49 @@ export function App() {
       repoUrl={repoUrl}
       license={license}
     >
-      {section === "overview" && (
-        <OverviewView
-          onNavigateFeeds={(status) => {
-            setFeedFilterPreset({
-              status: status ?? "all",
-              nonce: Date.now(),
-            });
-            navigate("feeds");
-          }}
-          onNavigateTasks={(status) => {
-            setTaskFilterPreset({
-              status: status ?? "all",
-              nonce: Date.now(),
-            });
-            navigate("tasks");
-          }}
-          onNavigateSection={navigate}
-        />
-      )}
+      <ErrorBoundary key={section} scope="section">
+        {section === "overview" && (
+          <OverviewView
+            onNavigateFeeds={(status) => {
+              setFeedFilterPreset({
+                status: status ?? "all",
+                nonce: Date.now(),
+              });
+              navigate("feeds");
+            }}
+            onNavigateTasks={(status) => {
+              setTaskFilterPreset({
+                status: status ?? "all",
+                nonce: Date.now(),
+              });
+              navigate("tasks");
+            }}
+            onNavigateSection={navigate}
+          />
+        )}
 
-      {section === "feeds" && (
-        <FeedsView
-          key={`feeds-${feedFilterPreset.nonce}`}
-          initialStatusFilter={feedFilterPreset.status}
-        />
-      )}
+        {section === "feeds" && (
+          <FeedsView
+            key={`feeds-${feedFilterPreset.nonce}`}
+            initialStatusFilter={feedFilterPreset.status}
+          />
+        )}
 
-      {section === "channels" && <ChannelsView />}
+        {section === "channels" && <ChannelsView />}
 
-      {section === "routes" && <RoutesView />}
+        {section === "routes" && <RoutesView />}
 
-      {section === "plugins" && <PluginsView />}
+        {section === "plugins" && <PluginsView />}
 
-      {section === "tasks" && (
-        <TasksView
-          key={`tasks-${taskFilterPreset.nonce}`}
-          initialStatusFilter={taskFilterPreset.status}
-        />
-      )}
+        {section === "tasks" && (
+          <TasksView
+            key={`tasks-${taskFilterPreset.nonce}`}
+            initialStatusFilter={taskFilterPreset.status}
+          />
+        )}
 
-      {section === "settings" && <SettingsView />}
+        {section === "settings" && <SettingsView />}
+      </ErrorBoundary>
     </AppShell>
   );
 }

@@ -28,6 +28,10 @@ export const zhCN: Messages = {
     unexpectedError: "发生未知错误",
     invalidRegex: "正则表达式语法无效",
     requestFailedHttp: (status: number) => `请求失败（HTTP ${status}）`,
+    errorBoundaryTitle: "当前页面渲染异常",
+    errorBoundaryDesc:
+      "组件发生未预期的渲染错误。你可以尝试重试渲染当前视图，或刷新整个页面。",
+    reloadPage: "刷新页面",
   },
 
   locale: {
@@ -55,6 +59,8 @@ export const zhCN: Messages = {
     signOut: "退出登录",
     signedOut: "已退出登录",
     signOutFailed: "退出登录失败",
+    sessionExpiredTitle: "登录会话已过期",
+    sessionExpiredDesc: "请重新登录后继续操作。",
     connecting: "正在连接 FeedCourier 服务…",
     backendUnreachableTitle: "无法连接后端服务",
     backendUnreachablePrefix: "无法访问",
@@ -174,6 +180,7 @@ export const zhCN: Messages = {
     cooldownsDesc:
       "下游服务触发的速率限制等待期（SMTP 421/45x、Telegram retry_after、Notion 429），同一账号下的所有目的地共享冷却状态。",
     noCooldowns: "所有投递通道均处于正常发送状态，当前无冷却锁。",
+    cooldownsUnavailable: "概览数据暂时无法加载，当前无法获取通道限流冷却状态。",
     resumes: (rel: string) => `${rel}恢复`,
     maintenanceTitle: "SQLite 数据库维护",
     maintenanceDescPrefix: "立即清理已过保留期的文章正文缓存，或在线下载零停机的",
@@ -226,6 +233,7 @@ export const zhCN: Messages = {
       pageOf: (page: number, total: number) => `第 ${page} / ${total} 页`,
     },
     loading: "正在加载订阅源…",
+    loadError: "无法加载订阅源列表：",
     emptyTitle: "尚未添加任何订阅源",
     emptyFilteredTitle: "没有符合当前筛选条件的订阅源",
     emptyDesc:
@@ -690,6 +698,7 @@ export const zhCN: Messages = {
       "将指定订阅源或标签组绑定到投递目的地，按路由独立配置关键词/正则过滤、推送时区与 Telegram 展示模式。",
     newRoute: "新建路由",
     loading: "正在加载路由规则…",
+    loadError: "无法加载路由规则：",
     filterKindLabel: "渠道类型",
     filterAccountLabel: "所属账号",
     allKinds: "全部渠道类型",
@@ -1302,6 +1311,8 @@ export const zhCN: Messages = {
     issueToken: "签发令牌",
     errEmptyTokenLabel: "请填写便于识别的令牌名称（如 Claude Desktop）。",
     loadingTokens: "正在加载 MCP 令牌…",
+    loadError: "无法加载系统设置：",
+    loadTokensError: "无法加载 MCP 令牌列表：",
     emptyTokensInline:
       "尚未签发任何 MCP 令牌。在上方创建一个只读或管理令牌，即可接入 Claude Desktop、Grok Build 等客户端。",
     colName: "名称",
@@ -1320,6 +1331,7 @@ export const zhCN: Messages = {
     revealDesc:
       "SQLite 数据库仅保存令牌的 SHA-256 哈希摘要，关闭此弹窗后将无法再次查看完整明文令牌。",
     revealConfirm: "我已妥善保存",
+    revealAckLabel: "我已复制或妥善保存此明文令牌，知晓关闭后无法再次查看。",
     plaintextLabel: (scope: string) => `Bearer 明文令牌（${scope}）`,
     copyToken: "复制令牌",
     clientJsonLabel: "客户端接入配置",
@@ -1341,6 +1353,7 @@ export const zhCN: Messages = {
       title: "账户与安全",
       desc: "修改管理员用户名与密码，并通过 TOTP 两步验证加固登录。",
       loading: "正在加载账户信息…",
+      loadError: "无法加载账户安全信息：",
       usernameLabel: "用户名",
       usernameEnvPrefix: "用户名由环境变量",
       usernameEnvSuffix: "托管，每次重启都会覆盖已保存的值；如需修改请调整该环境变量。",
@@ -1387,6 +1400,7 @@ export const zhCN: Messages = {
       codesDownload: "下载 .txt",
       codesCopied: "备用恢复码已复制",
       codesSaved: "我已妥善保存",
+      codesAckLabel: "我已妥善保存全部备用恢复码，知晓关闭后无法再次查看。",
       regenTitle: "重新生成恢复码",
       regenDesc: "将签发 10 条新的恢复码，并使所有旧恢复码立即永久失效。",
       regenConfirm: "重新生成",

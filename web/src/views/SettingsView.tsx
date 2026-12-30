@@ -35,6 +35,7 @@ import {
   Input,
   Label,
   Modal,
+  QueryErrorState,
   TagInput,
 } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
@@ -162,6 +163,7 @@ export function SettingsView() {
 
   const handleSaveSettings = (e: FormEvent) => {
     e.preventDefault();
+    if (!settingsQuery.data || settingsQuery.isError) return;
     setSettingsError(null);
     if (proxyUrl.trim() && !isValidProxyUrl(proxyUrl)) {
       setSettingsError(m.settings.errInvalidProxy);
@@ -182,6 +184,7 @@ export function SettingsView() {
   const [tokenFormError, setTokenFormError] = useState<string | null>(null);
   const [createdTokenModal, setCreatedTokenModal] =
     useState<CreateMcpTokenResponse | null>(null);
+  const [tokenRevealAcknowledged, setTokenRevealAcknowledged] = useState(false);
   const [clientConfigTab, setClientConfigTab] = useState<
     "claude" | "grok" | "generic"
   >("claude");
@@ -218,6 +221,7 @@ export function SettingsView() {
     onSuccess: (res) => {
       setTokenName("");
       setClientConfigTab("claude");
+      setTokenRevealAcknowledged(false);
       setCreatedTokenModal(res);
       toast.success(m.settings.toastTokenIssued);
       void queryClient.invalidateQueries({ queryKey: ["mcp-tokens"] });
@@ -372,6 +376,15 @@ export function SettingsView() {
           {m.settings.subtitle}
         </p>
       </div>
+
+      {settingsQuery.isError && (
+        <QueryErrorState
+          label={m.settings.loadError}
+          error={settingsQuery.error}
+          onRetry={() => void settingsQuery.refetch()}
+          isFetching={settingsQuery.isFetching}
+        />
+      )}
 
       {/* Section 0: System Timezone */}
       <Card>
@@ -563,6 +576,7 @@ export function SettingsView() {
                 type="submit"
                 size="sm"
                 loading={saveSettingsMutation.isPending}
+                disabled={!settingsQuery.data || settingsQuery.isError}
               >
                 <Save className="h-3.5 w-3.5" />
                 {m.settings.saveNetwork}
@@ -705,6 +719,14 @@ export function SettingsView() {
             <div className="py-4 text-center text-xs text-zinc-500">
               {m.settings.loadingTokens}
             </div>
+          ) : tokensQuery.isError ? (
+            <QueryErrorState
+              variant="inline"
+              label={m.settings.loadTokensError}
+              error={tokensQuery.error}
+              onRetry={() => void tokensQuery.refetch()}
+              isFetching={tokensQuery.isFetching}
+            />
           ) : (tokensQuery.data?.length ?? 0) === 0 ? (
             <div className="flex items-center gap-2.5 rounded-lg border border-zinc-200/80 bg-zinc-50/40 px-3.5 py-2.5 text-xs text-zinc-500 dark:border-zinc-800/80 dark:bg-zinc-950/30 dark:text-zinc-400">
               <KeyRound className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
@@ -766,14 +788,37 @@ export function SettingsView() {
       {createdTokenModal && (
         <Modal
           open={createdTokenModal !== null}
-          onClose={() => setCreatedTokenModal(null)}
+          onClose={() => {
+            setTokenRevealAcknowledged(false);
+            setCreatedTokenModal(null);
+          }}
+          dismissible={false}
           title={m.settings.revealTitle}
           description={m.settings.revealDesc}
           size="lg"
           footer={
-            <Button onClick={() => setCreatedTokenModal(null)}>
-              {m.settings.revealConfirm}
-            </Button>
+            <div className="flex w-full flex-wrap items-center justify-between gap-3">
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-600 select-none dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={tokenRevealAcknowledged}
+                  onChange={(e) =>
+                    setTokenRevealAcknowledged(e.target.checked)
+                  }
+                  className="h-3.5 w-3.5 rounded border-zinc-300 text-zinc-900 focus:ring-2 focus:ring-zinc-400/30 dark:border-zinc-700 dark:bg-zinc-950"
+                />
+                <span>{m.settings.revealAckLabel}</span>
+              </label>
+              <Button
+                disabled={!tokenRevealAcknowledged}
+                onClick={() => {
+                  setTokenRevealAcknowledged(false);
+                  setCreatedTokenModal(null);
+                }}
+              >
+                {m.settings.revealConfirm}
+              </Button>
+            </div>
           }
         >
           <div className="space-y-4">
@@ -857,7 +902,7 @@ export function SettingsView() {
                     ? m.settings.clientTabGrokBuildHint
                     : m.settings.clientTabGenericHint}
               </p>
-              <pre className="overflow-x-auto rounded-lg bg-zinc-900 p-3.5 font-mono text-xs text-zinc-100">
+              <pre className="overflow-x-auto rounded-lg border border-zinc-700/80 bg-zinc-950 p-3.5 font-mono text-xs text-zinc-100">
                 {buildClientConfigSnippet(clientConfigTab, createdTokenModal)}
               </pre>
             </div>

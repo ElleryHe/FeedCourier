@@ -26,6 +26,7 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  QueryErrorState,
 } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { useI18n } from "@/i18n";
@@ -105,6 +106,8 @@ export function OverviewView({
   });
 
   const data = overviewQuery.data;
+  const metricsUnavailable =
+    overviewQuery.isLoading || (overviewQuery.isError && !data);
 
   const feedCards: Array<{
     key: FeedHealthStatus;
@@ -257,23 +260,12 @@ export function OverviewView({
       )}
 
       {overviewQuery.isError && (
-        <Card className="border-rose-200 bg-rose-50/50 dark:border-rose-900/60 dark:bg-rose-950/20">
-          <CardContent className="flex items-center justify-between gap-4 pt-5">
-            <div className="flex items-center gap-2.5 text-xs text-rose-700 dark:text-rose-300">
-              <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>
-                {m.overview.loadError} {errorMessage(overviewQuery.error)}
-              </span>
-            </div>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void overviewQuery.refetch()}
-            >
-              {m.common.retry}
-            </Button>
-          </CardContent>
-        </Card>
+        <QueryErrorState
+          label={m.overview.loadError}
+          error={overviewQuery.error}
+          onRetry={() => void overviewQuery.refetch()}
+          isFetching={overviewQuery.isFetching}
+        />
       )}
 
       {/* Feed Health Section */}
@@ -307,7 +299,7 @@ export function OverviewView({
                   <Icon className={cn("h-4 w-4", item.tone)} />
                 </div>
                 <div className="mt-2 font-mono text-2xl font-bold tracking-tight">
-                  {overviewQuery.isLoading ? "—" : item.count}
+                  {metricsUnavailable ? "—" : item.count}
                 </div>
               </button>
             );
@@ -344,7 +336,7 @@ export function OverviewView({
             >
               <Badge variant={item.badge}>{item.label}</Badge>
               <div className="mt-2.5 font-mono text-xl font-bold">
-                {overviewQuery.isLoading ? "—" : item.count}
+                {metricsUnavailable ? "—" : item.count}
               </div>
             </button>
           ))}
@@ -373,7 +365,7 @@ export function OverviewView({
                 </div>
               </div>
               <span className="font-mono text-lg font-bold">
-                {overviewQuery.isLoading
+                {metricsUnavailable
                   ? "—"
                   : (data?.entries.total_fingerprints ?? 0).toLocaleString(
                       locale,
@@ -391,7 +383,7 @@ export function OverviewView({
                 </div>
               </div>
               <span className="font-mono text-lg font-bold text-emerald-600 dark:text-emerald-400">
-                {overviewQuery.isLoading
+                {metricsUnavailable
                   ? "—"
                   : (data?.entries.active_payloads ?? 0).toLocaleString(locale)}
               </span>
@@ -418,7 +410,12 @@ export function OverviewView({
             <CardDescription>{m.overview.cooldownsDesc}</CardDescription>
           </CardHeader>
           <CardContent>
-            {!data || data.active_cooldowns.length === 0 ? (
+            {overviewQuery.isError && !data ? (
+              <div className="flex items-center gap-2.5 rounded-lg border border-dashed border-rose-200 bg-rose-50/40 px-3.5 py-5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/20 dark:text-rose-300">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>{m.overview.cooldownsUnavailable}</span>
+              </div>
+            ) : !data || data.active_cooldowns.length === 0 ? (
               <div className="flex items-center gap-2.5 rounded-lg border border-dashed border-zinc-200 px-3.5 py-5 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
                 <Sparkles className="h-4 w-4 shrink-0 text-emerald-500" />
                 <span>{m.overview.noCooldowns}</span>

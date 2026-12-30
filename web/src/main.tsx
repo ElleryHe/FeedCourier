@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiError } from "@/api/client";
+import { ErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { ToastProvider } from "@/components/ui/toast";
 import { I18nProvider } from "@/i18n";
 import { App } from "./App";
@@ -32,7 +33,9 @@ createRoot(rootEl).render(
     <I18nProvider>
       <QueryClientProvider client={queryClient}>
         <ToastProvider>
-          <App />
+          <ErrorBoundary scope="root">
+            <App />
+          </ErrorBoundary>
         </ToastProvider>
       </QueryClientProvider>
     </I18nProvider>
