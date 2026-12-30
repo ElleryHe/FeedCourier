@@ -183,7 +183,7 @@ pub struct TestPushFeedEntryParams {
     #[schemars(with = "Option<McpTelegramDeliveryMode>")]
     pub telegram_mode: Option<TelegramDeliveryMode>,
     pub link_preview: Option<bool>,
-    /// Show outbound `"Read original"` button / MediaMode link line on Telegram (`true` by default).
+    /// Show outbound `"Read original"` button on Telegram (`true` by default). In `media_mode`, setting this to `false` switches to strict pure-media delivery (omits author, opening sentence, and link; skips zero-media entries).
     pub show_read_original: Option<bool>,
     /// Delivery language: `"en"` or `"zh-CN"`.
     pub locale: Option<String>,
@@ -225,7 +225,7 @@ pub struct ConfigureRouteParams {
     pub telegram_mode: Option<TelegramDeliveryMode>,
     /// Enable link preview in compact/text Telegram messages (`true` by default).
     pub link_preview: Option<bool>,
-    /// Show outbound `"Read original"` button / MediaMode link line on Telegram (`true` by default).
+    /// Show outbound `"Read original"` button on Telegram (`true` by default). In `media_mode`, setting this to `false` switches to strict pure-media delivery (omits author, opening sentence, and link; skips zero-media entries).
     pub show_read_original: Option<bool>,
     /// Whether this route is active (`true` by default).
     pub enabled: Option<bool>,

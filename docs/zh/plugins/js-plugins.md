@@ -1,12 +1,12 @@
 ---
-description: "在 FeedCourier (v0.3.1+) 中通过 WebUI 插件市场一键安装进程内沙箱 JS 插件，涵盖官方 ntfy 与 Bark 推送通道以及自定义单文件 .js 插件导入，零 sidecar 容器。"
+description: "在 FeedCourier (v0.3.1+) 中通过 WebUI 插件市场一键安装进程内沙箱 JS 插件，涵盖官方 Bluesky、ntfy 与 Bark 通道以及自定义单文件 .js 插件导入，零 sidecar 容器。"
 ---
 
-# JS 插件（`ntfy`、`Bark` 与自定义 `.js`）
+# JS 插件（`Bluesky`、`ntfy`、`Bark` 与自定义 `.js`）
 
 自 **`v0.3.1`** 起，FeedCourier 内置了**纯 Rust 进程内 JavaScript 沙箱引擎（`boa_engine`）**，可直接在单一主程序二进制中运行单文件 `plugin.js` 插件——**无需额外部署 Docker Compose sidecar、无需暴露新端口，也不依赖 Node.js 或 Python 运行时**。
 
-管理员可以在 **WebUI 插件市场一键安装** 官方维护的 **ntfy** 与 **Bark** 推送通道，随时在线审计已安装插件的完整源码，或直接上传自定义的 `.js` 单文件插件。
+管理员可以在 **WebUI 插件市场一键安装** 官方维护的 **Bluesky**、**ntfy** 与 **Bark** 投递通道，随时在线审计已安装插件的完整源码，或直接上传自定义的 `.js` 单文件插件。
 
 > [!IMPORTANT]
 > JS 插件会接收渲染后的文章内容（标题、摘要、清洗后的 HTML/纯文本与原文链接），并在隔离的 `boa_engine` 沙箱内执行（无本地文件系统、Shell 或环境变量权限）。请仅安装来自可信仓库的插件，或在确认安装前核对其源码与 `allowed_hosts` 域名白名单。
@@ -72,6 +72,22 @@ description: "在 FeedCourier (v0.3.1+) 中通过 WebUI 插件市场一键安装
    - **设备密钥（`device_key`）**：填写 Bark App 中的 Device Key（落盘时经 ChaCha20-Poly1305 加密，读取接口自动脱敏）。
    - 按需填写 **分组（`group`）**、**铃声（`sound`）**、**时效级别（`level`）** 或 **图标（`icon`）** 等可选参数。
 5. 点击 **发送测试** 在设备上查收测试通知，随后在 **路由规则** 中绑定即可。
+
+### 3. Bluesky 发帖通道（`bluesky`，`min_core: 0.3.8`）
+
+将 RSS / Atom / JSON Feed 文章直接发布到 **[Bluesky](https://bsky.app/)**（官方 `https://bsky.social` 或自建 AT Protocol PDS），内置官方 **`@atproto/api` `RichText`** 富文本解析器（精确 UTF-8 字节偏移链接、`#标签`、`$股票标签` 与带 24h DID 缓存的 `@mention`）、300 Grapheme 精炼单帖排版、智能配图/外链卡片 Embed（自动压缩最多 4 张图片至 `<= 976 KB` 并附带 `aspectRatio`）、加密会话令牌复用与自动刷新，以及默认写入速率控制。
+
+1. 进入 **插件中心 → 插件市场** → 找到 **Bluesky** → 点击 **一键安装** → **确认安装**。
+2. 进入 **投递通道 → 新建账号** → 选择 **Bluesky**。
+   - FeedCourier 会自动预填安全的 Bluesky 推荐限流配额（`min_interval_secs: 2`、每小时 `1,500` 帖、每天 `10,500` 帖），为 Bluesky 单账号 `5,000 分/小时`、`35,000 分/天`（每帖扣 3 分）写入上限保留安全余量。
+3. 填写 **账号配置**：
+   - **PDS 服务地址（`service_url`）**：默认 `https://bsky.social`，也可填写自建 PDS 地址。
+   - **Handle 或 DID（`identifier`）**：Bluesky Handle（如 `alice.bsky.social`）或 `did:plc:...`。
+   - **应用密码（`app_password`）**：请在 Bluesky 设置 → 隐私与安全 → 应用密码中生成专用 App Password（入库使用 ChaCha20-Poly1305 加密）。
+4. 填写 **首个目的地配置**：
+   - **Embed 模式（`embed_mode`）**：`auto`（默认：正文含图时上传最多 4 张图片并在正文附带可点击原文链接；无图时生成外链预览卡片）、`images_only`、`external_card` 或 `none`。
+   - 可选配置 **解析 `@mention` DID（`resolve_mentions`）**、**正文附加链接（`append_link`）**、**默认标签（`default_hashtags`）** 与 **帖子语言覆盖（`langs_override`）**。
+5. 点击 **验证账号**（会自动预热并加密缓存会话令牌，后续发帖直接复用而无需重复 `createSession`），随后在 **路由规则** 中绑定投递即可。
 
 ---
 

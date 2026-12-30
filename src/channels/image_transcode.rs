@@ -792,6 +792,151 @@ fn encode_rgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Default maximum blob size for plugin image uploads (`976_562` bytes, safely under Bluesky's
+/// `1,000,000` byte `uploadBlob` ceiling).
+pub const PLUGIN_UPLOAD_DEFAULT_MAX_BYTES: usize = 976_562;
+
+/// Default maximum width or height for plugin image uploads (`2048` px).
+pub const PLUGIN_UPLOAD_DEFAULT_MAX_DIM: u32 = 2048;
+
+/// Prepared image ready for JS channel plugin binary upload (`fc.fetchImageForUpload`), carrying
+/// exact pixel dimensions for platforms like Bluesky `aspectRatio`.
+#[derive(Debug, Clone)]
+pub struct PreparedPluginImage {
+    pub bytes: Bytes,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Inspect and (if needed) downscale/re-encode a downloaded image so it fits within `max_bytes`
+/// and `max_dimension` while preserving aspect ratio, EXIF orientation, and OOM bounds.
+pub async fn prepare_plugin_image_for_upload(
+    bytes: Bytes,
+    mime_type: String,
+    max_bytes: usize,
+    max_dimension: u32,
+) -> Result<PreparedPluginImage, String> {
+    let clamped_max_bytes = max_bytes.clamp(16 * 1024, TELEGRAM_PHOTO_MAX_BYTES);
+    let clamped_max_dim = max_dimension.clamp(64, 4096);
+
+    let Some(header) = inspect_image_header(&bytes) else {
+        return Err(
+            "downloaded payload is not a supported PNG, JPEG, WebP, or GIF image".to_owned(),
+        );
+    };
+    if header.width == 0 || header.height == 0 {
+        return Err("image has zero width or height".to_owned());
+    }
+
+    let norm_mime = mime_type.trim().to_ascii_lowercase();
+    let is_passthrough_mime = matches!(
+        norm_mime.as_str(),
+        "image/jpeg" | "image/png" | "image/webp"
+    );
+    if !header.is_animated
+        && is_passthrough_mime
+        && bytes.len() <= clamped_max_bytes
+        && header.width <= clamped_max_dim
+        && header.height <= clamped_max_dim
+    {
+        return Ok(PreparedPluginImage {
+            bytes,
+            mime_type: norm_mime,
+            width: header.width,
+            height: header.height,
+        });
+    }
+
+    let permit = IMAGE_TRANSCODE_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| "image transcode gate closed".to_owned())?;
+    let res = tokio::task::spawn_blocking(move || {
+        transcode_image_for_plugin_budget(&bytes, clamped_max_bytes, clamped_max_dim)
+    })
+    .await;
+    drop(permit);
+
+    match res {
+        Ok(Ok(prepared)) => Ok(prepared),
+        Ok(Err(err)) => Err(err),
+        Err(join_err) => Err(format!("image transcode task panicked: {join_err}")),
+    }
+}
+
+fn transcode_image_for_plugin_budget(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_dimension: u32,
+) -> Result<PreparedPluginImage, String> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("failed to probe image format: {err}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_TRANSCODE_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_TRANSCODE_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_TRANSCODE_ALLOC_BYTES);
+    reader.limits(limits);
+
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|err| format!("failed to open image decoder: {err}"))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)
+        .map_err(|err| format!("failed to decode image: {err}"))?;
+    img.apply_orientation(orientation);
+
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return Err("decoded image has zero dimensions".to_owned());
+    }
+
+    let mut rgb = flatten_to_rgb_on_white(&img);
+    drop(img);
+
+    if w > max_dimension || h > max_dimension {
+        let scale = f64::from(max_dimension) / f64::from(w.max(h));
+        let nw = ((f64::from(w) * scale).round() as u32).max(1);
+        let nh = ((f64::from(h) * scale).round() as u32).max(1);
+        rgb = image::imageops::resize(&rgb, nw, nh, FilterType::CatmullRom);
+    }
+
+    for quality in [85u8, 78, 70, 62, 52] {
+        let encoded = encode_rgb_jpeg(&rgb, quality)?;
+        if encoded.len() <= max_bytes {
+            return Ok(PreparedPluginImage {
+                bytes: Bytes::from(encoded),
+                mime_type: "image/jpeg".to_owned(),
+                width: rgb.width(),
+                height: rgb.height(),
+            });
+        }
+    }
+
+    // Progressive dimension step-downs if image is still above `max_bytes`.
+    for _ in 0..3 {
+        let nw = ((u64::from(rgb.width()) * 3) / 4).max(64) as u32;
+        let nh = ((u64::from(rgb.height()) * 3) / 4).max(64) as u32;
+        rgb = image::imageops::resize(&rgb, nw, nh, FilterType::CatmullRom);
+        for quality in [74u8, 62, 50] {
+            let encoded = encode_rgb_jpeg(&rgb, quality)?;
+            if encoded.len() <= max_bytes {
+                return Ok(PreparedPluginImage {
+                    bytes: Bytes::from(encoded),
+                    mime_type: "image/jpeg".to_owned(),
+                    width: rgb.width(),
+                    height: rgb.height(),
+                });
+            }
+        }
+    }
+
+    Err(format!(
+        "transcoded JPEG still exceeded {max_bytes} byte upload budget after quality and dimension step-down"
+    ))
+}
+
 fn replace_filename_extension(raw_filename: &str, new_ext: &str) -> String {
     let stem = raw_filename
         .rsplit_once('.')

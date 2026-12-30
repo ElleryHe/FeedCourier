@@ -15,8 +15,11 @@
 //!   (`ftyp` + `moov` + `mdat`) compatible with Telegram `supports_streaming = true`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use url::Url;
 
 use crate::channels::telegram::{MediaStreamFetcher, VideoMetadata};
@@ -44,6 +47,9 @@ const MAX_VIDEO_DIMENSION: u32 = 16_384;
 
 /// Headroom reserved for ISO-BMFF `ftyp` + `moov` headers so the final `.mp4` never exceeds `max_bytes`.
 const MP4_CONTAINER_RESERVE_BYTES: usize = 256 * 1024;
+
+/// Maximum concurrent HLS media segment downloads per playlist (keeps memory & origin load bounded).
+const HLS_SEGMENT_CONCURRENCY: usize = 4;
 
 /// Output of a successful HLS fetch + lossless MP4 remux.
 #[derive(Debug, Clone)]
@@ -628,6 +634,101 @@ async fn fetch_segment_bytes(
     Ok((fetched.bytes, downloaded_len))
 }
 
+/// Download all segments of a playlist while enforcing the shared cumulative `raw_budget` cap and
+/// returning bytes in original playlist order. Uses bounded concurrent downloads for standard
+/// distinct-URL segments, and falls back to sequential `range_cache` reuse for `#EXT-X-BYTERANGE`
+/// playlists so shared backing files are never fetched multiple times.
+async fn download_segments_ordered<'a>(
+    fetcher: &'a dyn MediaStreamFetcher,
+    segments: &[MediaSegment],
+    raw_budget: usize,
+    downloaded_total: &mut usize,
+    use_proxy: bool,
+    range_cache: &mut HashMap<String, Bytes>,
+    budget_err_msg: &'static str,
+) -> AppResult<Vec<Bytes>> {
+    if segments.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if segments.iter().any(|seg| seg.byte_range.is_some()) {
+        let mut out = Vec::with_capacity(segments.len());
+        for seg in segments {
+            let rem = raw_budget.saturating_sub(*downloaded_total);
+            if rem == 0 {
+                return Err(AppError::Validation(budget_err_msg.to_owned()));
+            }
+            let (seg_bytes, used) = fetch_segment_bytes(
+                fetcher,
+                &seg.uri,
+                seg.byte_range,
+                rem,
+                use_proxy,
+                range_cache,
+            )
+            .await?;
+            *downloaded_total = downloaded_total.saturating_add(used);
+            out.push(seg_bytes);
+        }
+        return Ok(out);
+    }
+
+    let total_counter = Arc::new(AtomicUsize::new(*downloaded_total));
+    let mut ordered: Vec<Option<Bytes>> = vec![None; segments.len()];
+    let mut next_idx = 0usize;
+    let mut in_flight = FuturesUnordered::new();
+
+    let spawn_one = |idx: usize,
+                     uri: Url,
+                     counter: Arc<AtomicUsize>,
+                     fetcher: &'a dyn MediaStreamFetcher| async move {
+        let used_so_far = counter.load(Ordering::Acquire);
+        let rem = raw_budget.saturating_sub(used_so_far);
+        if rem == 0 {
+            return Err(AppError::Validation(budget_err_msg.to_owned()));
+        }
+        let fetched = fetcher.fetch_media(uri.as_str(), rem, use_proxy).await?;
+        let len = fetched.bytes.len();
+        let prev = counter.fetch_add(len, Ordering::AcqRel);
+        if prev.saturating_add(len) > raw_budget {
+            return Err(AppError::Validation(budget_err_msg.to_owned()));
+        }
+        Ok((idx, fetched.bytes))
+    };
+
+    while next_idx < segments.len() && in_flight.len() < HLS_SEGMENT_CONCURRENCY {
+        let uri = segments[next_idx].uri.clone();
+        in_flight.push(spawn_one(
+            next_idx,
+            uri,
+            Arc::clone(&total_counter),
+            fetcher,
+        ));
+        next_idx += 1;
+    }
+
+    while let Some(res) = in_flight.next().await {
+        let (idx, bytes) = res?;
+        ordered[idx] = Some(bytes);
+        if next_idx < segments.len() {
+            let uri = segments[next_idx].uri.clone();
+            in_flight.push(spawn_one(
+                next_idx,
+                uri,
+                Arc::clone(&total_counter),
+                fetcher,
+            ));
+            next_idx += 1;
+        }
+    }
+
+    *downloaded_total = total_counter.load(Ordering::Acquire);
+    Ok(ordered
+        .into_iter()
+        .map(|slot| slot.expect("all HLS segments populated"))
+        .collect())
+}
+
 async fn download_and_remux_media_playlist(
     fetcher: &dyn MediaStreamFetcher,
     playlist: &MediaPlaylist,
@@ -659,26 +760,16 @@ async fn download_and_remux_media_playlist(
         .await?;
         downloaded_total = downloaded_total.saturating_add(used);
 
-        let mut fragments = Vec::with_capacity(playlist.segments.len());
-        for seg in &playlist.segments {
-            let rem = raw_budget.saturating_sub(downloaded_total);
-            if rem == 0 {
-                return Err(AppError::Validation(
-                    "HLS fMP4 segments exceeded size budget".to_owned(),
-                ));
-            }
-            let (seg_bytes, used) = fetch_segment_bytes(
-                fetcher,
-                &seg.uri,
-                seg.byte_range,
-                rem,
-                use_proxy,
-                &mut range_cache,
-            )
-            .await?;
-            downloaded_total = downloaded_total.saturating_add(used);
-            fragments.push(seg_bytes);
-        }
+        let fragments = download_segments_ordered(
+            fetcher,
+            &playlist.segments,
+            raw_budget,
+            &mut downloaded_total,
+            use_proxy,
+            &mut range_cache,
+            "HLS fMP4 segments exceeded size budget",
+        )
+        .await?;
 
         let mut tracks = parse_cmaf_tracks(&init_bytes, &fragments, MAX_HLS_TOTAL_SAMPLES)?;
 
@@ -703,35 +794,16 @@ async fn download_and_remux_media_playlist(
                 .await
             {
                 downloaded_total = downloaded_total.saturating_add(a_used);
-                let mut a_frags = Vec::with_capacity(audio_pl.segments.len());
-                let mut audio_ok = true;
-                for seg in &audio_pl.segments {
-                    let r = raw_budget.saturating_sub(downloaded_total);
-                    if r == 0 {
-                        audio_ok = false;
-                        break;
-                    }
-                    match fetch_segment_bytes(
-                        fetcher,
-                        &seg.uri,
-                        seg.byte_range,
-                        r,
-                        use_proxy,
-                        &mut range_cache,
-                    )
-                    .await
-                    {
-                        Ok((b, u)) => {
-                            downloaded_total = downloaded_total.saturating_add(u);
-                            a_frags.push(b);
-                        }
-                        Err(_) => {
-                            audio_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if audio_ok
+                if let Ok(a_frags) = download_segments_ordered(
+                    fetcher,
+                    &audio_pl.segments,
+                    raw_budget,
+                    &mut downloaded_total,
+                    use_proxy,
+                    &mut range_cache,
+                    "HLS fMP4 audio segments exceeded size budget",
+                )
+                .await
                     && let Ok(a_tracks) = parse_cmaf_tracks(&a_init, &a_frags, remaining_samples)
                 {
                     for at in a_tracks {
@@ -766,57 +838,32 @@ async fn download_and_remux_media_playlist(
     }
 
     // MPEG-TS (`.ts`) path
-    let mut ts_segments = Vec::with_capacity(playlist.segments.len());
-    for seg in &playlist.segments {
-        let rem = raw_budget.saturating_sub(downloaded_total);
-        if rem == 0 {
-            return Err(AppError::Validation(
-                "HLS MPEG-TS segments exceeded size budget".to_owned(),
-            ));
-        }
-        let (seg_bytes, used) = fetch_segment_bytes(
-            fetcher,
-            &seg.uri,
-            seg.byte_range,
-            rem,
-            use_proxy,
-            &mut range_cache,
-        )
-        .await?;
-        downloaded_total = downloaded_total.saturating_add(used);
-        ts_segments.push(seg_bytes);
-    }
+    let ts_segments = download_segments_ordered(
+        fetcher,
+        &playlist.segments,
+        raw_budget,
+        &mut downloaded_total,
+        use_proxy,
+        &mut range_cache,
+        "HLS MPEG-TS segments exceeded size budget",
+    )
+    .await?;
 
     let mut separate_audio_segments: Vec<Bytes> = Vec::new();
     if let Some(audio_pl) = separate_audio
         && audio_pl.init_map.is_none()
+        && let Ok(segs) = download_segments_ordered(
+            fetcher,
+            &audio_pl.segments,
+            raw_budget,
+            &mut downloaded_total,
+            use_proxy,
+            &mut range_cache,
+            "HLS MPEG-TS audio segments exceeded size budget",
+        )
+        .await
     {
-        for seg in &audio_pl.segments {
-            let rem = raw_budget.saturating_sub(downloaded_total);
-            if rem == 0 {
-                separate_audio_segments.clear();
-                break;
-            }
-            match fetch_segment_bytes(
-                fetcher,
-                &seg.uri,
-                seg.byte_range,
-                rem,
-                use_proxy,
-                &mut range_cache,
-            )
-            .await
-            {
-                Ok((b, u)) => {
-                    downloaded_total = downloaded_total.saturating_add(u);
-                    separate_audio_segments.push(b);
-                }
-                Err(_) => {
-                    separate_audio_segments.clear();
-                    break;
-                }
-            }
-        }
+        separate_audio_segments = segs;
     }
 
     let mp4_bytes =

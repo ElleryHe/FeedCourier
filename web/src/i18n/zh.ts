@@ -742,6 +742,7 @@ export const zhCN: Messages = {
     previewOn: " · 链接预览 开",
     previewOff: " · 链接预览 关",
     readOriginalHiddenBadge: "隐藏「阅读原文」",
+    pureMediaBadge: "纯媒体模式",
     feedFallback: (id: number) => `订阅源 #${id}`,
     channelFallback: (id: number) => `账号 #${id}`,
     destinationFallback: (id: number) => `目的地 #${id}`,
@@ -803,7 +804,9 @@ export const zhCN: Messages = {
         "允许 Telegram 在快讯卡片消息下方渲染原文网页的预览卡片。",
       showReadOriginalLabel: "显示「阅读原文」按钮",
       showReadOriginalDesc:
-        "关闭后，将在富文本与快讯卡片模式中隐藏底部的「阅读原文」按钮，并在媒体模式中隐藏末尾的原文链接行。",
+        "关闭后，富文本与快讯卡片模式将隐藏底部「阅读原文」按钮；媒体模式将切换为严格纯媒体发出（不附带作者、首句与原文链接，且自动跳过无媒体文章）。",
+      showReadOriginalMediaDesc:
+        "关闭后将以严格纯媒体形式发出：不附带作者名、截取首句与跳转链接；遇到 0 媒体纯文本文章自动静默跳过，失败媒体不降级发送文字链接。",
       filtersHeading: "关键词与正则内容过滤（匹配标题 + 清洗后正文）",
       includeKeywordsLabel: "包含关键词（命中任一即通过）",
       includeKeywordsPlaceholder: "留空则不限制…",

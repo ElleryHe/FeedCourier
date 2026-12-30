@@ -769,6 +769,7 @@ export const en = {
     previewOn: " · Preview ON",
     previewOff: " · Preview OFF",
     readOriginalHiddenBadge: 'No "Read original"',
+    pureMediaBadge: "Pure media",
     feedFallback: (id: number) => `Feed #${id}`,
     channelFallback: (id: number) => `Channel #${id}`,
     destinationFallback: (id: number) => `Destination #${id}`,
@@ -835,7 +836,9 @@ export const en = {
         "Allow Telegram to display a webpage preview card below the Compact Card message.",
       showReadOriginalLabel: 'Show "Read original" button',
       showReadOriginalDesc:
-        'Turn off to hide the bottom "Read original" button in Rich Message and Compact Card modes, and the trailing Link line in Media Mode.',
+        'Turn off to hide the bottom "Read original" button in Rich Message and Compact Card modes. In Media Mode, turning this off switches to strict pure-media delivery (no caption, author, excerpt, or link; text-only articles are silently skipped).',
+      showReadOriginalMediaDesc:
+        "Turn off to send strict pure media with no caption, author, opening sentence, or link. Text-only entries with zero media are silently skipped, and failed media never falls back to text links.",
       filtersHeading: "Keyword & Regex Filters (Title + Cleaned Body)",
       includeKeywordsLabel: "Include Keywords (Match Any)",
       includeKeywordsPlaceholder: "Leave empty to allow all…",

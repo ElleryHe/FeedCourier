@@ -2741,9 +2741,8 @@ impl Database {
         let (entries_total_fingerprints, entries_active_payloads): (i64, i64) = sqlx::query_as(
             r#"
             SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN payload_purged_at IS NULL THEN 1 ELSE 0 END), 0)
-            FROM entries
+                (SELECT COUNT(*) FROM entries),
+                (SELECT COUNT(*) FROM entries WHERE payload_purged_at IS NULL)
             "#,
         )
         .fetch_one(&self.read_pool)
@@ -3419,12 +3418,80 @@ impl Database {
                 .bind(plugin_id)
                 .execute(&mut *tx)
                 .await?;
+        if res.rows_affected() > 0 {
+            sqlx::query("DELETE FROM plugin_account_state WHERE plugin_id = ?1")
+                .bind(plugin_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         if res.rows_affected() > 0 {
             Ok(DeleteJsPluginOutcome::Deleted)
         } else {
             Ok(DeleteJsPluginOutcome::NotFound)
         }
+    }
+
+    // =========================================================================
+    // Encrypted JS Plugin Account State KV (`plugin_account_state`)
+    // =========================================================================
+
+    /// Fetch the encrypted account-level state blob for `(plugin_id, state_scope_key)`.
+    pub async fn get_plugin_account_state(
+        &self,
+        plugin_id: &str,
+        state_scope_key: &str,
+    ) -> AppResult<Option<Vec<u8>>> {
+        let row: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT encrypted_json FROM plugin_account_state WHERE plugin_id = ?1 AND state_scope_key = ?2",
+        )
+        .bind(plugin_id)
+        .bind(state_scope_key)
+        .fetch_optional(&self.read_pool)
+        .await?;
+        Ok(row.map(|(blob,)| blob))
+    }
+
+    /// Upsert the encrypted account-level state blob for `(plugin_id, state_scope_key)`.
+    pub async fn upsert_plugin_account_state(
+        &self,
+        plugin_id: &str,
+        state_scope_key: &str,
+        encrypted_json: &[u8],
+    ) -> AppResult<()> {
+        let now = now_unix();
+        sqlx::query(
+            r#"
+            INSERT INTO plugin_account_state (plugin_id, state_scope_key, encrypted_json, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT (plugin_id, state_scope_key) DO UPDATE SET
+                encrypted_json = excluded.encrypted_json,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(plugin_id)
+        .bind(state_scope_key)
+        .bind(encrypted_json)
+        .bind(now)
+        .execute(&self.write_pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Delete the persisted account-level state blob for `(plugin_id, state_scope_key)`.
+    pub async fn delete_plugin_account_state(
+        &self,
+        plugin_id: &str,
+        state_scope_key: &str,
+    ) -> AppResult<bool> {
+        let res = sqlx::query(
+            "DELETE FROM plugin_account_state WHERE plugin_id = ?1 AND state_scope_key = ?2",
+        )
+        .bind(plugin_id)
+        .bind(state_scope_key)
+        .execute(&self.write_pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Fetch due persistent `plugin_events` ready for `on_delivered` dispatch.

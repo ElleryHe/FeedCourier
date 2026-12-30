@@ -516,8 +516,8 @@ pub async fn create_channel(
         ));
     }
     validate_pacing_and_quotas(
-        Some(req.min_interval_secs),
-        Some(req.jitter_max_secs),
+        req.min_interval_secs,
+        req.jitter_max_secs,
         req.hourly_quota,
         req.daily_quota,
     )?;
@@ -629,12 +629,58 @@ pub async fn create_channel(
                 .validate_config(state.http(), "account", &plugin_cfg.config, req.use_proxy)
                 .await?;
             plugin_cfg.config = normalized;
+            // Apply plugin-recommended rate limits (`capabilities.default_rate_limit`) when the
+            // caller did not explicitly specify custom pacing or quotas.
+            if let Some(rl) = js_plugin
+                .manifest
+                .capabilities
+                .get("default_rate_limit")
+                .and_then(serde_json::Value::as_object)
+            {
+                if req.min_interval_secs.is_none()
+                    && let Some(v) = rl
+                        .get("min_interval_secs")
+                        .and_then(serde_json::Value::as_i64)
+                    && v >= 0
+                {
+                    req.min_interval_secs = Some(v);
+                }
+                if req.jitter_max_secs.is_none()
+                    && let Some(v) = rl
+                        .get("jitter_max_secs")
+                        .and_then(serde_json::Value::as_i64)
+                    && v >= 0
+                {
+                    req.jitter_max_secs = Some(v);
+                }
+                if req.hourly_quota.is_none()
+                    && let Some(v) = rl.get("hourly_quota").and_then(serde_json::Value::as_i64)
+                    && v > 0
+                {
+                    req.hourly_quota = Some(v);
+                }
+                if req.daily_quota.is_none()
+                    && let Some(v) = rl.get("daily_quota").and_then(serde_json::Value::as_i64)
+                    && v > 0
+                {
+                    req.daily_quota = Some(v);
+                }
+            }
             (
                 js_plugin.manifest.name.clone(),
                 serde_json::to_string(&js_plugin.manifest.capabilities)?,
             )
         }
     };
+
+    let min_interval_secs = req.min_interval_secs.unwrap_or(15);
+    let jitter_max_secs = req.jitter_max_secs.unwrap_or(10);
+    validate_pacing_and_quotas(
+        Some(min_interval_secs),
+        Some(jitter_max_secs),
+        req.hourly_quota,
+        req.daily_quota,
+    )?;
 
     let name = explicit_name.unwrap_or(derived_name);
     let credential_group_key = req.config.credential_group_key();
@@ -648,8 +694,8 @@ pub async fn create_channel(
             encrypted_config,
             credential_group_key,
             capabilities_json,
-            min_interval_secs: req.min_interval_secs,
-            jitter_max_secs: req.jitter_max_secs,
+            min_interval_secs,
+            jitter_max_secs,
             hourly_quota: req.hourly_quota,
             daily_quota: req.daily_quota,
             use_proxy: req.use_proxy,
@@ -923,8 +969,13 @@ pub async fn test_channel(
                 })?;
             let runtime = ensure_channel_plugin_usable(&js_plugin, &plugin_cfg.plugin_id, "")?;
             let effective_locale = req.locale.unwrap_or_else(|| state.runtime().locale());
+            let state_scope = crate::plugins::js_runtime::FcAccountStateScope {
+                db: state.db().clone(),
+                master_key: state.master_key().clone(),
+                scope_key: channel.credential_group_key.clone(),
+            };
             let message = runtime
-                .test_config(
+                .test_config_with_state(
                     state.http(),
                     "account",
                     Some(&plugin_cfg.config),
@@ -932,6 +983,7 @@ pub async fn test_channel(
                     None,
                     channel.use_proxy,
                     effective_locale.as_str(),
+                    Some(&state_scope),
                 )
                 .await?;
             Ok(Json(TestChannelResponse {

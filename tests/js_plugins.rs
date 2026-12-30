@@ -2814,9 +2814,18 @@ async fn round4_circuit_breaker_ignores_short_fetch_timeout_and_slot_starvation_
             },
             destination_schema: { type: "object", properties: {} }
         };
-        export function deliver(ctx) {
-            fc.fetch({ method: "GET", url: ctx.account.base_url + "/hog", timeoutMs: 5000 });
-            return { outcome: "delivered" };
+        export function deliver() {
+            // Pure-CPU spin (stays under per-loop iteration cap) to actually hold a Boa CPU
+            // semaphore slot — unlike `fc.fetch()`, which releases the CPU permit during I/O.
+            const until = Date.now() + 450;
+            let acc = 0;
+            for (let outer = 0; outer < 10000; outer++) {
+                if (Date.now() >= until) break;
+                for (let inner = 0; inner < 4000; inner++) {
+                    acc = (acc + inner) & 0xffff;
+                }
+            }
+            return { outcome: "delivered", diagnostic: String(acc) };
         }
     "#;
     let healthy_js = r#"

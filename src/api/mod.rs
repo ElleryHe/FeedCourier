@@ -15,6 +15,8 @@ use axum::routing::{delete, get, patch, post};
 use http as _;
 use http_body_util as _;
 use tower as _;
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::trace::TraceLayer;
 
 use crate::config::AppConfig;
@@ -284,10 +286,19 @@ pub fn build_api_only_router(state: AppState) -> Router {
     public_routes.merge(protected_routes).with_state(state)
 }
 
+fn http_compression_layer() -> CompressionLayer<impl Predicate> {
+    let predicate = DefaultPredicate::new()
+        .and(NotForContentType::const_new("application/octet-stream"))
+        .and(NotForContentType::const_new("application/vnd.sqlite3"));
+    CompressionLayer::new().compress_when(predicate)
+}
+
 /// Build the full Axum router combining `/api/v1/*` endpoints, `fc_session` authentication,
 /// JSON `404` responses for unknown `/api/*` paths, and `rust-embed` static SPA WebUI serving.
 pub fn build_api_router(state: AppState) -> Router {
-    build_api_only_router(state).fallback(spa::serve_spa)
+    build_api_only_router(state)
+        .fallback(spa::serve_spa)
+        .layer(http_compression_layer())
 }
 
 /// Bootstrap optional environment variable presets (`ADMIN_PASSWORD`, `SSRF_ALLOWLIST`,
@@ -352,5 +363,6 @@ pub fn build_full_router(app_state: AppState, mcp_state: McpState) -> Router {
     build_api_only_router(app_state)
         .merge(build_mcp_router_with_state(mcp_state))
         .fallback(spa::serve_spa)
+        .layer(http_compression_layer())
         .layer(TraceLayer::new_for_http())
 }

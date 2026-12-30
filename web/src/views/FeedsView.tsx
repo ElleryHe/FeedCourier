@@ -2063,7 +2063,11 @@ function FeedPreviewModal({
                         <label
                           htmlFor="debug-push-show-read-original"
                           className="cursor-pointer text-xs font-medium"
-                          title={m.routes.editor.showReadOriginalDesc}
+                          title={
+                            pushMode === "media_mode"
+                              ? m.routes.editor.showReadOriginalMediaDesc
+                              : m.routes.editor.showReadOriginalDesc
+                          }
                         >
                           {m.routes.editor.showReadOriginalLabel}
                         </label>

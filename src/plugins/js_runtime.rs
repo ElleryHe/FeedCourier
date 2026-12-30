@@ -23,9 +23,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, mpsc};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -45,13 +46,19 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::OwnedSemaphorePermit;
+use unicode_segmentation::UnicodeSegmentation;
 use url::Url;
 
+use crate::channels::image_transcode::{
+    PLUGIN_UPLOAD_DEFAULT_MAX_BYTES, PLUGIN_UPLOAD_DEFAULT_MAX_DIM, prepare_plugin_image_for_upload,
+};
+use crate::channels::telegram::MediaStreamFetcher;
 use crate::channels::{
     ChannelConfig, ChannelKind, ChannelSender, DeliveryCheckpoint, DeliveryContext,
     DeliveryOutcome, DestinationConfig, mask_secret,
 };
-use crate::crypto::{md5_hex, sha256_hex};
+use crate::crypto::{MasterKey, md5_hex, sha256_hex};
 use crate::db::Database;
 use crate::db::models::now_unix;
 use crate::error::{AppError, AppResult};
@@ -59,6 +66,7 @@ use crate::ingest::html::{html_to_plain_text, sanitize_and_extract_html};
 use crate::net::ssrf::check_hard_blocked_plugin_url;
 use crate::net::{PluginHttpRequest, ProtectedHttpClient};
 use crate::schedule::format_local_timestamp_compact;
+use crate::scheduler::ProtectedMediaFetcher;
 
 use super::{
     HookKind, PLUGIN_API_VERSION, Plugin, PluginKind, PluginManifest, PluginPermission,
@@ -78,12 +86,26 @@ pub const JS_RECURSION_LIMIT: usize = 128;
 pub const JS_STACK_SIZE_LIMIT: usize = 64 * 1024;
 /// Maximum HTTP response payload bytes returned by `fc.fetch` (`1 MiB`).
 pub const JS_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Maximum decoded binary request body size accepted by `fc.fetch({ bodyBase64 })` (`2 MiB`).
+pub const JS_MAX_FETCH_BINARY_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum raw source image bytes downloaded by `fc.fetchImageForUpload` before transcoding (`15 MiB`).
+pub const JS_MAX_IMAGE_DOWNLOAD_BYTES: usize = 15 * 1024 * 1024;
 /// Maximum JSON byte size for a channel plugin delivery checkpoint (`16 KiB`).
 pub const JS_MAX_CHECKPOINT_BYTES: usize = 16 * 1024;
-/// Maximum `fc.fetch` calls allowed per `deliver` / `validate` / `test` / `onDelivered` invocation.
+/// Maximum JSON byte size for encrypted per-account persistent state (`32 KiB`).
+pub const JS_MAX_ACCOUNT_STATE_BYTES: usize = 32 * 1024;
+/// Maximum `fc.fetch` calls allowed per `validate` / `onDelivered` invocation.
 pub const JS_MAX_FETCH_CALLS_DEFAULT: usize = 4;
+/// Maximum `fc.fetch` calls allowed per `test` invocation (e.g. session refresh + profile check).
+pub const JS_MAX_FETCH_CALLS_TEST: usize = 6;
 /// Maximum `fc.fetch` calls allowed per `onRender` invocation.
 pub const JS_MAX_FETCH_CALLS_ON_RENDER: usize = 10;
+/// Maximum `fc.fetch` + `fc.fetchImageForUpload` calls allowed per `deliver` invocation
+/// (accommodates session refresh, mention handle resolution, up to 4 image downloads + blob uploads,
+/// post creation, and an expired-token recovery retry).
+pub const JS_MAX_FETCH_CALLS_DELIVER: usize = 16;
+/// Idle lifetime of a pooled warm Boa worker thread before self-exiting (`30s`).
+const JS_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default `fc.fetch` timeout (`10s`) and hard per-request ceiling (`15s`).
 pub const JS_FETCH_DEFAULT_TIMEOUT_MS: u64 = 10_000;
 pub const JS_FETCH_MAX_TIMEOUT_MS: u64 = 15_000;
@@ -633,6 +655,25 @@ pub struct FcFetchPolicy {
     pub admin_uri_origins: Vec<AllowedOrigin>,
     pub use_proxy: bool,
     pub max_calls: usize,
+    /// Optional SSRF-safe streaming media fetcher backing `fc.fetchImageForUpload`.
+    pub media_fetcher: Option<Arc<dyn MediaStreamFetcher>>,
+    /// Exact entry/feed media URLs permitted for `fc.fetchImageForUpload` (never widens `allowed_hosts`).
+    pub allowed_media_urls: HashSet<String>,
+}
+
+/// Encrypted SQLite persistence target for `fc.accountState.{get,set,delete}` scoped by
+/// `(plugin_id, credential_group_key)`.
+#[derive(Clone)]
+pub struct FcAccountStateScope {
+    pub db: Database,
+    pub master_key: MasterKey,
+    pub scope_key: String,
+}
+
+#[derive(Debug, Clone)]
+enum AccountStateMutation {
+    Set(Value),
+    Delete,
 }
 
 struct FcHostState {
@@ -640,19 +681,57 @@ struct FcHostState {
     fetch_calls: Cell<usize>,
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
+    cpu_permit: RefCell<Option<OwnedSemaphorePermit>>,
+    account_state: RefCell<Option<Value>>,
+    account_state_available: bool,
+    account_state_dirty: Cell<bool>,
     last_ssrf_error: RefCell<Option<String>>,
     last_proxy_error: RefCell<Option<String>>,
 }
 
 impl FcHostState {
-    fn new(fetch: Option<FcFetchPolicy>, deadline: Instant, cancelled: Arc<AtomicBool>) -> Self {
+    fn new(
+        fetch: Option<FcFetchPolicy>,
+        deadline: Instant,
+        cancelled: Arc<AtomicBool>,
+        cpu_permit: Option<OwnedSemaphorePermit>,
+        account_state: Option<Value>,
+        account_state_available: bool,
+    ) -> Self {
         Self {
             fetch,
             fetch_calls: Cell::new(0),
             deadline,
             cancelled,
+            cpu_permit: RefCell::new(cpu_permit),
+            account_state: RefCell::new(account_state),
+            account_state_available,
+            account_state_dirty: Cell::new(false),
             last_ssrf_error: RefCell::new(None),
             last_proxy_error: RefCell::new(None),
+        }
+    }
+
+    /// Scrubbed inert host state stored while a warm Boa worker sits idle in the pool so no
+    /// credentials, permits, or account tokens ever linger between invocations.
+    fn idle() -> Self {
+        Self::new(
+            None,
+            Instant::now(),
+            Arc::new(AtomicBool::new(true)),
+            None,
+            None,
+            false,
+        )
+    }
+
+    fn take_account_state_mutation(&self) -> Option<AccountStateMutation> {
+        if !self.account_state_available || !self.account_state_dirty.get() {
+            return None;
+        }
+        match self.account_state.borrow().clone() {
+            Some(v) if !v.is_null() => Some(AccountStateMutation::Set(v)),
+            _ => Some(AccountStateMutation::Delete),
         }
     }
 }
@@ -795,18 +874,45 @@ fn fc_fetch(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
         }
     }
 
-    let body = match req_obj.get("body") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            if s.len() > JS_MAX_RESPONSE_BYTES {
-                return Err(js_type_err("fc.fetch request body exceeds 1 MiB limit"));
-            }
-            Some(s.as_bytes().to_vec())
-        }
-        Some(_) => {
+    let has_text_body = req_obj.get("body").is_some_and(|v| !v.is_null());
+    let has_b64_body = req_obj.get("bodyBase64").is_some_and(|v| !v.is_null());
+    if has_text_body && has_b64_body {
+        return Err(js_type_err(
+            "fc.fetch accepts either 'body' or 'bodyBase64', not both",
+        ));
+    }
+
+    let body = if has_b64_body {
+        let Some(b64_str) = req_obj.get("bodyBase64").and_then(Value::as_str) else {
+            return Err(js_type_err("fc.fetch 'bodyBase64' must be a base64 string"));
+        };
+        let trimmed = b64_str.trim();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+            .map_err(|err| js_type_err(format!("invalid fc.fetch 'bodyBase64': {err}")))?;
+        if decoded.len() > JS_MAX_FETCH_BINARY_BODY_BYTES {
             return Err(js_type_err(
-                "fc.fetch 'body' must be a string (use JSON.stringify for JSON payloads)",
+                "fc.fetch 'bodyBase64' decoded payload exceeds 2 MiB limit",
             ));
+        }
+        Some(decoded)
+    } else {
+        match req_obj.get("body") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                if s.len() > JS_MAX_RESPONSE_BYTES {
+                    return Err(js_type_err("fc.fetch request body exceeds 1 MiB limit"));
+                }
+                Some(s.as_bytes().to_vec())
+            }
+            Some(_) => {
+                return Err(js_type_err(
+                    "fc.fetch 'body' must be a string (use JSON.stringify for JSON payloads or 'bodyBase64' for binary)",
+                ));
+            }
         }
     };
 
@@ -885,22 +991,71 @@ fn fc_fetch(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
         use_proxy: policy.use_proxy,
     };
 
-    let res = policy.rt_handle.block_on(async {
-        match tokio::time::timeout(effective_timeout, policy.http.send_plugin_http(http_req)).await
-        {
-            Ok(inner) => inner,
-            Err(_) => {
-                if state_cancelled.load(Ordering::Acquire) || Instant::now() >= state_deadline {
-                    state_cancelled.store(true, Ordering::Release);
-                    Err(AppError::JsSandboxTimeout(JS_CANCELLED_ERR_MSG.to_string()))
-                } else {
-                    Err(AppError::Upstream(format!(
-                        "HTTP request timed out after {timeout_ms}ms"
-                    )))
+    // Release the Boa CPU semaphore permit while blocked on network I/O so other plugins can run
+    // concurrently on CPU, then re-acquire it bounded by the hook deadline before resuming JS.
+    let had_permit = {
+        let state = ctx
+            .get_data::<FcHostState>()
+            .ok_or_else(|| js_err("fc host state is missing"))?;
+        state.cpu_permit.borrow_mut().take().is_some()
+    };
+
+    let (res, reacquired_permit) = policy.rt_handle.block_on(async {
+        let io_res =
+            match tokio::time::timeout(effective_timeout, policy.http.send_plugin_http(http_req))
+                .await
+            {
+                Ok(inner) => inner,
+                Err(_) => {
+                    if state_cancelled.load(Ordering::Acquire) || Instant::now() >= state_deadline {
+                        state_cancelled.store(true, Ordering::Release);
+                        Err(AppError::JsSandboxTimeout(JS_CANCELLED_ERR_MSG.to_string()))
+                    } else {
+                        Err(AppError::Upstream(format!(
+                            "HTTP request timed out after {timeout_ms}ms"
+                        )))
+                    }
+                }
+            };
+
+        let permit_res = if had_permit {
+            let wait_budget = state_deadline.saturating_duration_since(Instant::now());
+            if wait_budget.is_zero() || state_cancelled.load(Ordering::Acquire) {
+                state_cancelled.store(true, Ordering::Release);
+                Err(AppError::JsSandboxTimeout(JS_CANCELLED_ERR_MSG.to_string()))
+            } else {
+                match tokio::time::timeout(
+                    wait_budget,
+                    Arc::clone(&JS_EXECUTION_SEMAPHORE).acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(p)) => Ok(Some(p)),
+                    Ok(Err(_)) => Err(AppError::Internal(anyhow::anyhow!(
+                        "JS execution semaphore closed"
+                    ))),
+                    Err(_) => {
+                        state_cancelled.store(true, Ordering::Release);
+                        Err(AppError::JsSandboxTimeout(JS_CANCELLED_ERR_MSG.to_string()))
+                    }
                 }
             }
-        }
+        } else {
+            Ok(None)
+        };
+
+        (io_res, permit_res)
     });
+
+    match reacquired_permit {
+        Ok(Some(p)) => {
+            if let Some(state) = ctx.get_data::<FcHostState>() {
+                *state.cpu_permit.borrow_mut() = Some(p);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => return Err(js_err(err.to_string())),
+    }
 
     // Re-check cancellation flag right after returning from HTTP so a cancelled invocation throws
     // immediately instead of letting JS issue subsequent requests.
@@ -936,6 +1091,318 @@ fn fc_fetch(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
         }
         Err(err) => Err(js_err(err.to_string())),
     }
+}
+
+fn fc_fetch_image_for_upload(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let _ = check_host_deadline(ctx)?;
+    let url_str = require_string_arg(args, 0, "url", ctx)?.trim().to_string();
+    if url_str.is_empty() {
+        return Err(js_type_err(
+            "fc.fetchImageForUpload requires a non-empty image URL",
+        ));
+    }
+
+    let mut max_bytes = PLUGIN_UPLOAD_DEFAULT_MAX_BYTES;
+    let mut max_dimension = PLUGIN_UPLOAD_DEFAULT_MAX_DIM;
+    let mut timeout_ms = JS_FETCH_DEFAULT_TIMEOUT_MS;
+    if let Some(opts_val) = args.get(1)
+        && !opts_val.is_undefined()
+        && !opts_val.is_null()
+    {
+        let opts_json = opts_val
+            .to_json(ctx)?
+            .ok_or_else(|| js_type_err("fc.fetchImageForUpload options must be an object"))?;
+        let opts_obj = opts_json
+            .as_object()
+            .ok_or_else(|| js_type_err("fc.fetchImageForUpload options must be an object"))?;
+        if let Some(mb) = opts_obj.get("maxBytes").and_then(Value::as_u64) {
+            max_bytes = usize::try_from(mb).unwrap_or(PLUGIN_UPLOAD_DEFAULT_MAX_BYTES);
+        }
+        if let Some(md) = opts_obj.get("maxDimension").and_then(Value::as_u64) {
+            max_dimension = u32::try_from(md).unwrap_or(PLUGIN_UPLOAD_DEFAULT_MAX_DIM);
+        }
+        if let Some(tm) = opts_obj.get("timeoutMs").and_then(Value::as_u64) {
+            timeout_ms = tm.clamp(500, JS_FETCH_MAX_TIMEOUT_MS);
+        }
+    }
+
+    let (policy, state_deadline, state_cancelled, had_permit) = {
+        let state = ctx
+            .get_data::<FcHostState>()
+            .ok_or_else(|| js_err("fc host state is missing"))?;
+        let Some(ref policy) = state.fetch else {
+            return Err(js_err(
+                "fc.fetchImageForUpload() is only available inside channel deliver() hooks",
+            ));
+        };
+
+        let next_count = state.fetch_calls.get().saturating_add(1);
+        if next_count > policy.max_calls {
+            return Err(js_err(format!(
+                "fc.fetch call budget exceeded (max {} calls per hook)",
+                policy.max_calls
+            )));
+        }
+        state.fetch_calls.set(next_count);
+
+        let parsed = Url::parse(&url_str)
+            .map_err(|err| js_type_err(format!("invalid image URL '{url_str}': {err}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(js_type_err(
+                "fc.fetchImageForUpload only supports http:// and https:// URLs",
+            ));
+        }
+        if let Err(err) = check_hard_blocked_plugin_url(&parsed) {
+            let msg = err.to_string();
+            *state.last_ssrf_error.borrow_mut() = Some(msg.clone());
+            return Err(js_err(format!("{SSRF_ERR_PREFIX}{msg}")));
+        }
+        if !policy.allowed_media_urls.contains(&url_str) {
+            let msg = format!(
+                "Image URL '{url_str}' is not declared in the current entry's media, HTML body, or feed favicon"
+            );
+            *state.last_ssrf_error.borrow_mut() = Some(msg.clone());
+            return Err(js_err(format!("{SSRF_ERR_PREFIX}{msg}")));
+        }
+
+        let had_permit = state.cpu_permit.borrow_mut().take().is_some();
+        (
+            policy.clone(),
+            state.deadline,
+            Arc::clone(&state.cancelled),
+            had_permit,
+        )
+    };
+
+    let remaining = check_host_deadline(ctx)?;
+    let effective_timeout = Duration::from_millis(timeout_ms).min(remaining);
+    if effective_timeout.is_zero() {
+        state_cancelled.store(true, Ordering::Release);
+        return Err(js_err(JS_CANCELLED_ERR_MSG));
+    }
+
+    let fetcher: Arc<dyn MediaStreamFetcher> = policy
+        .media_fetcher
+        .clone()
+        .unwrap_or_else(|| Arc::new(ProtectedMediaFetcher::new(policy.http.clone())));
+
+    let (res, reacquired_permit) = policy.rt_handle.block_on(async {
+        let io_res = match tokio::time::timeout(effective_timeout, async {
+            let fetched = fetcher
+                .fetch_media(&url_str, JS_MAX_IMAGE_DOWNLOAD_BYTES, policy.use_proxy)
+                .await?;
+            let mime = fetched
+                .content_type
+                .unwrap_or_else(|| "application/octet-stream".to_owned());
+            prepare_plugin_image_for_upload(fetched.bytes, mime, max_bytes, max_dimension)
+                .await
+                .map_err(AppError::Validation)
+        })
+        .await
+        {
+            Ok(inner) => inner,
+            Err(_) => {
+                if state_cancelled.load(Ordering::Acquire) || Instant::now() >= state_deadline {
+                    state_cancelled.store(true, Ordering::Release);
+                    Err(AppError::JsSandboxTimeout(JS_CANCELLED_ERR_MSG.to_string()))
+                } else {
+                    Err(AppError::Upstream(format!(
+                        "Image fetch/transcode timed out after {timeout_ms}ms"
+                    )))
+                }
+            }
+        };
+
+        let permit_res = if had_permit {
+            let wait_budget = state_deadline.saturating_duration_since(Instant::now());
+            if wait_budget.is_zero() || state_cancelled.load(Ordering::Acquire) {
+                state_cancelled.store(true, Ordering::Release);
+                Err(AppError::JsSandboxTimeout(JS_CANCELLED_ERR_MSG.to_string()))
+            } else {
+                match tokio::time::timeout(
+                    wait_budget,
+                    Arc::clone(&JS_EXECUTION_SEMAPHORE).acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(p)) => Ok(Some(p)),
+                    Ok(Err(_)) => Err(AppError::Internal(anyhow::anyhow!(
+                        "JS execution semaphore closed"
+                    ))),
+                    Err(_) => {
+                        state_cancelled.store(true, Ordering::Release);
+                        Err(AppError::JsSandboxTimeout(JS_CANCELLED_ERR_MSG.to_string()))
+                    }
+                }
+            }
+        } else {
+            Ok(None)
+        };
+
+        (io_res, permit_res)
+    });
+
+    match reacquired_permit {
+        Ok(Some(p)) => {
+            if let Some(state) = ctx.get_data::<FcHostState>() {
+                *state.cpu_permit.borrow_mut() = Some(p);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => return Err(js_err(err.to_string())),
+    }
+
+    let _ = check_host_deadline(ctx)?;
+
+    match res {
+        Ok(prepared) => {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&prepared.bytes);
+            let out = json!({
+                "base64": b64,
+                "mimeType": prepared.mime_type,
+                "width": prepared.width,
+                "height": prepared.height,
+                "byteLength": prepared.bytes.len(),
+            });
+            JsValue::from_json(&out, ctx)
+        }
+        Err(AppError::SsrfBlocked(msg)) => {
+            if let Some(state) = ctx.get_data::<FcHostState>() {
+                *state.last_ssrf_error.borrow_mut() = Some(msg.clone());
+            }
+            Err(js_err(format!("{SSRF_ERR_PREFIX}{msg}")))
+        }
+        Err(AppError::Validation(msg)) if msg.contains("OUTBOUND_PROXY") => {
+            if let Some(state) = ctx.get_data::<FcHostState>() {
+                *state.last_proxy_error.borrow_mut() = Some(msg.clone());
+            }
+            Err(js_err(format!("{PROXY_ERR_PREFIX}{msg}")))
+        }
+        Err(err) => Err(js_err(err.to_string())),
+    }
+}
+
+fn fc_grapheme_length(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let _ = check_host_deadline(ctx)?;
+    let input = require_string_arg(args, 0, "input", ctx)?;
+    Ok(JsValue::from(input.graphemes(true).count() as f64))
+}
+
+fn fc_truncate_graphemes(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let _ = check_host_deadline(ctx)?;
+    let input = require_string_arg(args, 0, "input", ctx)?;
+    let max_f = args.get_or_undefined(1).to_number(ctx)?;
+    if !max_f.is_finite() || max_f < 0.0 {
+        return Err(js_type_err(
+            "fc.truncateGraphemes 'maxGraphemes' must be a non-negative finite number",
+        ));
+    }
+    let max_graphemes = (max_f.floor() as u64).min(usize::MAX as u64) as usize;
+    let ellipsis = optional_string_arg(args, 2, ctx)?.unwrap_or_default();
+
+    let total = input.graphemes(true).count();
+    if total <= max_graphemes {
+        return Ok(JsValue::from(js_string!(input)));
+    }
+    if max_graphemes == 0 {
+        return Ok(JsValue::from(js_string!("")));
+    }
+    let ellipsis_len = ellipsis.graphemes(true).count();
+    let out = if !ellipsis.is_empty() && ellipsis_len < max_graphemes {
+        let keep = max_graphemes - ellipsis_len;
+        let mut s: String = input.graphemes(true).take(keep).collect();
+        s.push_str(&ellipsis);
+        s
+    } else {
+        input.graphemes(true).take(max_graphemes).collect()
+    };
+    Ok(JsValue::from(js_string!(out)))
+}
+
+fn fc_account_state_get(
+    _this: &JsValue,
+    _args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let _ = check_host_deadline(ctx)?;
+    let val = {
+        let state = ctx
+            .get_data::<FcHostState>()
+            .ok_or_else(|| js_err("fc host state is missing"))?;
+        if !state.account_state_available {
+            return Ok(JsValue::null());
+        }
+        state.account_state.borrow().clone()
+    };
+    match val {
+        Some(v) if !v.is_null() => JsValue::from_json(&v, ctx),
+        _ => Ok(JsValue::null()),
+    }
+}
+
+fn fc_account_state_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let _ = check_host_deadline(ctx)?;
+    let arg = args.get_or_undefined(0);
+    let next_val = if arg.is_null() || arg.is_undefined() {
+        None
+    } else {
+        let json_val = arg.to_json(ctx)?.ok_or_else(|| {
+            js_type_err("fc.accountState.set(val) requires a JSON object or null")
+        })?;
+        if !json_val.is_object() {
+            return Err(js_type_err(
+                "fc.accountState.set(val) argument must be a plain JSON object or null",
+            ));
+        }
+        let encoded = serde_json::to_string(&json_val)
+            .map_err(|err| js_type_err(format!("failed to serialize account state: {err}")))?;
+        if encoded.len() > JS_MAX_ACCOUNT_STATE_BYTES {
+            return Err(js_type_err(format!(
+                "fc.accountState payload ({} bytes) exceeds 32 KiB limit",
+                encoded.len()
+            )));
+        }
+        Some(json_val)
+    };
+
+    let state = ctx
+        .get_data::<FcHostState>()
+        .ok_or_else(|| js_err("fc host state is missing"))?;
+    if !state.account_state_available {
+        return Err(js_err(
+            "fc.accountState is only available during channel deliver() and test() hooks",
+        ));
+    }
+    *state.account_state.borrow_mut() = next_val;
+    state.account_state_dirty.set(true);
+    Ok(JsValue::undefined())
+}
+
+fn fc_account_state_delete(
+    _this: &JsValue,
+    _args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let _ = check_host_deadline(ctx)?;
+    let state = ctx
+        .get_data::<FcHostState>()
+        .ok_or_else(|| js_err("fc host state is missing"))?;
+    if !state.account_state_available {
+        return Err(js_err(
+            "fc.accountState is only available during channel deliver() and test() hooks",
+        ));
+    }
+    *state.account_state.borrow_mut() = None;
+    state.account_state_dirty.set(true);
+    Ok(JsValue::undefined())
 }
 
 fn fc_sha256(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -1076,30 +1543,48 @@ fn fc_uuid(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<Js
     Ok(JsValue::from(js_string!(uuid)))
 }
 
-fn build_sandbox_context(
-    fetch: Option<FcFetchPolicy>,
-    deadline: Instant,
-    cancelled: Arc<AtomicBool>,
-) -> AppResult<Context> {
+fn build_sandbox_context(host_state: FcHostState) -> AppResult<Context> {
     let mut ctx = Context::builder()
         .module_loader(Rc::new(IdleModuleLoader))
         .build()
         .map_err(|err| AppError::Internal(anyhow::anyhow!("failed to init JS sandbox: {err}")))?;
 
-    {
-        let limits = ctx.runtime_limits_mut();
-        limits.set_loop_iteration_limit(JS_LOOP_ITERATION_LIMIT);
-        limits.set_recursion_limit(JS_RECURSION_LIMIT);
-        limits.set_stack_size_limit(JS_STACK_SIZE_LIMIT);
-    }
+    apply_sandbox_limits(&mut ctx);
+    ctx.insert_data(host_state);
 
-    ctx.insert_data(FcHostState::new(fetch, deadline, cancelled));
+    let account_state_obj = ObjectInitializer::new(&mut ctx)
+        .function(
+            NativeFunction::from_fn_ptr(fc_account_state_get),
+            js_string!("get"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(fc_account_state_set),
+            js_string!("set"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(fc_account_state_delete),
+            js_string!("delete"),
+            0,
+        )
+        .build();
 
     let fc_obj = ObjectInitializer::new(&mut ctx)
         .function(
             NativeFunction::from_fn_ptr(fc_fetch),
             js_string!("fetch"),
             1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(fc_fetch_image_for_upload),
+            js_string!("fetchImageForUpload"),
+            2,
+        )
+        .property(
+            js_string!("accountState"),
+            account_state_obj,
+            Attribute::READONLY,
         )
         .function(
             NativeFunction::from_fn_ptr(fc_sha256),
@@ -1138,6 +1623,16 @@ fn build_sandbox_context(
             2,
         )
         .function(
+            NativeFunction::from_fn_ptr(fc_grapheme_length),
+            js_string!("graphemeLength"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(fc_truncate_graphemes),
+            js_string!("truncateGraphemes"),
+            3,
+        )
+        .function(
             NativeFunction::from_fn_ptr(fc_html_to_text),
             js_string!("htmlToText"),
             1,
@@ -1155,7 +1650,20 @@ fn build_sandbox_context(
             AppError::Internal(anyhow::anyhow!("failed to register global fc: {err}"))
         })?;
 
+    // Freeze `globalThis.fc` and `globalThis.fc.accountState` so pooled contexts cannot be tampered
+    // with by plugin code across invocations.
+    let _ = ctx.eval(Source::from_bytes(
+        b"Object.freeze(globalThis.fc); Object.freeze(globalThis.fc.accountState);",
+    ));
+
     Ok(ctx)
+}
+
+fn apply_sandbox_limits(ctx: &mut Context) {
+    let limits = ctx.runtime_limits_mut();
+    limits.set_loop_iteration_limit(JS_LOOP_ITERATION_LIMIT);
+    limits.set_recursion_limit(JS_RECURSION_LIMIT);
+    limits.set_stack_size_limit(JS_STACK_SIZE_LIMIT);
 }
 
 fn format_js_error(err: &JsError, ctx: &mut Context) -> String {
@@ -1333,7 +1841,9 @@ fn compile_js_plugin_sync_with_deadline(
     }
 
     let script_sha256 = sha256_hex(script_js.as_bytes());
-    let mut ctx = build_sandbox_context(None, deadline, cancelled)?;
+    let mut ctx = build_sandbox_context(FcHostState::new(
+        None, deadline, cancelled, None, None, false,
+    ))?;
     let module = evaluate_plugin_module(script_js, &mut ctx)?;
 
     let meta_val = module
@@ -1551,8 +2061,166 @@ pub async fn compile_js_plugin(script_js: String) -> AppResult<CompiledJsPlugin>
 }
 
 // =============================================================================
-// Runtime Execution Handle (`JsPluginRuntime`)
+// Runtime Execution Handle (`JsPluginRuntime`) & Warm Worker Pool
 // =============================================================================
+
+struct WorkerJob {
+    export_name: &'static str,
+    arg: Value,
+    fetch_policy: Option<FcFetchPolicy>,
+    initial_account_state: Option<Value>,
+    account_state_available: bool,
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+    permit: OwnedSemaphorePermit,
+    reply_tx: tokio::sync::oneshot::Sender<(
+        AppResult<Option<Value>>,
+        Option<AccountStateMutation>,
+        bool,
+    )>,
+}
+
+#[derive(Clone, Default)]
+struct JsWorkerPool {
+    idle: Arc<StdMutex<Vec<mpsc::SyncSender<WorkerJob>>>>,
+}
+
+impl fmt::Debug for JsWorkerPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.idle.lock().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("JsWorkerPool")
+            .field("idle_workers", &count)
+            .finish()
+    }
+}
+
+impl JsWorkerPool {
+    fn spawn_worker(plugin_id: String, script: Arc<str>) -> AppResult<mpsc::SyncSender<WorkerJob>> {
+        let (tx, rx) = mpsc::sync_channel::<WorkerJob>(1);
+        let thread_name = format!("fc-js-{}", plugin_id.chars().take(12).collect::<String>());
+        std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let mut warm: Option<(Context, Module)> = None;
+                while let Ok(job) = rx.recv_timeout(JS_WORKER_IDLE_TIMEOUT) {
+                    let host_state = FcHostState::new(
+                        job.fetch_policy,
+                        job.deadline,
+                        Arc::clone(&job.cancelled),
+                        Some(job.permit),
+                        job.initial_account_state,
+                        job.account_state_available,
+                    );
+
+                    // Initialize & evaluate module ONCE per warm worker thread, reusing the
+                    // compiled Boa Context + Module across invocations.
+                    let (ctx, module) = match warm.as_mut() {
+                        Some((ctx, module)) => {
+                            apply_sandbox_limits(ctx);
+                            ctx.insert_data(host_state);
+                            (ctx, module)
+                        }
+                        None => {
+                            let init_res = (|| -> AppResult<(Context, Module)> {
+                                let mut ctx = build_sandbox_context(host_state)?;
+                                let module = evaluate_plugin_module(&script, &mut ctx)?;
+                                Ok((ctx, module))
+                            })();
+                            match init_res {
+                                Ok(pair) => {
+                                    warm = Some(pair);
+                                    let (ctx, module) = warm.as_mut().expect("just inserted");
+                                    (ctx, module)
+                                }
+                                Err(err) => {
+                                    let _ = job.reply_tx.send((Err(err), None, false));
+                                    break;
+                                }
+                            }
+                        }
+                    };
+
+                    let call_res = (|| -> AppResult<Option<Value>> {
+                        let func_val = module
+                            .get_value(js_string!(job.export_name), ctx)
+                            .map_err(|err| map_hook_js_error(&plugin_id, job.export_name, err, ctx))?;
+                        if func_val.is_undefined() || func_val.is_null() {
+                            return Ok(None);
+                        }
+                        let Some(func_obj) = func_val.as_callable() else {
+                            return Err(AppError::Validation(format!(
+                                "JS plugin '{plugin_id}' export '{}' is not a function",
+                                job.export_name
+                            )));
+                        };
+                        let js_arg = JsValue::from_json(&job.arg, ctx)
+                            .map_err(|err| map_hook_js_error(&plugin_id, job.export_name, err, ctx))?;
+                        let call_val = func_obj
+                            .call(&JsValue::undefined(), &[js_arg], ctx)
+                            .map_err(|err| map_hook_js_error(&plugin_id, job.export_name, err, ctx))?;
+
+                        if call_val
+                            .as_object()
+                            .is_some_and(|obj| JsPromise::from_object(obj.clone()).is_ok())
+                        {
+                            return Err(AppError::Validation(format!(
+                                "JS plugin '{plugin_id}' {}() returned a Promise; Plugin API v1 hooks must be synchronous",
+                                job.export_name
+                            )));
+                        }
+
+                        if call_val.is_undefined() || call_val.is_null() {
+                            return Ok(Some(Value::Null));
+                        }
+                        let json_res = call_val
+                            .to_json(ctx)
+                            .map_err(|err| map_hook_js_error(&plugin_id, job.export_name, err, ctx))?
+                            .unwrap_or(Value::Null);
+                        Ok(Some(json_res))
+                    })();
+
+                    let mutation = ctx
+                        .get_data::<FcHostState>()
+                        .and_then(FcHostState::take_account_state_mutation);
+                    // Scrub host state & release CPU permit immediately before replying.
+                    ctx.insert_data(FcHostState::idle());
+
+                    let reusable = !job.cancelled.load(Ordering::Acquire)
+                        && Instant::now() < job.deadline
+                        && call_res.is_ok();
+                    let _ = job.reply_tx.send((call_res, mutation, reusable));
+                    if !reusable {
+                        break;
+                    }
+                }
+            })
+            .map_err(|err| {
+                AppError::Internal(anyhow::anyhow!("failed to spawn JS plugin worker: {err}"))
+            })?;
+        Ok(tx)
+    }
+
+    fn checkout(
+        &self,
+        plugin_id: &str,
+        script: &Arc<str>,
+    ) -> AppResult<mpsc::SyncSender<WorkerJob>> {
+        if let Ok(mut guard) = self.idle.lock()
+            && let Some(tx) = guard.pop()
+        {
+            return Ok(tx);
+        }
+        Self::spawn_worker(plugin_id.to_owned(), Arc::clone(script))
+    }
+
+    fn checkin(&self, tx: mpsc::SyncSender<WorkerJob>) {
+        if let Ok(mut guard) = self.idle.lock()
+            && guard.len() < JS_MAX_CONCURRENT_EXECUTIONS
+        {
+            guard.push(tx);
+        }
+    }
+}
 
 /// Compiled in-memory representation of an installed JS plugin (`market` or `custom`).
 #[derive(Debug, Clone)]
@@ -1565,6 +2233,7 @@ pub struct JsPluginRuntime {
     pub has_deliver: bool,
     pub has_on_render: bool,
     pub has_on_delivered: bool,
+    worker_pool: JsWorkerPool,
 }
 
 impl JsPluginRuntime {
@@ -1578,6 +2247,7 @@ impl JsPluginRuntime {
             has_deliver: compiled.has_deliver,
             has_on_render: compiled.has_on_render,
             has_on_delivered: compiled.has_on_delivered,
+            worker_pool: JsWorkerPool::default(),
         }
     }
 
@@ -1588,9 +2258,46 @@ impl JsPluginRuntime {
         fetch_policy: Option<FcFetchPolicy>,
         timeout: Duration,
     ) -> AppResult<Option<Value>> {
+        self.invoke_export_with_state(export_name, arg, fetch_policy, None, timeout)
+            .await
+    }
+
+    async fn invoke_export_with_state(
+        &self,
+        export_name: &'static str,
+        arg: Value,
+        fetch_policy: Option<FcFetchPolicy>,
+        state_scope: Option<&FcAccountStateScope>,
+        timeout: Duration,
+    ) -> AppResult<Option<Value>> {
         let plugin_id = self.manifest.id.clone();
-        let script = Arc::clone(&self.script_js);
         let timeout_label = format_timeout_label(timeout);
+
+        let (initial_account_state, account_state_available) = match state_scope {
+            Some(scope) => {
+                let loaded = match scope
+                    .db
+                    .get_plugin_account_state(&plugin_id, &scope.scope_key)
+                    .await?
+                {
+                    Some(blob) => match scope.master_key.decrypt_json::<Value>(&blob) {
+                        Ok(val) if val.is_object() => Some(val),
+                        Ok(_) => None,
+                        Err(err) => {
+                            tracing::warn!(
+                                plugin_id = %plugin_id,
+                                error = %err,
+                                "failed to decrypt persisted plugin account state; starting fresh"
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                (loaded, true)
+            }
+            None => (None, false),
+        };
 
         let permit = tokio::time::timeout(
             timeout,
@@ -1605,48 +2312,36 @@ impl JsPluginRuntime {
         .map_err(|_| AppError::Internal(anyhow::anyhow!("JS execution semaphore closed")))?;
 
         let cancelled = Arc::new(AtomicBool::new(false));
-        let cancelled_inner = Arc::clone(&cancelled);
         let deadline = Instant::now() + timeout;
 
-        let task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let mut ctx = build_sandbox_context(fetch_policy, deadline, cancelled_inner)?;
-            let module = evaluate_plugin_module(&script, &mut ctx)?;
-            let func_val = module
-                .get_value(js_string!(export_name), &mut ctx)
-                .map_err(|err| map_hook_js_error(&plugin_id, export_name, err, &mut ctx))?;
-            if func_val.is_undefined() || func_val.is_null() {
-                return Ok(None);
+        // Dispatch onto a warm pooled Boa worker (falling back to a fresh worker if an idle one
+        // just expired after `JS_WORKER_IDLE_TIMEOUT`).
+        let mut worker_tx = self.worker_pool.checkout(&plugin_id, &self.script_js)?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let job = WorkerJob {
+            export_name,
+            arg,
+            fetch_policy,
+            initial_account_state,
+            account_state_available,
+            deadline,
+            cancelled: Arc::clone(&cancelled),
+            permit,
+            reply_tx,
+        };
+        let reply_rx = match worker_tx.send(job) {
+            Ok(()) => reply_rx,
+            Err(mpsc::SendError(returned_job)) => {
+                worker_tx =
+                    JsWorkerPool::spawn_worker(plugin_id.clone(), Arc::clone(&self.script_js))?;
+                worker_tx.send(returned_job).map_err(|_| {
+                    AppError::Internal(anyhow::anyhow!(
+                        "JS plugin '{plugin_id}' {export_name}() failed to enqueue onto fresh worker"
+                    ))
+                })?;
+                reply_rx
             }
-            let Some(func_obj) = func_val.as_callable() else {
-                return Err(AppError::Validation(format!(
-                    "JS plugin '{plugin_id}' export '{export_name}' is not a function"
-                )));
-            };
-            let js_arg = JsValue::from_json(&arg, &mut ctx)
-                .map_err(|err| map_hook_js_error(&plugin_id, export_name, err, &mut ctx))?;
-            let call_res = func_obj
-                .call(&JsValue::undefined(), &[js_arg], &mut ctx)
-                .map_err(|err| map_hook_js_error(&plugin_id, export_name, err, &mut ctx))?;
-
-            if call_res
-                .as_object()
-                .is_some_and(|obj| JsPromise::from_object(obj.clone()).is_ok())
-            {
-                return Err(AppError::Validation(format!(
-                    "JS plugin '{plugin_id}' {export_name}() returned a Promise; Plugin API v1 hooks must be synchronous"
-                )));
-            }
-
-            if call_res.is_undefined() || call_res.is_null() {
-                return Ok(Some(Value::Null));
-            }
-            let json_res = call_res
-                .to_json(&mut ctx)
-                .map_err(|err| map_hook_js_error(&plugin_id, export_name, err, &mut ctx))?
-                .unwrap_or(Value::Null);
-            Ok(Some(json_res))
-        });
+        };
 
         let timeout_err = || {
             AppError::JsSandboxTimeout(format!(
@@ -1655,23 +2350,70 @@ impl JsPluginRuntime {
             ))
         };
 
-        match tokio::time::timeout(timeout, task).await {
-            Ok(Ok(res)) => {
-                if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    Err(timeout_err())
-                } else {
-                    res
-                }
+        let (exec_res, mutation, reusable) = match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(triple)) => triple,
+            Ok(Err(_)) => {
+                return Err(AppError::Internal(anyhow::anyhow!(
+                    "JS plugin '{}' {export_name}() worker exited unexpectedly",
+                    self.manifest.id
+                )));
             }
-            Ok(Err(join_err)) => Err(AppError::Internal(anyhow::anyhow!(
-                "JS plugin '{}' {export_name}() task panicked: {join_err}",
-                self.manifest.id
-            ))),
             Err(_) => {
                 cancelled.store(true, Ordering::Release);
-                Err(timeout_err())
+                return Err(timeout_err());
+            }
+        };
+
+        if reusable {
+            self.worker_pool.checkin(worker_tx);
+        }
+
+        // Persist mutated account state even if a later step in the hook failed (e.g. Bluesky
+        // `refreshSession` rotated `refreshJwt` right before `createRecord` hit 429/5xx).
+        if let (Some(scope), Some(change)) = (state_scope, mutation) {
+            match change {
+                AccountStateMutation::Set(val) => match scope.master_key.encrypt_json(&val) {
+                    Ok(blob) => {
+                        if let Err(err) = scope
+                            .db
+                            .upsert_plugin_account_state(&plugin_id, &scope.scope_key, &blob)
+                            .await
+                        {
+                            tracing::warn!(
+                                plugin_id = %plugin_id,
+                                error = %err,
+                                "failed to persist plugin account state"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            plugin_id = %plugin_id,
+                            error = %err,
+                            "failed to encrypt plugin account state"
+                        );
+                    }
+                },
+                AccountStateMutation::Delete => {
+                    if let Err(err) = scope
+                        .db
+                        .delete_plugin_account_state(&plugin_id, &scope.scope_key)
+                        .await
+                    {
+                        tracing::warn!(
+                            plugin_id = %plugin_id,
+                            error = %err,
+                            "failed to delete plugin account state"
+                        );
+                    }
+                }
             }
         }
+
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(timeout_err());
+        }
+        exec_res
     }
 
     fn build_fetch_policy(
@@ -1688,6 +2430,8 @@ impl JsPluginRuntime {
             admin_uri_origins,
             use_proxy,
             max_calls,
+            media_fetcher: None,
+            allowed_media_urls: HashSet::new(),
         }
     }
 
@@ -1768,6 +2512,33 @@ impl JsPluginRuntime {
         use_proxy: bool,
         locale: &str,
     ) -> AppResult<String> {
+        self.test_config_with_state(
+            http,
+            scope,
+            account,
+            destination,
+            instance,
+            use_proxy,
+            locale,
+            None,
+        )
+        .await
+    }
+
+    /// Run `test(ctx)` with optional encrypted account-level persistent state (`fc.accountState`)
+    /// so connectivity tests can warm/reuse session tokens without triggering duplicate logins.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn test_config_with_state(
+        &self,
+        http: &ProtectedHttpClient,
+        scope: &str,
+        account: Option<&Value>,
+        destination: Option<&Value>,
+        instance: Option<&Value>,
+        use_proxy: bool,
+        locale: &str,
+        state_scope: Option<&FcAccountStateScope>,
+    ) -> AppResult<String> {
         if !self.has_test {
             return Ok(format!(
                 "Plugin '{}' configuration validated",
@@ -1798,7 +2569,7 @@ impl JsPluginRuntime {
             ));
         }
 
-        let policy = self.build_fetch_policy(http, origins, use_proxy, JS_MAX_FETCH_CALLS_DEFAULT);
+        let policy = self.build_fetch_policy(http, origins, use_proxy, JS_MAX_FETCH_CALLS_TEST);
         let mut payload = Map::new();
         payload.insert("scope".to_string(), Value::String(scope.to_string()));
         payload.insert("locale".to_string(), Value::String(locale.to_string()));
@@ -1814,10 +2585,11 @@ impl JsPluginRuntime {
         }
 
         let Some(res) = self
-            .invoke_export(
+            .invoke_export_with_state(
                 "test",
                 Value::Object(payload),
                 Some(policy),
+                state_scope,
                 JS_HOOK_DEFAULT_TIMEOUT,
             )
             .await?
@@ -2322,6 +3094,8 @@ struct JsDeliverResponse {
     diagnostic: Option<String>,
     #[serde(default)]
     external_id: Option<String>,
+    #[serde(default)]
+    cooldown_credential_group: Option<bool>,
 }
 
 /// In-process JS channel delivery adapter implementing [`ChannelSender`] for `ChannelKind::Plugin`.
@@ -2330,6 +3104,8 @@ pub struct JsChannelSender {
     registry: PluginRegistry,
     http: ProtectedHttpClient,
     db: Option<Database>,
+    master_key: Option<MasterKey>,
+    media_fetcher: Option<Arc<dyn MediaStreamFetcher>>,
 }
 
 impl JsChannelSender {
@@ -2338,13 +3114,42 @@ impl JsChannelSender {
             registry,
             http,
             db: None,
+            master_key: None,
+            media_fetcher: None,
         }
     }
 
-    /// Attach a [`Database`] handle so consecutive execution timeouts trip the persistent circuit breaker.
+    /// Attach a [`Database`] handle so consecutive execution timeouts trip the persistent circuit breaker
+    /// and `fc.accountState` can persist encrypted account state.
     pub fn with_db(mut self, db: Database) -> Self {
         self.db = Some(db);
         self
+    }
+
+    /// Attach a [`MasterKey`] enabling encrypted per-account persistent state (`fc.accountState`).
+    pub fn with_master_key(mut self, master_key: MasterKey) -> Self {
+        self.master_key = Some(master_key);
+        self
+    }
+
+    /// Attach a [`MediaStreamFetcher`] backing `fc.fetchImageForUpload`.
+    pub fn with_media_fetcher(mut self, media_fetcher: Arc<dyn MediaStreamFetcher>) -> Self {
+        self.media_fetcher = Some(media_fetcher);
+        self
+    }
+
+    fn build_account_state_scope(&self, scope_key: &str) -> Option<FcAccountStateScope> {
+        let (Some(db), Some(master_key)) = (&self.db, &self.master_key) else {
+            return None;
+        };
+        if scope_key.trim().is_empty() {
+            return None;
+        }
+        Some(FcAccountStateScope {
+            db: db.clone(),
+            master_key: master_key.clone(),
+            scope_key: scope_key.to_owned(),
+        })
     }
 
     pub async fn send_test_with_locale(
@@ -2397,8 +3202,10 @@ impl JsChannelSender {
             .runtime
             .as_ref()
             .expect("compatible plugin has runtime");
+        let cred_key = channel_config.credential_group_key();
+        let state_scope = self.build_account_state_scope(&cred_key);
         runtime
-            .test_config(
+            .test_config_with_state(
                 &self.http,
                 "destination",
                 Some(&acct_cfg.config),
@@ -2406,6 +3213,7 @@ impl JsChannelSender {
                 None,
                 use_proxy,
                 locale,
+                state_scope.as_ref(),
             )
             .await
     }
@@ -2513,9 +3321,43 @@ impl ChannelSender for JsChannelSender {
             _ => Value::Null,
         };
 
-        let media: Vec<Value> = ctx
-            .entry
-            .media()
+        let entry_media = ctx.entry.media();
+        let mut allowed_media_urls: HashSet<String> = HashSet::new();
+        for m in &entry_media {
+            let trimmed = m.url.trim();
+            if !trimmed.is_empty() {
+                allowed_media_urls.insert(trimmed.to_owned());
+            }
+            if let Some(poster) = m
+                .poster_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                allowed_media_urls.insert(poster.to_owned());
+            }
+        }
+        if let Some(fav) = ctx
+            .feed
+            .favicon_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            allowed_media_urls.insert(fav.to_owned());
+        }
+        if let Some(override_html) = ctx.overrides.content_html.as_deref() {
+            let base_url = effective_url.and_then(|u| Url::parse(u).ok());
+            let extracted = sanitize_and_extract_html(override_html, base_url.as_ref());
+            for m in extracted.inline_media {
+                let trimmed = m.url.trim();
+                if !trimmed.is_empty() {
+                    allowed_media_urls.insert(trimmed.to_owned());
+                }
+            }
+        }
+
+        let media: Vec<Value> = entry_media
             .into_iter()
             .map(|m| {
                 json!({
@@ -2570,18 +3412,33 @@ impl ChannelSender for JsChannelSender {
             &dest_cfg.config,
             &runtime.manifest.allowed_hosts,
         ));
-        let policy = runtime.build_fetch_policy(
+        let mut policy = runtime.build_fetch_policy(
             &self.http,
             origins,
             ctx.channel.use_proxy,
-            JS_MAX_FETCH_CALLS_DEFAULT,
+            JS_MAX_FETCH_CALLS_DELIVER,
         );
+        policy.media_fetcher = self.media_fetcher.clone();
+        policy.allowed_media_urls = allowed_media_urls;
+
+        let scope_key = if !ctx.channel.credential_group_key.trim().is_empty() {
+            ctx.channel.credential_group_key.clone()
+        } else {
+            ctx.channel_config.credential_group_key()
+        };
+        let state_scope = self.build_account_state_scope(&scope_key);
 
         let deliver_timeout = self
             .registry
             .effective_hook_timeout(JS_HOOK_DELIVER_TIMEOUT);
         let raw_val = match runtime
-            .invoke_export("deliver", payload, Some(policy), deliver_timeout)
+            .invoke_export_with_state(
+                "deliver",
+                payload,
+                Some(policy),
+                state_scope.as_ref(),
+                deliver_timeout,
+            )
             .await
         {
             Ok(Some(v)) if !v.is_null() => {
@@ -2707,8 +3564,9 @@ impl ChannelSender for JsChannelSender {
                 checkpoint: next_checkpoint,
                 diagnostic: combined_diag
                     .unwrap_or_else(|| "Plugin requested transient retry".to_string()),
-                cooldown_credential_group: parsed.retry_after_secs.is_some()
-                    || parsed.status_code == Some(429),
+                cooldown_credential_group: parsed.cooldown_credential_group.unwrap_or_else(|| {
+                    parsed.retry_after_secs.is_some() || parsed.status_code == Some(429)
+                }),
             }),
             "deferred" => {
                 let next_at = parsed.next_window_at.unwrap_or_else(|| {

@@ -516,7 +516,9 @@ export function RoutesView({ onNavigateSection }: RoutesViewProps = {}) {
                           </Badge>
                           {route.options.show_read_original === false && (
                             <Badge variant="outline">
-                              {m.routes.readOriginalHiddenBadge}
+                              {route.options.telegram_mode === "media_mode"
+                                ? m.routes.pureMediaBadge
+                                : m.routes.readOriginalHiddenBadge}
                             </Badge>
                           )}
                         </>
@@ -1511,7 +1513,11 @@ function RouteEditorModal({
                 checked={showReadOriginal}
                 onCheckedChange={setShowReadOriginal}
                 label={m.routes.editor.showReadOriginalLabel}
-                description={m.routes.editor.showReadOriginalDesc}
+                description={
+                  telegramMode === "media_mode"
+                    ? m.routes.editor.showReadOriginalMediaDesc
+                    : m.routes.editor.showReadOriginalDesc
+                }
               />
               {telegramMode === "compact_card" && (
                 <div className="border-t border-zinc-200/70 pt-3 dark:border-zinc-800">

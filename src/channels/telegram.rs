@@ -1530,13 +1530,7 @@ impl TelegramSender {
         dest: &TelegramDestinationConfig,
     ) -> AppResult<DeliveryOutcome> {
         let mut state = extract_telegram_checkpoint(&ctx.checkpoint);
-        let client = self
-            .validated_bot_client(
-                cfg,
-                &api_method_url(cfg, "sendMediaGroup"),
-                ctx.channel.use_proxy,
-            )
-            .await?;
+        let pure_media = !ctx.route_options.show_read_original;
 
         let media_items: Vec<MediaAttachment> = ctx
             .entry
@@ -1545,7 +1539,28 @@ impl TelegramSender {
             .filter(|m| !m.url.trim().is_empty())
             .collect();
 
-        // 0 Media Fallback: send clean 3-line text via `sendMessage`.
+        // Pure-media mode (`show_read_original == false`): skip 0-media entries silently without
+        // contacting Telegram so text-only posts never emit fallback text.
+        if media_items.is_empty() && pure_media {
+            return Ok(DeliveryOutcome::Delivered {
+                status_code: None,
+                checkpoint: None,
+                diagnostic: Some(
+                    "Skipped pure-media delivery: entry has no media attachments".to_owned(),
+                ),
+                updated_capabilities: None,
+            });
+        }
+
+        let client = self
+            .validated_bot_client(
+                cfg,
+                &api_method_url(cfg, "sendMediaGroup"),
+                ctx.channel.use_proxy,
+            )
+            .await?;
+
+        // 0 Media Fallback (non-pure-media): send clean 3-line text via `sendMessage`.
         if media_items.is_empty() {
             if !state.sent_message_ids.is_empty() {
                 return Ok(DeliveryOutcome::Delivered {
@@ -1618,20 +1633,24 @@ impl TelegramSender {
             .resolve_effective_transfer_limits(&client, cfg, ctx, needs_lazy_large_probe)
             .await;
 
-        let base_caption = format_media_mode_caption_with_display_options(
-            ctx.feed,
-            ctx.entry,
-            MAX_CAPTION_UTF16_UNITS,
-            self.locale,
-            &ctx.overrides,
-            ctx.route_options.show_read_original,
-        );
+        let base_caption = if pure_media {
+            None
+        } else {
+            Some(format_media_mode_caption_with_display_options(
+                ctx.feed,
+                ctx.entry,
+                MAX_CAPTION_UTF16_UNITS,
+                self.locale,
+                &ctx.overrides,
+                true,
+            ))
+        };
 
         let mut root_msg_id: Option<i64> = state.sent_message_ids.first().copied();
         let mut batch_warnings: Vec<String> = Vec::new();
         for (batch_idx, batch) in batches.iter().enumerate().skip(state.next_batch_offset) {
             let caption_for_batch = if batch_idx == 0 {
-                Some(base_caption.as_str())
+                base_caption.as_deref()
             } else {
                 None
             };
@@ -1655,6 +1674,7 @@ impl TelegramSender {
                     message_ids,
                     warnings,
                 }) => (message_ids, warnings),
+                Ok(MediaBatchOutcome::SkippedAllFailed { warnings }) => (Vec::new(), warnings),
                 Ok(MediaBatchOutcome::RetryBatch {
                     retry_after_secs,
                     diagnostic,
@@ -1692,6 +1712,23 @@ impl TelegramSender {
         }
 
         let final_cp = state.clone().into_checkpoint();
+        if pure_media && state.sent_message_ids.is_empty() {
+            let mut diag = format!(
+                "Telegram pure-media delivery failed: all {} media attachment(s) were unavailable or exceeded limits",
+                media_items.len()
+            );
+            for warn in batch_warnings {
+                diag.push_str(" | ");
+                diag.push_str(crate::plugins::DELIVERY_WARNING_PREFIX);
+                diag.push_str(&warn);
+            }
+            return Ok(DeliveryOutcome::PermanentFailure {
+                status_code: None,
+                checkpoint: Some(final_cp),
+                diagnostic: diag,
+            });
+        }
+
         let mut diag = format!(
             "Telegram media_mode delivered {} message(s) across {} batch(es)",
             state.sent_message_ids.len(),
@@ -1757,7 +1794,13 @@ impl TelegramSender {
             }
         }
 
+        let pure_media = !ctx.route_options.show_read_original;
+
         if eligible.is_empty() {
+            let warnings = format_degraded_batch_warnings(&degraded_urls, &degrade_notes);
+            if pure_media {
+                return Ok(MediaBatchOutcome::SkippedAllFailed { warnings });
+            }
             let text = compose_degraded_text_message(
                 ctx.feed,
                 ctx.entry,
@@ -1773,7 +1816,6 @@ impl TelegramSender {
             if root_msg_id.is_none() {
                 *root_msg_id = Some(id);
             }
-            let warnings = format_degraded_batch_warnings(&degraded_urls, &degrade_notes);
             return Ok(MediaBatchOutcome::Sent {
                 message_ids: vec![id],
                 warnings,
@@ -1796,12 +1838,16 @@ impl TelegramSender {
         });
 
         if can_use_url_pass {
-            let (initial_caption, overflow_urls, next_media_idx) = append_degraded_links_to_caption(
-                base_caption,
-                &degraded_urls,
-                ctx.entry,
-                self.locale,
-            );
+            let (initial_caption, overflow_urls, next_media_idx) = if pure_media {
+                (None, Vec::new(), 1usize)
+            } else {
+                append_degraded_links_to_caption(
+                    base_caption,
+                    &degraded_urls,
+                    ctx.entry,
+                    self.locale,
+                )
+            };
 
             match self
                 .send_eligible_by_url(
@@ -1815,7 +1861,7 @@ impl TelegramSender {
                 .await
             {
                 Ok(mut ids) => {
-                    if !overflow_urls.is_empty() {
+                    if !pure_media && !overflow_urls.is_empty() {
                         let overflow_text =
                             format_overflow_links(&overflow_urls, next_media_idx, self.locale);
                         let extra_id = self
@@ -2049,6 +2095,9 @@ impl TelegramSender {
         let warnings = format_degraded_batch_warnings(&degraded_urls, &degrade_notes);
 
         if uploaded.is_empty() {
+            if pure_media {
+                return Ok(MediaBatchOutcome::SkippedAllFailed { warnings });
+            }
             let text = compose_degraded_text_message(
                 ctx.feed,
                 ctx.entry,
@@ -2070,8 +2119,11 @@ impl TelegramSender {
             });
         }
 
-        let (multipart_caption, multipart_overflow, next_media_idx) =
-            append_degraded_links_to_caption(base_caption, &degraded_urls, ctx.entry, self.locale);
+        let (multipart_caption, multipart_overflow, next_media_idx) = if pure_media {
+            (None, Vec::new(), 1usize)
+        } else {
+            append_degraded_links_to_caption(base_caption, &degraded_urls, ctx.entry, self.locale)
+        };
 
         // If a legacy custom `api_base_url` channel has > 45 MiB combined uploaded items, check
         // lazily whether `--local` (`1950 MiB` batch cap) avoids unnecessary sub-batch splitting.
@@ -2110,7 +2162,7 @@ impl TelegramSender {
             )
             .await?;
 
-        if !multipart_overflow.is_empty() {
+        if !pure_media && !multipart_overflow.is_empty() {
             let overflow_text =
                 format_overflow_links(&multipart_overflow, next_media_idx, self.locale);
             let extra_id = self
@@ -3567,6 +3619,9 @@ pub fn format_media_mode_caption_with_overrides(
 
 /// Format `TelegramDeliveryMode::MediaMode` minimalist HTML caption honoring plugin overrides
 /// and `RouteOptions.show_read_original`.
+///
+/// When `show_read_original` is `false`, returns an empty string so Media Mode sends strictly
+/// captionless pure media (omitting author, opening sentence, and link).
 pub fn format_media_mode_caption_with_display_options(
     feed: &Feed,
     entry: &Entry,
@@ -3575,6 +3630,9 @@ pub fn format_media_mode_caption_with_display_options(
     overrides: &crate::plugins::RenderOverrides,
     show_read_original: bool,
 ) -> String {
+    if !show_read_original {
+        return String::new();
+    }
     let line1_raw = entry
         .author
         .as_deref()
@@ -4212,6 +4270,9 @@ enum MediaBatchOutcome {
         message_ids: Vec<i64>,
         warnings: Vec<String>,
     },
+    /// Pure-media mode (`show_read_original == false`) skipped an all-failed batch without sending
+    /// any degraded text/link fallback.
+    SkippedAllFailed { warnings: Vec<String> },
     RetryBatch {
         retry_after_secs: Option<u64>,
         diagnostic: String,

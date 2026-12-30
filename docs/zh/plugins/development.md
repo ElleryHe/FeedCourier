@@ -123,7 +123,11 @@ FeedCourier 会向每次沙箱执行注入只读的 `globalThis.fc` 宿主对象
 
 | 函数 | 签名 | 说明 |
 | :--- | :--- | :--- |
-| `fc.fetch` | `fc.fetch({ method?, url, headers?, body?, timeoutMs? }) -> { status, ok, headers, body }` | 同步 HTTP(S) 请求（通道/校验/测试/onDelivered 每次最多 4 次，`onRender` 最多 10 次；`timeoutMs` 限制在 `100..=15000` 且自动截断至剩余钩子预算内；响应上限 `1 MiB`；禁止重定向；响应头键名统一小写）。每次调用前检查钩子取消标记，执行双层白名单（`meta.allowed_hosts` 走 `ProtectedHttpClient` 防 SSRF + 管理员显式提交的 `format: "uri"` 精确 `(scheme, host, port)` 直连），永久硬拦截云元数据 IP 与主机名（直连或代理均生效），完整遵循通道/实例的 `use_proxy`。 |
+| `fc.fetch` | `fc.fetch({ method?, url, headers?, body?, bodyBase64?, timeoutMs? }) -> { status, ok, headers, body }` | 同步 HTTP(S) 请求（`validate`/`onDelivered` 最多 4 次，`test` 最多 6 次，`onRender` 最多 10 次，`deliver` 最多 16 次；等待网络 I/O 期间自动释放 Boa CPU 信号量许可；支持上限 `1 MiB` 的 UTF-8 `body` 或解码后上限 `2 MiB` 的二进制 `bodyBase64`；`timeoutMs` 限制在 `100..=15000` 且截断至剩余钩子预算内；响应上限 `1 MiB`；禁止重定向；响应头键名统一小写）。执行双层白名单与云元数据硬拦截，完整遵循 `use_proxy`。 |
+| `fc.fetchImageForUpload` | `fc.fetchImageForUpload(url: string, opts?: { maxBytes?, maxDimension?, timeoutMs? }) -> { base64, mimeType, width, height, byteLength }` | *（`0.3.8+` 仅 `deliver()` 可用）* 仅允许抓取当前文章 `entry.media`、`entry.content_html` 或 `feed.favicon_url` 中的图片 URL（不放宽 `allowed_hosts`），经由 `ProtectedMediaFetcher` 防 SSRF 下载并自动缩放压缩至 `<= maxBytes`（默认 `976,562` 字节）与 `<= maxDimension`（默认 `2048` px），返回 Base64 内容与精确像素宽高。 |
+| `fc.accountState` | `fc.accountState.get() / .set(obj) / .delete()` | *（`0.3.8+` `deliver()` 与 `test()` 可用）* 账号级加密持久化 JSON KV 存储（上限 `32 KiB`，使用 `MasterKey` ChaCha20-Poly1305 加密落盘，按 `(plugin_id, credential_group_key)` 隔离共享），用于跨任务复用/刷新 Bluesky 或 OAuth 会话令牌与 DID 缓存。 |
+| `fc.graphemeLength` | `fc.graphemeLength(str: string) -> number` | *（`0.3.8+`）* 计算 Unicode 扩展字素簇数量（对齐 Bluesky 300 grapheme 上限）。 |
+| `fc.truncateGraphemes` | `fc.truncateGraphemes(str: string, maxGraphemes: number, ellipsis?: string) -> string` | *（`0.3.8+`）* 按 Unicode 扩展字素簇边界安全截断文本（支持可选省略号），永不破坏 Emoji 组合序列。 |
 | `fc.sha256` | `fc.sha256(input: string, encoding?: "hex" \| "base64" \| "base64url") -> string` | 计算 UTF-8 字符串的 SHA-256 摘要（默认小写 `"hex"`）。 |
 | `fc.hmacSha256` | `fc.hmacSha256(message: string, secret: string, encoding?: "hex" \| "base64" \| "base64url") -> string` | 计算 HMAC-SHA256 签名（默认小写 `"hex"`）。 |
 | `fc.md5` | `fc.md5(input: string) -> string` | 计算小写十六进制 MD5 摘要（适配传统 API 签名）。 |

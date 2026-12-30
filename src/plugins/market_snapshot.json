@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-11-24T22:58:58Z",
+  "generated_at": "2026-12-30T12:14:43Z",
   "plugins": [
     {
       "id": "bark",
@@ -35,6 +35,43 @@
           "sha256": "9b994cdf8ce0bb996cda27b3a9a0e725cbc887602a133ea483e3af93e5ae9e16",
           "changelog_path": "plugins/channels/bark/0.3.1/CHANGELOG.md",
           "changelog": "# 0.3.1\n\n- Initial release of the official **Bark Push** single-file JS channel plugin (`Plugin API v1`).\n- Formats iOS/macOS notifications in FeedCourier's **Telegram Compact Card (摘要模式)** style: concise headline, clean summary with duplicate-title suppression, compact editorial footer (`— Source · Author · YYYY-MM-DD HH:MM`), tap-to-open article URL, and optional HTTPS feed favicon.\n- Supports official `https://api.day.app` as well as self-hosted Bark servers with optional HTTP Basic Auth, interruption levels (`active`, `timeSensitive`, `passive`, `critical`), custom notification group, and custom sound."
+        }
+      ]
+    },
+    {
+      "id": "bluesky",
+      "name": "Bluesky",
+      "version": "0.3.8",
+      "api_version": "1",
+      "kind": "channel",
+      "runtime": "js",
+      "min_core": "0.3.8",
+      "category": "delivery",
+      "icon": "cloud",
+      "description": "Publish RSS entries to Bluesky (bsky.social or self-hosted PDS) with official @atproto/api RichText facets, smart image/link embeds, session token reuse, and point-budget rate limits.",
+      "description_i18n": {
+        "en": "Publish RSS entries to Bluesky (bsky.social or self-hosted PDS) with official @atproto/api RichText facets, smart image/link embeds, session token reuse, and point-budget rate limits.",
+        "zh": "将 RSS 文章发布到 Bluesky（官方 bsky.social 或自建 PDS），适配官方 @atproto/api 富文本解析、智能配图/外链卡片、会话令牌复用与积分速率控制。"
+      },
+      "homepage": "https://feedcourier.ellery.me/plugins/js-plugins",
+      "repository": "https://github.com/ElleryHe/FeedCourier-Plugins/tree/main/plugins/channels/bluesky",
+      "hooks": [],
+      "permissions": [
+        "network"
+      ],
+      "allowed_hosts": [
+        "bsky.social",
+        "*.bsky.network"
+      ],
+      "latest": "0.3.8",
+      "versions": [
+        {
+          "version": "0.3.8",
+          "min_core": "0.3.8",
+          "path": "plugins/channels/bluesky/0.3.8/plugin.js",
+          "sha256": "402395dddc71d0b0e75c96cdce6993b219b775c6da104b40780971897c734314",
+          "changelog_path": "plugins/channels/bluesky/0.3.8/CHANGELOG.md",
+          "changelog": "# 0.3.8\n\n- Initial release of the official **Bluesky** single-file JS channel plugin (`Plugin API v1`, `min_core: \"0.3.8\"`).\n- Adapts the official **`@atproto/api` (`0.34.3`) `RichText`** detection engine and IANA TLD list for exact UTF-8 byte-offset `app.bsky.richtext.facet` generation (URL links, `#hashtags`, `$cashtags`, and `@mentions` with cached `resolveHandle` DID lookup).\n- Supports official `https://bsky.social` and self-hosted AT Protocol PDS endpoints via App Password authentication, with encrypted `fc.accountState` JWT session reuse and proactive `refreshSession` rotation to stay comfortably below Bluesky's `createSession` (`30 / 5min`, `300 / day`) limits.\n- Declares recommended account rate limits (`min_interval_secs: 2`, `hourly_quota: 1500`, `daily_quota: 10500`) matching Bluesky's point-based write budget (`5,000 pts/hr`, `35,000 pts/day`, `3 pts/post`) and propagates `429` (`ratelimit-reset` / `retry-after`) into shared credential-group cooldowns.\n- Supports `auto`, `images_only`, `external_card`, and `none` embed modes with up to 4 auto-compressed images (`<= 976 KB` + `aspectRatio`) via `fc.fetchImageForUpload` and `com.atproto.repo.uploadBlob`."
         }
       ]
     },

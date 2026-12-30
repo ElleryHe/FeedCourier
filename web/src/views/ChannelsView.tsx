@@ -2238,6 +2238,35 @@ function ChannelAccountModal({
       setSelectedPluginId(plugin.id);
       hydratedAcctPluginRef.current = plugin.id;
       hydratedDestPluginRef.current = plugin.id;
+      const rl = plugin.manifest.capabilities?.default_rate_limit as
+        | {
+            min_interval_secs?: number;
+            jitter_max_secs?: number;
+            hourly_quota?: number;
+            daily_quota?: number;
+          }
+        | undefined;
+      if (rl && typeof rl === "object") {
+        if (typeof rl.min_interval_secs === "number" && rl.min_interval_secs >= 0) {
+          setMinIntervalSecs(rl.min_interval_secs);
+        }
+        if (typeof rl.jitter_max_secs === "number" && rl.jitter_max_secs >= 0) {
+          setJitterMaxSecs(rl.jitter_max_secs);
+        }
+        setHourlyQuota(
+          typeof rl.hourly_quota === "number" && rl.hourly_quota > 0
+            ? String(rl.hourly_quota)
+            : "",
+        );
+        setDailyQuota(
+          typeof rl.daily_quota === "number" && rl.daily_quota > 0
+            ? String(rl.daily_quota)
+            : "",
+        );
+      } else {
+        setHourlyQuota("");
+        setDailyQuota("");
+      }
       setPluginAcctValues(
         initSchemaFieldValues(
           plugin.manifest.account_schema,

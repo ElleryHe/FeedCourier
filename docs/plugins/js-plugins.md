@@ -1,12 +1,12 @@
 ---
-description: "Install and configure sandboxed in-process JS Plugins in FeedCourier (v0.3.1+) in one click from the WebUI Marketplace — including official ntfy and Bark push channels with zero sidecar containers."
+description: "Install and configure sandboxed in-process JS Plugins in FeedCourier (v0.3.1+) in one click from the WebUI Marketplace — including official Bluesky, ntfy, and Bark channels with zero sidecar containers."
 ---
 
-# JS Plugins (`ntfy`, `Bark` & Custom `.js`)
+# JS Plugins (`Bluesky`, `ntfy`, `Bark` & Custom `.js`)
 
 Starting in **`v0.3.1`**, FeedCourier embeds a **pure-Rust in-process JavaScript sandbox (`boa_engine`)** that runs single-file `plugin.js` extensions directly inside the FeedCourier binary — **zero Docker Compose sidecars, zero extra ports, and zero external Node.js or Python runtimes**.
 
-Administrators can install official push channels such as **ntfy** and **Bark** with **one click from the WebUI Plugin Marketplace**, inspect every line of installed script source, or upload custom single-file `.js` plugins.
+Administrators can install official channels such as **Bluesky**, **ntfy**, and **Bark** with **one click from the WebUI Plugin Marketplace**, inspect every line of installed script source, or upload custom single-file `.js` plugins.
 
 > [!IMPORTANT]
 > JS plugins receive rendered article content (title, summary, sanitized HTML / plain text, and URL) and execute inside an isolated `boa_engine` runtime with no filesystem, shell, or environment-variable access. Only install plugins from trusted repositories or review their source and `allowed_hosts` carefully before confirming installation.
@@ -72,6 +72,22 @@ Deliver clean iOS / macOS push notifications via [`api.day.app`](https://bark.da
    - **Device Key** (`device_key`): Your Bark device key (stored encrypted with ChaCha20-Poly1305 and masked in API responses).
    - Optional notification options such as **Group**, **Sound**, **Level**, or **Icon**.
 5. Click **Send Test** to verify delivery on your Apple device, then bind the destination in **Routes**.
+
+### 3. Bluesky (`bluesky`, `min_core: 0.3.8`)
+
+Publish RSS, Atom, and JSON Feed entries directly to **[Bluesky](https://bsky.app/)** (`https://bsky.social` or any self-hosted AT Protocol PDS) with the embedded official **`@atproto/api` RichText** facet parser (links, `#hashtags`, `$cashtags`, and `@mentions` with cached DID lookup), 300-grapheme editorial truncation, smart embed selection (up to 4 auto-compressed images with `aspectRatio` or an external link preview card), encrypted session token reuse/refresh, and safe write-budget rate limits.
+
+1. Open **Plugins → Marketplace** → click **Install** on **Bluesky** → **Confirm & Install**.
+2. Open **Channels → New Account** → select **Bluesky**.
+   - FeedCourier automatically pre-fills safe Bluesky rate limits (`min_interval_secs: 2`, `hourly_quota: 1500`, `daily_quota: 10500`) to stay comfortably within Bluesky's point-based write cap (`5,000 points/hr`, `35,000 points/day`, `3 points/post`).
+3. Configure the **Account** fields:
+   - **PDS Service URL** (`service_url`): `https://bsky.social` (or your self-hosted PDS base URL).
+   - **Handle or DID** (`identifier`): Your Bluesky handle (e.g. `alice.bsky.social`) or `did:plc:...`.
+   - **App Password** (`app_password`): Generate a dedicated App Password in Bluesky Settings → Privacy and Security → App Passwords (stored encrypted with ChaCha20-Poly1305).
+4. Configure the **Initial Destination** fields:
+   - **Embed Mode** (`embed_mode`): `auto` (default: uploads up to 4 body images and keeps the article URL clickable in text, or builds an external preview card when no images exist), `images_only`, `external_card`, or `none`.
+   - **Resolve `@mentions`** (`resolve_mentions`), **Append Article Link** (`append_link`), optional **Default Hashtags** (`default_hashtags`), and optional **Language Tags Override** (`langs_override`).
+5. Click **Verify Account** (warms and caches the encrypted session token so the first post reuses it without an extra login), then bind the destination in **Routes**.
 
 ---
 

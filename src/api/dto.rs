@@ -747,10 +747,10 @@ pub struct CreateChannelRequest {
     /// Optional first destination to create alongside the account.
     #[serde(default)]
     pub initial_destination: Option<CreateDestinationRequest>,
-    #[serde(default = "default_min_interval_secs")]
-    pub min_interval_secs: i64,
-    #[serde(default = "default_jitter_max_secs")]
-    pub jitter_max_secs: i64,
+    #[serde(default)]
+    pub min_interval_secs: Option<i64>,
+    #[serde(default)]
+    pub jitter_max_secs: Option<i64>,
     #[serde(default)]
     pub hourly_quota: Option<i64>,
     #[serde(default)]
@@ -1713,12 +1713,4 @@ pub fn normalize_destination_config_on_create(cfg: &mut DestinationConfig) -> Ap
 
 const fn default_true() -> bool {
     true
-}
-
-const fn default_min_interval_secs() -> i64 {
-    15
-}
-
-const fn default_jitter_max_secs() -> i64 {
-    10
 }
