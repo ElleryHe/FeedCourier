@@ -136,6 +136,7 @@ export default withMermaid(
       "RSS, Atom, and JSON Feed subscription delivery service built with Rust, SQLite, and React. Delivers articles to SMTP Email, Telegram, and Notion, with an embedded web console and MCP server.",
     cleanUrls: true,
     lastUpdated: true,
+    srcExclude: ["DESIGN.md"],
     sitemap: {
       hostname: SITE_ORIGIN,
       transformItems(items) {

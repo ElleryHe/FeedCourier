@@ -84,7 +84,7 @@ jobs:
               elif [[ "${file}" == docs/*.md ]]; then
                 rel="${file#docs/}"
                 rel="${rel%.md}"
-                if [[ "${rel}" == "404" || "${rel}" == "zh/404" ]]; then
+                if [[ "${rel}" == "404" || "${rel}" == "zh/404" || "${rel}" == "DESIGN" ]]; then
                   continue
                 elif [[ "${rel}" == "index" ]]; then
                   echo "${SITE_ORIGIN}/" >> "${URLS_FILE}"
