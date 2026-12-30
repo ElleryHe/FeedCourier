@@ -62,6 +62,9 @@ flowchart LR
   - `<major>.<minor>`（如 `0.3`）
   - `<major>`（自 `1.0.0` 正式版起启用）
   - `latest`（仅对不带 `-rc` / `-beta` / `-alpha` 后缀的正式版标签更新）
+- **发布环境隔离与标签保护**：
+  - `docker-build`、`docker` 与 `release` 任务绑定至 **`release`** GitHub Environment，可在仓库设置中限制仅 `main` 分支与 `v*.*.*` 标签可部署并将 Docker Hub 凭据收口到该环境；
+  - 建议配置 `v*.*.*` Tag Ruleset 禁止删除与覆盖既有版本标签（保持 `github-actions[bot]` 创建新标签的权限）。
 
 ### 第三步：自动打标、`CHANGELOG.md` 提取与 `SHA256SUMS.txt` 发布
 - 当四平台二进制包与多架构容器镜像**全部构建成功**后，`release` 任务才会在当前 `main` 提交上自动创建并推送附注标签 `v<version>`（避免中途构建失败留下残缺标签，且使用内置 `GITHUB_TOKEN` 推送不会重复触发二次流水线）；

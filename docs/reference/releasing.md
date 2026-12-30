@@ -72,6 +72,9 @@ In parallel, `docker-build` compiles `linux/amd64` natively on `ubuntu-24.04` an
   - `DOCKERHUB_USERNAME` *(Secret)* — Docker Hub account username.
   - `DOCKERHUB_TOKEN` *(Secret)* — Docker Hub Personal Access Token (`Read & Write` scope).
   - `DOCKERHUB_REPO` *(Optional Variable)* — Overrides the target repository name (defaults to `<DOCKERHUB_USERNAME>/feedcourier`).
+- **Publishing Environment & Tag Protection**:
+  - `docker-build`, `docker`, and `release` target the **`release`** GitHub Environment so Docker Hub credentials and release publishing can be scoped strictly to `main` and `v*.*.*` tags via Environment deployment rules.
+  - Protect `v*.*.*` tags with a GitHub Tag Ruleset blocking tag deletions and updates (while allowing `github-actions[bot]` to create new release tags on `main`).
 
 ---
 
