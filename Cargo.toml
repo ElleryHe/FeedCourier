@@ -55,12 +55,12 @@ ipnet = { version = "2.12", features = ["serde"] }
 
 # Feed parsing, Readability & content transformation pipeline
 feed-rs = "3.1"
-quick-xml = { version = "0.42", features = ["serialize"] }
+quick-xml = { version = "0.43", features = ["serialize"] }
 dom_smoothie = "0.20"
 ammonia = "4.2"
 html-escape = "0.3"
 minijinja = "3.1"
-htmd = "0.7"
+htmd = "0.8"
 html2text = "0.17"
 unicode-segmentation = "1.13"
 regex = "1.13"
