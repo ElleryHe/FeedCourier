@@ -52,7 +52,7 @@ Save the following `docker-compose.yml` (notice that `telegram-bot-api` is **not
 ```yaml
 services:
   feedcourier:
-    image: elleryhe/feedcourier:latest # or elleryhe/feedcourier:0.3.6
+    image: elleryhe/feedcourier:latest # or elleryhe/feedcourier:0.3.7
     container_name: feedcourier
     restart: unless-stopped
     ports:

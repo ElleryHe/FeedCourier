@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-30
+
+### Added
+
+- **Contextual First-Run Onboarding & Cross-View Prerequisite Links (`web/src/App.tsx`, `OverviewView.tsx`, `FeedsView.tsx`, `ChannelsView.tsx`, `RoutesView.tsx`, `web/src/i18n/`)**:
+  - Added a 3-step Getting Started checklist (`Feeds → Channels → Routes`) on `OverviewView` while initial setup is incomplete, collapsing all-zero telemetry and maintenance panels behind an expandable toggle and surfacing an explicit unconfigured-channels state on the Active Channel Cooldowns card.
+  - Replaced dead-end prerequisite notices across `RoutesView`, `RouteEditorModal`, `FeedPreviewModal`, and SMTP `PUBLIC_URL` banners with direct cross-view navigation actions in both English and Simplified Chinese.
+- **WebUI Fault Tolerance & One-Time Secret Guards (`web/src/components/ui/ErrorBoundary.tsx`, `primitives.tsx`, `AccountSecurityCard.tsx`, `SettingsView.tsx`, `main.tsx`)**:
+  - Added `root` and per-section React `ErrorBoundary` components, unified `QueryErrorState` retry banners with error-safe `—` metric fallbacks, and a network-settings save guard when initial settings fail to load.
+  - Hardened one-time secret modals (MCP bearer tokens and 2FA recovery codes) with `dismissible={false}` and explicit acknowledgment checkboxes to prevent accidental Escape/backdrop dismissal.
+- **Repository Governance & WebUI Design Baseline (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/CODEOWNERS`, `DESIGN.md`)**:
+  - Added the **`CI Gate`** status-check aggregator job in `.github/workflows/ci.yml`, added `.github/CODEOWNERS`, bound release publishing jobs to the `release` GitHub Environment, and added `DESIGN.md` documenting the FeedCourier WebUI design system tokens.
+
+### Changed
+
+- **Bounded Concurrent Outbox Workers with Credential-Group Exclusion (`src/db/repo.rs`, `src/scheduler/mod.rs`, `tests/scheduler_api.rs`, `tests/net_ingest.rs`)**:
+  - Updated `Database::claim_next_delivery_task` to atomically skip candidates whose channel `credential_group_key` already holds an active, non-expired `delivering` lease while preserving oldest-first dispatch and crash recovery.
+  - Replaced the serial outbox loop with a bounded `Semaphore` + `JoinSet` worker pool (`DEFAULT_OUTBOX_CONCURRENCY = 4`, configurable via `DeliveryDispatcher::with_outbox_concurrency`), eliminating cross-channel head-of-line blocking when one destination stalls or rate-limits.
+- **SQLite Outbox Index & Candidate-Only Fingerprint Deduplication (`migrations/0006_delivery_tasks_status_id_index.sql`, `src/ingest/mod.rs`, `tests/db_crypto.rs`)**:
+  - Added composite index `idx_delivery_tasks_status_id (status, id DESC)` on `delivery_tasks` for fast status-filtered Outbox listing.
+  - Updated `load_existing_fingerprints` / `poll_feed` to query only deduplicated candidate SHA-256 hashes in bounded SQLite `IN` chunks using the covering `(feed_id, fingerprint_sha256)` index instead of loading full feed history on every poll.
+- **Build Toolchain & Dependency Upgrades (`Dockerfile`, `web/`, `docs/`)**:
+  - Upgraded the container Node builder (`node:24-alpine → node:26-alpine`), WebUI dependencies (`@tanstack/react-query`, `lucide-react`, `typescript`, `vite`, `@vitejs/plugin-react`, `@types/node`, `@types/react`), Docs toolchain (`vue`, `wrangler`), and pinned `docs/package.json` `packageManager` to `pnpm@10.34.10` for Cloudflare Workers Builds.
+
+### Security
+
+- **RustSec Advisories Audit & Patching (`Cargo.lock`, `deny.toml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
+  - Enabled `advisories` in the CI `cargo-deny` job (`cargo deny check advisories licenses bans sources`) and patched **10 RustSec vulnerability advisories** via SemVer-compatible upgrades: `ammonia` (`4.2.5 → 4.2.8`, `RUSTSEC-2026-0716`), `html2text` (`0.17.4 → 0.17.5`, `RUSTSEC-2026-0736`), `lettre` (`0.11.25 → 0.11.27`, `RUSTSEC-2026-0665`–`0669`), and `serde_json` (`1.0.154 → 1.0.157`, `RUSTSEC-2026-0649`/`0650`/`0659`), with narrowly scoped `deny.toml` ignores for upstream-blocked `RUSTSEC-2026-0459` (`libsqlite3-sys 0.37.0` via `sqlx-sqlite 0.9.1`) and `unmaintained` informational advisories (`RUSTSEC-2026-0543`/`0555`).
+  - Restricted `.github/workflows/release.yml` default permissions to `contents: read`, scoping `contents: write` strictly to the final `release` job.
+
 ## [0.3.6] - 2026-12-27
 
 ### Security
@@ -357,7 +387,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Encrypted Credential Vault & Scoped Auth**: Channel credentials are encrypted at rest with `ChaCha20-Poly1305` AEAD (`master.key`, `0600`); WebUI administrator passwords use `Argon2id` PHC hashing with `HttpOnly` session cookies (`fc_session`); and `/mcp` Bearer tokens are stored exclusively as `SHA-256` hashes.
 - **MCP Trust Boundaries & Untrusted Content Framing**: Channel secrets and recipient targets (email addresses, `chat_id`, `data_source_id`) are strictly locked to the WebUI and opaque to `/mcp` tools, while untrusted external feed text surfaced to AI agents is sanitized, truncated, and isolated inside `<untrusted_feed_content>` XML boundary tags (`src/mcp/sanitize.rs`), complemented by `ammonia` HTML sanitization across ingest and delivery pipelines.
 
-[Unreleased]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.6...v0.3.7
+[0.3.6]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.5...v0.3.6
+[0.3.5]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.4...v0.3.5
+[0.3.4]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.0...v0.3.1
