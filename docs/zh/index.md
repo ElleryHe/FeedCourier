@@ -2,12 +2,12 @@
 layout: home
 title: "FeedCourier"
 titleTemplate: ":title — 自托管 RSS / Atom / JSON Feed 订阅投递服务"
-description: "基于 Rust、SQLite 与 React 构建的自托管 RSS / Atom / JSON Feed 订阅投递服务，支持过滤并投递文章至 SMTP 邮件、Telegram 与 Notion，内置 Web 管理控制台与 MCP 服务端。"
+description: "基于 Rust、SQLite 与 React 构建的自托管 RSS / Atom / JSON Feed 订阅投递服务，支持过滤并投递文章至 SMTP 邮件、Telegram、Notion 与一键安装的沙箱 JS 插件（ntfy、Bark），内置 Web 管理控制台与 MCP 服务端。"
 
 hero:
   name: "FeedCourier"
   text: "RSS / Atom / JSON Feed 订阅投递服务"
-  tagline: "基于 Rust、SQLite 与 React 构建，定时抓取并过滤订阅源文章，投递至 SMTP 邮件、Telegram 与 Notion，内置 Web 管理控制台与 /mcp 服务端。"
+  tagline: "基于 Rust、SQLite 与 React 构建，定时抓取并过滤订阅源文章，投递至 SMTP 邮件、Telegram、Notion 与一键安装的沙箱 JS 插件（ntfy、Bark），内置 Web 管理控制台与 /mcp 服务端。"
   image:
     light: /logo-light.svg
     dark: /logo-dark.svg
@@ -24,10 +24,10 @@ hero:
       link: /zh/reference/architecture
 
 features:
-  - title: 内置插件框架与链接替换
-    details: 基于 Protocol v1 的投递期 on_render 钩子体系，内置 YOURLS 链接替换插件、加密多服务商配置、90 天 SQLite 短链缓存、按路由选择以及由 ElleryHe/FeedCourier-Plugins 驱动的插件市场。
-    link: /zh/plugins/
-    linkText: 浏览插件与市场
+  - title: 进程内 JS 插件引擎与链接替换
+    details: 基于纯 Rust boa_engine 沙箱零 sidecar 运行，支持在 WebUI 插件市场一键安装官方 ntfy 与 Bark 推送通道或上传自定义 plugin.js，并内置 YOURLS 链接替换处理插件（90 天 SQLite 短链缓存），由 ElleryHe/FeedCourier-Plugins 驱动。
+    link: /zh/plugins/js-plugins
+    linkText: 浏览 JS 插件与市场
   - title: 合规 SMTP 邮件投递
     details: 支持逐收件人单独发送、手动触发的双重确认验证（6 位验证码与可选 /v/{token}）、RFC 8058 一键退订（/u/{token}）、同步 5xx 硬退信保护、Force-From 发件人对齐与防撑宽响应式邮件模板。
     link: /zh/channels/smtp
@@ -70,6 +70,7 @@ flowchart LR
         T --> SMTP["SMTP 邮件"]
         T --> TG["Telegram"]
         T --> NT["Notion"]
+        T --> JS["JS 插件 (ntfy / Bark)"]
     end
 
     UI["内置 Web 控制台"] <--> Storage

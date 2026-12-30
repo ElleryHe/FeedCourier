@@ -14,7 +14,7 @@
   [![Docker Hub](https://img.shields.io/docker/v/elleryhe/feedcourier?sort=semver&label=Docker%20Hub)](https://hub.docker.com/r/elleryhe/feedcourier)
   [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](./LICENSE)
 
-  **English** | [简体中文](./README.zh-CN.md) | [Documentation](https://feedcourier.ellery.me) | [Release RSS](https://feedcourier.ellery.me/feed.xml)
+  **English** | [简体中文](./README.zh-CN.md) | [Website](https://feedcourier.com/) | [Documentation](https://feedcourier.ellery.me) | [Release RSS](https://feedcourier.ellery.me/feed.xml)
 </div>
 
 ---

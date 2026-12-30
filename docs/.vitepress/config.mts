@@ -9,6 +9,7 @@ import {
 import { withMermaid } from "vitepress-plugin-mermaid";
 
 const SITE_ORIGIN = "https://feedcourier.ellery.me";
+const PORTAL_ORIGIN = "https://feedcourier.com";
 const OG_IMAGE_URL = `${SITE_ORIGIN}/og-image.png`;
 const currentYear = new Date().getFullYear();
 const copyrightHtml = `Copyright © <span data-current-year>${currentYear}</span> FeedCourier`;
@@ -211,9 +212,10 @@ export default withMermaid(
         /^v\d+(?:\.\d+)*\//.test(rawSubPath);
       const subPath = rawSubPath.replace(/^v\d+(?:\.\d+)*\//, "");
       const isHome = subPath === "index";
+      const normalizedSubPath = subPath.replace(/\/index$/, "/");
 
-      const enPath = isHome ? "/" : `/${subPath}`;
-      const zhPath = isHome ? "/zh/" : `/zh/${subPath}`;
+      const enPath = isHome ? "/" : `/${normalizedSubPath}`;
+      const zhPath = isHome ? "/zh/" : `/zh/${normalizedSubPath}`;
       const canonicalUrl = `${SITE_ORIGIN}${isZh ? zhPath : enPath}`;
       const enUrl = `${SITE_ORIGIN}${enPath}`;
       const zhUrl = `${SITE_ORIGIN}${zhPath}`;
@@ -256,34 +258,17 @@ export default withMermaid(
             {
               "@type": "WebSite",
               "@id": websiteId,
-              name: "FeedCourier",
-              alternateName: ["feedcourier.ellery.me"],
+              name: isZh ? "FeedCourier 官方文档" : "FeedCourier Documentation",
+              alternateName: ["FeedCourier Docs", "feedcourier.ellery.me"],
               url: `${SITE_ORIGIN}/`,
               inLanguage: isZh ? "zh-CN" : "en-US",
               description: pageDesc,
-            },
-            {
-              "@type": "SoftwareApplication",
-              name: "FeedCourier",
-              applicationCategory: "DeveloperApplication",
-              operatingSystem: "Linux, macOS, Docker",
-              license: "https://www.gnu.org/licenses/agpl-3.0.html",
-              url: canonicalUrl,
-              image: OG_IMAGE_URL,
-              inLanguage: isZh ? "zh-CN" : "en-US",
-              codeRepository: "https://github.com/ElleryHe/FeedCourier",
-              downloadUrl: "https://github.com/ElleryHe/FeedCourier/releases",
-              softwareRequirements:
-                "Docker or standalone 64-bit Linux/macOS binary",
               isPartOf: {
-                "@id": websiteId,
+                "@id": `${PORTAL_ORIGIN}/#website`,
               },
-              offers: {
-                "@type": "Offer",
-                price: "0",
-                priceCurrency: "USD",
+              about: {
+                "@id": `${PORTAL_ORIGIN}/#software`,
               },
-              description: pageDesc,
             },
           ],
         };
@@ -349,8 +334,8 @@ export default withMermaid(
         themeConfig: {
           nav: [
             {
-              text: "Overview",
-              link: "/guide/introduction",
+              text: "Home",
+              link: `${PORTAL_ORIGIN}/`,
             },
             {
               text: "Quick Start",
@@ -358,9 +343,14 @@ export default withMermaid(
             },
             {
               text: "User Guide",
-              link: "/guide/configuration",
+              link: "/guide/introduction",
               activeMatch:
-                "^/(guide/(advanced-deployment|configuration|operations)|channels/|plugins/|mcp/)",
+                "^/(guide/(introduction|advanced-deployment|configuration|operations)|channels/|mcp/)",
+            },
+            {
+              text: "Plugins",
+              link: "/plugins/",
+              activeMatch: "^/plugins/",
             },
             {
               text: "Architecture",
@@ -380,7 +370,7 @@ export default withMermaid(
             text: "Edit this page on GitHub",
           },
           footer: {
-            message: "Released under the AGPL-3.0 License.",
+            message: `Released under the AGPL-3.0 License. · <a href="${PORTAL_ORIGIN}/" rel="noopener">Official Portal (feedcourier.com)</a>`,
             copyright: copyrightHtml,
           },
         },
@@ -394,8 +384,8 @@ export default withMermaid(
         themeConfig: {
           nav: [
             {
-              text: "项目简介",
-              link: "/zh/guide/introduction",
+              text: "官网",
+              link: `${PORTAL_ORIGIN}/zh/`,
             },
             {
               text: "快速开始",
@@ -403,9 +393,14 @@ export default withMermaid(
             },
             {
               text: "使用手册",
-              link: "/zh/guide/configuration",
+              link: "/zh/guide/introduction",
               activeMatch:
-                "^/zh/(guide/(advanced-deployment|configuration|operations)|channels/|plugins/|mcp/)",
+                "^/zh/(guide/(introduction|advanced-deployment|configuration|operations)|channels/|mcp/)",
+            },
+            {
+              text: "插件中心",
+              link: "/zh/plugins/",
+              activeMatch: "^/zh/plugins/",
             },
             {
               text: "架构手册",
@@ -425,7 +420,7 @@ export default withMermaid(
             text: "在 GitHub 上编辑此页",
           },
           footer: {
-            message: "基于 AGPL-3.0 开源协议发布。",
+            message: `基于 AGPL-3.0 开源协议发布。· <a href="${PORTAL_ORIGIN}/zh/" rel="noopener">官方网站 (feedcourier.com)</a>`,
             copyright: copyrightHtml,
           },
           docFooter: {
@@ -504,8 +499,9 @@ function generateLlmsArtifacts(siteConfig: SiteConfig): void {
   const llmsIndexLines: string[] = [
     "# FeedCourier",
     "",
-    "> Self-hosted RSS, Atom, and JSON Feed subscription delivery service built with Rust, SQLite, and React. Polls feeds, extracts full text via Readability, filters articles, and delivers them to SMTP Email, Telegram (Bot API 10.4 Rich Message / Compact Card / Media Mode), and Notion (2026-03-11 Markdown v2), with an embedded web console and a Streamable HTTP `/mcp` server.",
+    "> Self-hosted RSS, Atom, and JSON Feed subscription delivery service built with Rust, SQLite, and React. Polls feeds, extracts full text via Readability, filters articles, and delivers them to SMTP Email, Telegram (Bot API 10.4 Rich Message / Compact Card / Media Mode + 2000 MiB Local Bot API spooling), Notion (2026-03-11 Markdown v2), and 1-click sandboxed JS plugins (`ntfy`, `Bark`), with an embedded web console and a Streamable HTTP `/mcp` server.",
     "",
+    `- Official website: [feedcourier.com](${PORTAL_ORIGIN}/)`,
     `- Complete single-file English documentation for LLMs: [llms-full.txt](${SITE_ORIGIN}/llms-full.txt)`,
     `- Release changelog feeds: [RSS 2.0 (${SITE_ORIGIN}/feed.xml)](${SITE_ORIGIN}/feed.xml) | [Atom 1.0 (${SITE_ORIGIN}/atom.xml)](${SITE_ORIGIN}/atom.xml)`,
     `- Source repository: [github.com/ElleryHe/FeedCourier](https://github.com/ElleryHe/FeedCourier)`,
@@ -516,7 +512,8 @@ function generateLlmsArtifacts(siteConfig: SiteConfig): void {
   const fullDocChunks: string[] = [
     "# FeedCourier — Complete Documentation",
     "",
-    "> Canonical documentation source: https://feedcourier.ellery.me",
+    `> Official website: ${PORTAL_ORIGIN}/`,
+    `> Canonical documentation source: ${SITE_ORIGIN}`,
     "> License: AGPL-3.0 | Repository: https://github.com/ElleryHe/FeedCourier",
     "",
   ];

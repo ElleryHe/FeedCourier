@@ -90,6 +90,8 @@ jobs:
                   echo "${SITE_ORIGIN}/" >> "${URLS_FILE}"
                 elif [[ "${rel}" == "zh/index" ]]; then
                   echo "${SITE_ORIGIN}/zh/" >> "${URLS_FILE}"
+                elif [[ "${rel}" == */index ]]; then
+                  echo "${SITE_ORIGIN}/${rel%index}" >> "${URLS_FILE}"
                 else
                   echo "${SITE_ORIGIN}/${rel}" >> "${URLS_FILE}"
                 fi

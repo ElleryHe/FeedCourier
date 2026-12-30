@@ -23,21 +23,20 @@ Consolidated directly from `feedcourier-site/public/styles.css` and `docs/.vitep
 - **Hairline Border (`#e4e4e7` · `--border`)** · Dark: **Carbon Hairline (`#27272a`)** — `1px` borders on headers, cards, secondary buttons, code containers, and footers.
 - **Terminal Chrome (`#18181b` · `--code-bg`)** · Dark: **Deep Terminal (`#121215`)** — Always-dark Quick Start Docker snippet card with `#f4f4f5` / `#e4e4e7` monospaced command text.
 
-### Brand & Interactive
-- **Signal Emerald (`#10b981` · `--brand` / `--vp-c-brand-1`)** · Dark: **Luminous Emerald (`#34d399`)** — Primary CTA fill, brand gradient start, card hover border highlight, and active documentation links.
-- **Emerald Strong (`#059669` · `--brand-strong` / `--vp-c-brand-2`)** · Dark: **Signal Emerald (`#10b981`)** — Primary CTA hover fill, eyebrow text, section links, and uppercase card tags on light surfaces (ensuring AA contrast).
-- **Emerald Deep (`#047857` · `--vp-c-brand-3`)** — Pressed/deep documentation accent.
-- **Emerald Glow (`rgba(16, 185, 129, 0.12–0.14)` · `--brand-soft` / `--vp-c-brand-soft`)** · Dark: `rgba(52, 211, 153, 0.14–0.16)` — Top hero ambient radial backdrop, eyebrow pill fill, and built-in plugin badge background.
+### Brand & Interactive (WCAG 2.1 AA ≥ 4.5:1)
+- **Emerald Primary CTA & Text (`#047857` · `--brand-cta` / `--brand-strong` / `--vp-c-brand-1`)** · Dark: **Luminous Emerald (`#34d399` with `#09090b` button ink)** — Light primary CTA fill (`5.48:1` white text), hover `#065f46` (`7.68:1`), eyebrow/card tags, hero gradient, and VitePress active documentation links (`5.25:1` on `#fafafa`).
+- **Signal Emerald Accent (`#10b981` · `--brand`)** · Dark: **Luminous Emerald (`#34d399`)** — Decorative brand mark pulse, hover border accents, release status dot, and dark-mode primary button hover (`#10b981` with `#09090b` text, `7.84:1`).
+- **Emerald Deep (`#064e3b` · `--vp-c-brand-3`)** — Pressed/deep documentation accent.
+- **Emerald Glow (`rgba(16, 185, 129, 0.12)` · `--brand-soft` / `rgba(4, 120, 87, 0.12)` `--vp-c-brand-soft`)** · Dark: `rgba(52, 211, 153, 0.14–0.16)` — Top hero ambient radial backdrop and eyebrow pill fill.
 
 ### Typography & Text Hierarchy
 - **Ink Charcoal (`#18181b` · `--text`)** · Dark: **Chalk White (`#fafafa`)** — Hero headlines, section headers, brand wordmark, and primary card titles.
-- **Slate Body (`#52525b` · `--text-secondary`)** · Dark: **Mist Gray (`#a1a1aa`)** — Hero lead copy, capability card descriptions, top navigation links, and docs secondary text.
-- **Muted Zinc (`#71717a` · `--text-muted`)** — Footer copyright, snippet header labels, and subtle metadata.
+- **Slate Body (`#52525b` · `--text-secondary`, `--text-muted` light)** · Dark: **Mist Gray (`#a1a1aa` · `--text-secondary`, `--text-muted` dark)** — Hero lead copy, capability card descriptions, top navigation links, and WCAG AA footer metadata (`7.76:1` on `#09090b`).
 
-### Functional / Marketplace Badge Accents (Docs)
-- **Built-in Plugin (`#10b981` on `rgba(16, 185, 129, 0.14)`)** — Core bundled plugins (`Link Rewrite`).
-- **External / JS Plugin (`#3b82f6` on `rgba(59, 130, 246, 0.14)`)** — Marketplace JS plugins (`ntfy`, `Bark`).
-- **Roadmap / Permission Cue (`#d97706` on `rgba(245, 158, 11, 0.16)`)** — Coming-soon badges and network-permission tags (`.fc-tag-perm`).
+### Functional / Marketplace Badge Accents (Docs · WCAG AA Light / Dark)
+- **Built-in Plugin**: `#047857` on `#ecfdf5` (light) / `#34d399` on `rgba(2, 44, 34, 0.7)` (dark) — Core bundled plugins (`Link Rewrite`).
+- **External / JS Plugin**: `#0369a1` on `#f0f9ff` (light) / `#38bdf8` on `rgba(8, 47, 73, 0.7)` (dark) — Marketplace JS plugins (`ntfy`, `Bark`).
+- **Roadmap / Permission Cue**: `#92400e` on `#fffbeb` (light) / `#fcd34d` on `rgba(69, 26, 3, 0.7)` (dark) — Coming-soon badges and network-permission tags (`.fc-tag-perm`).
 
 ## 3. Typography Rules
 
