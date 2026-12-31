@@ -115,6 +115,7 @@ before(async () => {
   });
   utilsMod = await vite.ssrLoadModule("/src/lib/utils.ts");
   i18nMod = await vite.ssrLoadModule("/src/i18n/index.tsx");
+  await i18nMod.initI18n();
   toastMod = await vite.ssrLoadModule("/src/components/ui/toast.tsx");
   tasksViewMod = await vite.ssrLoadModule("/src/views/TasksView.tsx");
 });

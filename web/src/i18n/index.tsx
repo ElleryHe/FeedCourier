@@ -124,6 +124,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     () => catalogCache.get(activeLocale) ?? null,
   );
   const [loadFailed, setLoadFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
   const requestIdRef = useRef(0);
 
   useEffect(() => {
@@ -145,7 +146,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [locale, messages]);
+  }, [locale, messages, retryNonce]);
 
   const applyLocale = useCallback((next: Locale) => {
     const requestId = ++requestIdRef.current;
@@ -221,7 +222,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
             type="button"
             onClick={() => {
               setLoadFailed(false);
-              setMessages(null);
+              setRetryNonce((n) => n + 1);
             }}
             className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
           >
