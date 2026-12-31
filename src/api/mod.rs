@@ -20,7 +20,7 @@ use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Pr
 use tower_http::trace::TraceLayer;
 
 use crate::config::AppConfig;
-use crate::crypto::{MasterKey, hash_password};
+use crate::crypto::{MasterKey, hash_password_async};
 use crate::db::Database;
 use crate::db::models::{
     SETTING_ADMIN_PASSWORD_HASH, SETTING_ADMIN_USERNAME, SETTING_LOCALE,
@@ -307,7 +307,7 @@ pub async fn bootstrap_env_settings(config: &AppConfig, db: &Database) -> AppRes
     if let Some(ref admin_pw) = config.admin_password
         && !admin_pw.is_empty()
     {
-        let phc = hash_password(admin_pw)?;
+        let phc = hash_password_async(admin_pw).await?;
         db.set_setting_typed(SETTING_ADMIN_PASSWORD_HASH, &phc)
             .await?;
     }

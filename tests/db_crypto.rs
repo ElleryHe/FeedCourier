@@ -14,7 +14,7 @@ use feedcourier::channels::{
 use feedcourier::config::AppConfig;
 use feedcourier::crypto::{
     MasterKey, NONCE_LEN, TAG_LEN, generate_mcp_token, generate_session_token, hash_password,
-    hash_token, sha256_hex, verify_password,
+    hash_password_async, hash_token, sha256_hex, verify_password, verify_password_async,
 };
 use feedcourier::db::Database;
 use feedcourier::db::models::{
@@ -157,6 +157,74 @@ fn argon2id_password_and_sha256_token_helpers() {
     assert!(mcp_raw.starts_with("fcm_adm_"));
     assert_eq!(mcp_hash, hash_token(&mcp_raw));
     assert_eq!(mcp_prefix, &mcp_raw[..12]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn argon2id_async_helpers_do_not_block_single_worker_runtime() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    assert!(
+        hash_password_async("").await.is_err(),
+        "empty password must fail fast"
+    );
+
+    let phc = hash_password_async("correct-horse-battery-staple")
+        .await
+        .expect("async hash");
+    assert!(phc.starts_with("$argon2id$v=19$"));
+    assert!(
+        verify_password_async("correct-horse-battery-staple", &phc)
+            .await
+            .expect("async verify right")
+    );
+    assert!(
+        !verify_password_async("wrong-password", &phc)
+            .await
+            .expect("async verify wrong")
+    );
+    assert!(
+        verify_password_async("correct-horse-battery-staple", "not-a-valid-phc")
+            .await
+            .is_err(),
+        "malformed PHC hash must fail"
+    );
+
+    // Spawn more concurrent verifications than the semaphore concurrency cap (4) on a 1-worker
+    // runtime and verify a fast timer task completes without waiting for Argon2id to finish.
+    let total_tasks = 6usize;
+    let completed = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::with_capacity(total_tasks);
+    for _ in 0..total_tasks {
+        let hash = phc.clone();
+        let completed_clone = Arc::clone(&completed);
+        handles.push(tokio::spawn(async move {
+            let ok = verify_password_async("correct-horse-battery-staple", &hash)
+                .await
+                .expect("concurrent verify");
+            completed_clone.fetch_add(1, Ordering::Release);
+            ok
+        }));
+    }
+
+    // Yield once so the spawned verification tasks begin polling and enter `spawn_blocking`.
+    tokio::task::yield_now().await;
+
+    let timer_handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    });
+    timer_handle.await.expect("timer task completed");
+    let done_when_timer_finished = completed.load(Ordering::Acquire);
+    assert!(
+        done_when_timer_finished < total_tasks,
+        "timer task should complete before all {total_tasks} Argon2id tasks finish (completed={done_when_timer_finished})"
+    );
+
+    for handle in handles {
+        assert!(handle.await.expect("join verify task"));
+    }
+    assert_eq!(completed.load(Ordering::Acquire), total_tasks);
 }
 
 #[tokio::test]
