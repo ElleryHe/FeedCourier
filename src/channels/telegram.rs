@@ -235,6 +235,7 @@ pub trait MediaStreamFetcher: Send + Sync {
 pub struct DefaultMediaStreamFetcher {
     direct_client: reqwest::Client,
     proxy_url: Option<String>,
+    proxied_client: Arc<RwLock<Option<(String, Duration, reqwest::Client)>>>,
     allow_private_for_tests: bool,
     spool_dir: PathBuf,
     in_memory_threshold: usize,
@@ -286,6 +287,7 @@ impl DefaultMediaStreamFetcher {
         Self {
             direct_client,
             proxy_url,
+            proxied_client: Arc::new(RwLock::new(None)),
             allow_private_for_tests,
             spool_dir: std::env::temp_dir().join("feedcourier_tmp_media"),
             in_memory_threshold: IN_MEMORY_SPOOL_THRESHOLD,
@@ -305,15 +307,36 @@ impl DefaultMediaStreamFetcher {
                             .to_owned(),
                     )
                 })?;
+            if let Ok(guard) = self.proxied_client.read()
+                && let Some((cached_proxy, cached_timeout, client)) = guard.as_ref()
+                && cached_proxy == raw_proxy
+                && *cached_timeout == MEDIA_STREAM_TOTAL_TIMEOUT
+            {
+                return Ok(client.clone());
+            }
             let proxy = reqwest::Proxy::all(raw_proxy)
                 .map_err(|err| AppError::Config(format!("invalid outbound proxy URL: {err}")))?;
-            return reqwest::Client::builder()
+            let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(MEDIA_STREAM_TOTAL_TIMEOUT)
                 .connect_timeout(Duration::from_secs(15))
                 .proxy(proxy)
                 .build()
-                .map_err(|err| AppError::Upstream(format!("proxy client build error: {err}")));
+                .map_err(|err| AppError::Upstream(format!("proxy client build error: {err}")))?;
+            if let Ok(mut guard) = self.proxied_client.write() {
+                if let Some((cached_proxy, cached_timeout, existing)) = guard.as_ref()
+                    && cached_proxy == raw_proxy
+                    && *cached_timeout == MEDIA_STREAM_TOTAL_TIMEOUT
+                {
+                    return Ok(existing.clone());
+                }
+                *guard = Some((
+                    raw_proxy.to_owned(),
+                    MEDIA_STREAM_TOTAL_TIMEOUT,
+                    client.clone(),
+                ));
+            }
+            return Ok(client);
         }
         Ok(self.direct_client.clone())
     }
@@ -638,6 +661,7 @@ impl MediaStreamFetcher for DefaultMediaStreamFetcher {
 pub struct TelegramSender {
     api_client: reqwest::Client,
     proxy_url: Option<String>,
+    proxied_client: Arc<RwLock<Option<(String, Duration, reqwest::Client)>>>,
     media_fetcher: Arc<dyn MediaStreamFetcher>,
     upload_semaphore: Arc<Semaphore>,
     per_host_fetch_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
@@ -710,6 +734,7 @@ impl TelegramSender {
         Self {
             api_client,
             proxy_url,
+            proxied_client: Arc::new(RwLock::new(None)),
             media_fetcher,
             upload_semaphore: Arc::clone(&GLOBAL_MEDIA_UPLOAD_SEMAPHORE),
             per_host_fetch_semaphores: Arc::new(Mutex::new(HashMap::new())),
@@ -893,6 +918,13 @@ impl TelegramSender {
             if !remote_proxy_dns && let Some(host) = parsed.host_str() {
                 self.ssrf_resolver.resolve_and_validate(host).await?;
             }
+            if let Ok(guard) = self.proxied_client.read()
+                && let Some((cached_proxy, cached_timeout, client)) = guard.as_ref()
+                && cached_proxy == raw_proxy
+                && *cached_timeout == DEFAULT_HTTP_TIMEOUT
+            {
+                return Ok(client.clone());
+            }
             let proxy = reqwest::Proxy::all(raw_proxy)
                 .map_err(|err| AppError::Config(format!("invalid Telegram proxy URL: {err}")))?;
             // Do NOT attach `self.ssrf_resolver` here: when a proxy is configured, `reqwest`
@@ -902,14 +934,26 @@ impl TelegramSender {
             // Bot API URL was already validated above via `policy.validate_url_hop` and (for
             // local-DNS proxies) `self.ssrf_resolver.resolve_and_validate`, matching
             // `ProtectedHttpClient::ssrf_proxied`.
-            return reqwest::Client::builder()
+            let client = reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(DEFAULT_HTTP_TIMEOUT)
                 .connect_timeout(Duration::from_secs(15))
                 .proxy(proxy)
                 .build()
-                .map_err(|err| AppError::Upstream(format!("Telegram proxy client failed: {err}")));
+                .map_err(|err| {
+                    AppError::Upstream(format!("Telegram proxy client failed: {err}"))
+                })?;
+            if let Ok(mut guard) = self.proxied_client.write() {
+                if let Some((cached_proxy, cached_timeout, existing)) = guard.as_ref()
+                    && cached_proxy == raw_proxy
+                    && *cached_timeout == DEFAULT_HTTP_TIMEOUT
+                {
+                    return Ok(existing.clone());
+                }
+                *guard = Some((raw_proxy.to_owned(), DEFAULT_HTTP_TIMEOUT, client.clone()));
+            }
+            return Ok(client);
         }
 
         Ok(self.api_client.clone())
@@ -5973,6 +6017,289 @@ mod v034_media_tests {
         println!(
             "Fetched all 5 Pixiv PNGs concurrently ({total_bytes} bytes total) in {:.2}s",
             elapsed.as_secs_f64()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proxied_client_cache_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    struct KeepAliveTestProxy {
+        proxy_url: String,
+        connections: Arc<AtomicUsize>,
+        requests: Arc<AtomicUsize>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for KeepAliveTestProxy {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn spawn_keepalive_test_proxy(
+        content_type: &'static str,
+        body: &'static [u8],
+    ) -> KeepAliveTestProxy {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test proxy");
+        let addr = listener.local_addr().expect("local proxy addr");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let connections_bg = Arc::clone(&connections);
+        let requests_bg = Arc::clone(&requests);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                connections_bg.fetch_add(1, Ordering::SeqCst);
+                let req_counter = Arc::clone(&requests_bg);
+                tokio::spawn(async move {
+                    let _ = stream.set_nodelay(true);
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let mut response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    response.extend_from_slice(body);
+                    loop {
+                        let header_end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                            match stream.read(&mut tmp).await {
+                                Ok(0) | Err(_) => break None,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        };
+                        let Some(header_end) = header_end else {
+                            break;
+                        };
+
+                        let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+                        let content_length = headers_str
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+
+                        let total_len = header_end + content_length;
+                        while buf.len() < total_len {
+                            match stream.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        buf.drain(..total_len);
+
+                        req_counter.fetch_add(1, Ordering::SeqCst);
+                        if stream.write_all(&response).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        KeepAliveTestProxy {
+            proxy_url: format!("http://{addr}"),
+            connections,
+            requests,
+            handle,
+        }
+    }
+
+    fn test_telegram_cfg(api_base_url: &str) -> TelegramChannelConfig {
+        TelegramChannelConfig {
+            bot_token: "123456:test-token".to_owned(),
+            api_base_url: Some(api_base_url.to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_sender_reuses_cached_proxied_client_and_keepalive_connection() {
+        let proxy = spawn_keepalive_test_proxy(
+            "application/json",
+            br#"{"ok":true,"result":{"id":42,"title":"Cached Proxy Chat"}}"#,
+        )
+        .await;
+        let sender = TelegramSender::with_proxy_and_fetcher(
+            Some(format!("  {}  ", proxy.proxy_url)),
+            Arc::new(DefaultMediaStreamFetcher::new()),
+        )
+        .with_ssrf_allowlist(&["127.0.0.1/32"])
+        .expect("allowlist 127.0.0.1/32");
+        let cloned_sender = sender.clone();
+        let cfg = test_telegram_cfg("http://127.0.0.1:18080");
+
+        let started = Instant::now();
+        for idx in 0..10 {
+            let active = if idx % 2 == 0 {
+                &sender
+            } else {
+                &cloned_sender
+            };
+            let title = active
+                .get_chat_name(&cfg, "-1001234567890", true)
+                .await
+                .expect("proxied get_chat_name should succeed");
+            assert_eq!(title.as_deref(), Some("Cached Proxy Chat"));
+        }
+        let elapsed = started.elapsed();
+        let conn_count = proxy.connections.load(Ordering::SeqCst);
+        let req_count = proxy.requests.load(Ordering::SeqCst);
+        eprintln!(
+            "TelegramSender proxied benchmark: requests={req_count}, tcp_connections={conn_count}, elapsed_ms={:.2}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+
+        assert_eq!(req_count, 10);
+        assert_eq!(
+            conn_count, 1,
+            "sequential proxied Bot API calls across cloned TelegramSenders must reuse 1 keep-alive TCP connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_media_stream_fetcher_reuses_cached_proxied_client_and_keepalive_connection() {
+        let proxy = spawn_keepalive_test_proxy("image/png", b"fake-png-payload").await;
+        let fetcher =
+            DefaultMediaStreamFetcher::with_proxy(Some(format!("  {}  ", proxy.proxy_url)))
+                .with_allow_private_for_tests(true);
+        let cloned_fetcher = fetcher.clone();
+
+        let started = Instant::now();
+        for idx in 0..10 {
+            let active = if idx % 2 == 0 {
+                &fetcher
+            } else {
+                &cloned_fetcher
+            };
+            let fetched = active
+                .fetch_media("http://127.0.0.1:18080/sample.png", 1024, true)
+                .await
+                .expect("proxied fetch_media should succeed");
+            assert_eq!(fetched.bytes.as_ref(), b"fake-png-payload");
+        }
+        let elapsed = started.elapsed();
+        let conn_count = proxy.connections.load(Ordering::SeqCst);
+        let req_count = proxy.requests.load(Ordering::SeqCst);
+        eprintln!(
+            "DefaultMediaStreamFetcher proxied benchmark: requests={req_count}, tcp_connections={conn_count}, elapsed_ms={:.2}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+
+        assert_eq!(req_count, 10);
+        assert_eq!(
+            conn_count, 1,
+            "sequential proxied media fetches across cloned DefaultMediaStreamFetchers must reuse 1 keep-alive TCP connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxied_client_validation_config_and_ssrf_errors_preserved() {
+        let cfg = test_telegram_cfg("http://127.0.0.1:18080");
+        let method_url = api_method_url(&cfg, "getMe");
+
+        // 1. Missing or blank proxy URL -> AppError::Validation
+        for missing in [None, Some("   ".to_owned())] {
+            let sender = TelegramSender::with_proxy_and_fetcher(
+                missing.clone(),
+                Arc::new(DefaultMediaStreamFetcher::new()),
+            )
+            .with_ssrf_allowlist(&["127.0.0.1/32"])
+            .expect("allowlist");
+            let err = sender
+                .validated_bot_client(&cfg, &method_url, true)
+                .await
+                .expect_err("missing proxy must fail");
+            assert!(
+                matches!(err, AppError::Validation(_)),
+                "expected Validation error, got {err:?}"
+            );
+
+            let fetcher = DefaultMediaStreamFetcher::with_proxy(missing);
+            let err = fetcher
+                .client_for(true)
+                .expect_err("missing proxy on fetcher must fail");
+            assert!(
+                matches!(err, AppError::Validation(_)),
+                "expected Validation error, got {err:?}"
+            );
+        }
+
+        // 2. Invalid proxy URL or unsupported scheme -> AppError::Config on every attempt
+        for bad_proxy in ["://not-a-valid-url", "ftp://127.0.0.1:8080"] {
+            let sender = TelegramSender::with_proxy_and_fetcher(
+                Some(bad_proxy.to_owned()),
+                Arc::new(DefaultMediaStreamFetcher::new()),
+            )
+            .with_ssrf_allowlist(&["127.0.0.1/32"])
+            .expect("allowlist");
+            for _ in 0..2 {
+                let err = sender
+                    .validated_bot_client(&cfg, &method_url, true)
+                    .await
+                    .expect_err("invalid proxy must fail");
+                assert!(
+                    matches!(err, AppError::Config(_)),
+                    "expected Config error for '{bad_proxy}', got {err:?}"
+                );
+            }
+        }
+
+        let bad_fetcher =
+            DefaultMediaStreamFetcher::with_proxy(Some("://not-a-valid-url".to_owned()));
+        for _ in 0..2 {
+            let err = bad_fetcher
+                .client_for(true)
+                .expect_err("invalid proxy on fetcher must fail");
+            assert!(
+                matches!(err, AppError::Config(_)),
+                "expected Config error, got {err:?}"
+            );
+        }
+
+        // 3. SSRF checks still block disallowed Bot API targets even after proxied client is cached
+        let sender = TelegramSender::with_proxy_and_fetcher(
+            Some("http://127.0.0.1:18081".to_owned()),
+            Arc::new(DefaultMediaStreamFetcher::new()),
+        )
+        .with_ssrf_allowlist(&["127.0.0.1/32"])
+        .expect("allowlist");
+        sender
+            .validated_bot_client(&cfg, &method_url, true)
+            .await
+            .expect("allowed target should warm proxied client cache");
+
+        let metadata_cfg = test_telegram_cfg("http://169.254.169.254");
+        let metadata_url = api_method_url(&metadata_cfg, "getMe");
+        let err = sender
+            .validated_bot_client(&metadata_cfg, &metadata_url, true)
+            .await
+            .expect_err("cloud metadata IP must remain blocked even with cached proxied client");
+        assert!(
+            matches!(err, AppError::SsrfBlocked(_)),
+            "expected SsrfBlocked error, got {err:?}"
         );
     }
 }
