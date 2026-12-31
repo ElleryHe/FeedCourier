@@ -10,6 +10,7 @@ interface ErrorBoundaryCoreProps {
   description: string;
   retryLabel: string;
   reloadLabel: string;
+  onRetry?: () => void;
 }
 
 interface ErrorBoundaryCoreState {
@@ -44,6 +45,7 @@ class ErrorBoundaryCore extends Component<
   }
 
   private handleRetry = () => {
+    this.props.onRetry?.();
     this.setState({ hasError: false, errorMessage: null });
   };
 
@@ -104,11 +106,13 @@ class ErrorBoundaryCore extends Component<
 export interface ErrorBoundaryProps {
   children: ReactNode;
   scope?: "root" | "section";
+  onRetry?: () => void;
 }
 
 export function ErrorBoundary({
   children,
   scope = "section",
+  onRetry,
 }: ErrorBoundaryProps) {
   const { m } = useI18n();
   return (
@@ -118,6 +122,7 @@ export function ErrorBoundary({
       description={m.common.errorBoundaryDesc}
       retryLabel={m.common.retry}
       reloadLabel={m.common.reloadPage}
+      onRetry={onRetry}
     >
       {children}
     </ErrorBoundaryCore>
