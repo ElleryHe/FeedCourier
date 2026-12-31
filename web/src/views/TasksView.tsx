@@ -20,7 +20,7 @@ import {
   Rss,
   Trash2,
 } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { api } from "@/api/client";
 import type {
   DeleteTasksRequest,
@@ -49,6 +49,7 @@ import {
 import { useToast } from "@/components/ui/toast";
 import { useI18n } from "@/i18n";
 import type { Messages } from "@/i18n/en";
+import { useMediaQuery } from "@/lib/useMediaQuery";
 import {
   cn,
   copyToClipboard,
@@ -57,6 +58,8 @@ import {
   formatRelativeTime,
   isValidHttpUrl,
 } from "@/lib/utils";
+
+const EMPTY_TASKS: DeliveryTaskDto[] = [];
 
 export interface TasksViewProps {
   initialStatusFilter?: TaskStatus | "all";
@@ -1049,6 +1052,7 @@ export function TasksView({ initialStatusFilter = "all" }: TasksViewProps) {
   const { m } = useI18n();
   const toast = useToast();
   const queryClient = useQueryClient();
+  const isDesktop = useMediaQuery("(min-width: 1024px)");
 
   const [statusFilter, setStatusFilter] = useState<TaskStatus | "all">(
     initialStatusFilter,
@@ -1153,7 +1157,7 @@ export function TasksView({ initialStatusFilter = "all" }: TasksViewProps) {
     ignoreMutation.isPending ||
     deleteMutation.isPending;
 
-  const tasks = tasksQuery.data ?? [];
+  const tasks = tasksQuery.data ?? EMPTY_TASKS;
   const deadLetterCount =
     overviewQuery.data?.tasks.dead_letter ??
     tasks.filter((t) => t.status === "dead_letter").length;
@@ -1161,17 +1165,27 @@ export function TasksView({ initialStatusFilter = "all" }: TasksViewProps) {
     overviewQuery.data?.tasks.ignored ??
     tasks.filter((t) => t.status === "ignored").length;
 
-  const selectableTasks = tasks.filter(canDeleteTask);
-  const selectedTasks = selectableTasks.filter((t) =>
-    selectedIds.includes(t.id),
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectableTasks = useMemo(
+    () => tasks.filter(canDeleteTask),
+    [tasks],
   );
-  const visibleSelectedIds = selectedTasks.map((t) => t.id);
-  const selectedRetryableIds = selectedTasks
-    .filter(canRetryTask)
-    .map((t) => t.id);
-  const selectedIgnorableIds = selectedTasks
-    .filter(canIgnoreTask)
-    .map((t) => t.id);
+  const selectedTasks = useMemo(
+    () => selectableTasks.filter((t) => selectedIdSet.has(t.id)),
+    [selectableTasks, selectedIdSet],
+  );
+  const visibleSelectedIds = useMemo(
+    () => selectedTasks.map((t) => t.id),
+    [selectedTasks],
+  );
+  const selectedRetryableIds = useMemo(
+    () => selectedTasks.filter(canRetryTask).map((t) => t.id),
+    [selectedTasks],
+  );
+  const selectedIgnorableIds = useMemo(
+    () => selectedTasks.filter(canIgnoreTask).map((t) => t.id),
+    [selectedTasks],
+  );
   const allSelectableSelected =
     selectableTasks.length > 0 &&
     visibleSelectedIds.length === selectableTasks.length;
@@ -1382,10 +1396,9 @@ export function TasksView({ initialStatusFilter = "all" }: TasksViewProps) {
           title={m.tasks.emptyTitle}
           description={m.tasks.emptyDesc}
         />
-      ) : (
-        <>
-          {/* Desktop fixed-layout table (>= lg, zero horizontal scroll) */}
-          <Card className="hidden overflow-hidden lg:block">
+      ) : isDesktop ? (
+          /* Desktop fixed-layout table (>= lg, zero horizontal scroll) */
+          <Card className="overflow-hidden" data-testid="tasks-desktop-table">
             <table className="w-full table-fixed text-left text-xs">
               <colgroup>
                 <col className="w-9" />
@@ -1445,7 +1458,7 @@ export function TasksView({ initialStatusFilter = "all" }: TasksViewProps) {
                         {canDelete && (
                           <input
                             type="checkbox"
-                            checked={selectedIds.includes(task.id)}
+                            checked={selectedIdSet.has(task.id)}
                             onChange={() => toggleSelect(task.id)}
                             aria-label={m.tasks.selectTaskAria(task.id)}
                             className="mt-0.5 accent-zinc-900 dark:accent-emerald-500"
@@ -1709,9 +1722,9 @@ export function TasksView({ initialStatusFilter = "all" }: TasksViewProps) {
               </tbody>
             </table>
           </Card>
-
-          {/* Compact vertical cards for smaller viewports (< lg) */}
-          <div className="space-y-2.5 lg:hidden">
+      ) : (
+          /* Compact vertical cards for smaller viewports (< lg) */
+          <div className="space-y-2.5" data-testid="tasks-mobile-cards">
             {tasks.map((task) => {
               const badge = statusBadge(task, m);
               const isPartialWarning = Boolean(badge.warning);
@@ -1726,7 +1739,7 @@ export function TasksView({ initialStatusFilter = "all" }: TasksViewProps) {
                     {canDelete && (
                       <input
                         type="checkbox"
-                        checked={selectedIds.includes(task.id)}
+                        checked={selectedIdSet.has(task.id)}
                         onChange={() => toggleSelect(task.id)}
                         aria-label={m.tasks.selectTaskAria(task.id)}
                         className="mt-1 shrink-0 accent-zinc-900 dark:accent-emerald-500"
@@ -1965,7 +1978,6 @@ export function TasksView({ initialStatusFilter = "all" }: TasksViewProps) {
               );
             })}
           </div>
-        </>
       )}
 
       {/* Task Diagnostic, RSS Entry & Checkpoint Inspector Modal */}

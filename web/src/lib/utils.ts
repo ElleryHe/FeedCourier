@@ -30,21 +30,36 @@ function parseDateValue(val: string | number | null | undefined): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+const DATE_TIME_FORMAT_OPTIONS: Intl.DateTimeFormatOptions = {
+  year: "numeric",
+  month: "short",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+};
+
+const dateTimeFormatters = new Map<"en-US" | "zh-CN", Intl.DateTimeFormat>();
+
+function getDateTimeFormatter(
+  locale: "en-US" | "zh-CN",
+): Intl.DateTimeFormat {
+  let formatter = dateTimeFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, DATE_TIME_FORMAT_OPTIONS);
+    dateTimeFormatters.set(locale, formatter);
+  }
+  return formatter;
+}
+
 export function formatDateTime(
   value: string | number | null | undefined,
 ): string {
   const d = parseDateValue(value);
   if (!d) return value ? String(value) : "—";
-  const locale = getCurrentLocale();
-  return d.toLocaleString(locale === "zh-CN" ? "zh-CN" : "en-US", {
-    year: "numeric",
-    month: "short",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
+  const locale = getCurrentLocale() === "zh-CN" ? "zh-CN" : "en-US";
+  return getDateTimeFormatter(locale).format(d);
 }
 
 export function formatRelativeTime(
