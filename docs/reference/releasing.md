@@ -4,7 +4,7 @@ description: "CI/CD and release pipeline reference for FeedCourier covering GitH
 
 # Release & CI/CD Pipeline
 
-FeedCourier uses two GitHub Actions workflows—**CI** (`.github/workflows/ci.yml`) and **Release** (`.github/workflows/release.yml`)—to run automated checks, verify internal documentation links, compile multi-platform binaries, and publish multi-architecture Docker Hub images.
+FeedCourier uses five GitHub Actions workflows—**CI** (`.github/workflows/ci.yml`), **Release** (`.github/workflows/release.yml`), **Main PR Guard** (`.github/workflows/main-pr-guard.yml`), **Back-Merge Sync** (`.github/workflows/sync-main-to-develop.yml`), and **IndexNow** (`.github/workflows/indexnow.yml`)—to run automated checks, enforce `develop → main` release discipline, verify internal documentation links, compile multi-platform binaries, publish multi-architecture Docker Hub images, and notify search engines on docs updates.
 
 ---
 
@@ -14,7 +14,7 @@ Every push to `main` or `develop` and every pull request runs:
 
 1. **Frontend Verification (`web/`)**:
    - `pnpm --dir web install --frozen-lockfile`
-   - `pnpm --dir web exec tsc --noEmit` (TypeScript typecheck)
+   - `pnpm --dir web run typecheck` (`tsc -b --noEmit` TypeScript project-references check)
    - `pnpm --dir web build` (produces `web/dist` for `rust-embed`)
 2. **Documentation Build & Link Verification (`docs/`)**:
    - `pnpm --dir docs install --frozen-lockfile`
@@ -101,7 +101,7 @@ When preparing a new release (e.g., merging `develop` into `main`), keep all ver
    - `CHANGELOG.md` (add the matching `## [<version>] - YYYY-MM-DD` section and comparison links)
 2. **Run local verification checks on `develop`**:
    ```bash
-   pnpm --dir web exec tsc --noEmit && pnpm --dir web build
+   pnpm --dir web run typecheck && pnpm --dir web build
    pnpm --dir docs build
    cargo fmt --all -- --check
    cargo clippy --all-targets --locked -- -D warnings
@@ -113,7 +113,7 @@ When preparing a new release (e.g., merging `develop` into `main`), keep all ver
 
 ## Documentation Site Deployment (`feedcourier.ellery.me`)
 
-The bilingual VitePress documentation site in `docs/` deploys to **Cloudflare Workers Static Assets** via `docs/wrangler.jsonc`:
+The bilingual VitePress documentation site in `docs/` deploys to **Cloudflare Workers Static Assets** via `docs/wrangler.jsonc`, and `.github/workflows/indexnow.yml` submits changed documentation URLs to IndexNow on pushes to `main`:
 
 | Setting | Value |
 | :--- | :--- |

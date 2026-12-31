@@ -671,6 +671,8 @@ export const zhCN: Messages = {
         maxJitterLabel: "最大随机抖动（秒）",
         hourlyQuotaLabel: "每小时配额（可选）",
         dailyQuotaLabel: "每日配额（可选）",
+        pluginPrefillNote: (pluginName: string) =>
+          `下方配额已按「${pluginName}」推荐速率限制自动预填，手动修改任意字段即可覆盖。`,
         proxyLabel: "使用出站代理",
         proxyDesc:
           "该账号下所有目的地（Telegram / Notion / 插件通道公网域名）的 API 请求均通过全局 HTTP / SOCKS5 代理发送。",
@@ -803,10 +805,13 @@ export const zhCN: Messages = {
       linkPreviewDesc:
         "允许 Telegram 在快讯卡片消息下方渲染原文网页的预览卡片。",
       showReadOriginalLabel: "显示「阅读原文」按钮",
+      showReadOriginalMediaLabel: "附带说明文字与「阅读原文」链接",
       showReadOriginalDesc:
         "关闭后，富文本与快讯卡片模式将隐藏底部「阅读原文」按钮；媒体模式将切换为严格纯媒体发出（不附带作者、首句与原文链接，且自动跳过无媒体文章）。",
       showReadOriginalMediaDesc:
         "关闭后将以严格纯媒体形式发出：不附带作者名、截取首句与跳转链接；遇到 0 媒体纯文本文章自动静默跳过，失败媒体不降级发送文字链接。",
+      pureMediaActiveWarning:
+        "当前为纯媒体模式：不附带作者、首句与原文链接；不含图片/视频的纯文本文章将被静默跳过。",
       filtersHeading: "关键词与正则内容过滤（匹配标题 + 清洗后正文）",
       includeKeywordsLabel: "包含关键词（命中任一即通过）",
       includeKeywordsPlaceholder: "留空则不限制…",

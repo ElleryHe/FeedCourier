@@ -15,7 +15,7 @@ description: "在 FeedCourier (v0.3.1+) 中通过 WebUI 插件市场一键安装
 
 ## 沙箱与网络安全边界
 
-- **纯 Rust 进程内沙箱（`boa_engine`）**：每次调用在独立沙箱上下文中执行，完全隔离本地文件系统、环境变量、子进程与原始 Socket。
+- **纯 Rust 进程内沙箱（`boa_engine` 常驻热 Worker 池）**：插件运行在常驻 Worker 线程池（`JsWorkerPool`，全局最多 4 个并发 Worker，空闲 30 秒自动回收）中，每个 Worker 仅首次编译一次 ES 模块并复用 Boa `Context`/`Module`，完全隔离本地文件系统、环境变量、子进程与原始 Socket。每次调用结束后宿主会自动清空 `FcHostState`、冻结 `globalThis.fc` 与 `globalThis.fc.accountState`，并在超时、运行报错或空闲到期时立即销毁 Worker；在 `fc.fetch()` / `fc.fetchImageForUpload()` 等待网络 I/O 期间自动释放 Boa CPU 并发许可，避免慢速接口饿死其他插件。
 - **显式 `allowed_hosts` + 管理员显式提交 `format: "uri"` 策略**：`fc.fetch()` 仅允许请求以下两类目标：
   1. 插件在 `meta.allowed_hosts` 中显式声明的公网域名（例如 `ntfy.sh` 或 `api.day.app`），这些域名会直接展示在插件市场卡片与安装确认弹窗中，并全程经过连接层防 DNS Rebinding SSRF 的 `ProtectedHttpClient`。
   2. **仅由管理员显式提交的非空 `format: "uri"` 字段**所对应的精确 `(scheme, host, port)`（如自建 LAN / Docker 的 `ntfy` 或 `Bark` `server_url`），可精确放行直连而**无需放宽订阅源的全局 `SSRF_ALLOWLIST`**。`format: "uri"` 的 Schema `default` **仅当**其主机名是插件自身 `meta.allowed_hosts` 中声明的公网域名（如 `ntfy.sh`、`api.day.app`）时才允许前后端自动填充，且始终走公网 SSRF 防护（不赋予私网直连豁免）；凡不在 `meta.allowed_hosts` 内的 URI `default` 一律不自动填充（前端仅作灰色 `placeholder` 提示）。同时，插件 `validate()` 返回的 `normalized_config` 不得新增 `format: "uri"` 字段，也不得篡改已有 `format: "uri"` 字段的 `(scheme, host, port)` 源站。

@@ -141,7 +141,7 @@ jobs:
         run: pnpm --dir web install --frozen-lockfile
 
       - name: Typecheck frontend
-        run: pnpm --dir web exec tsc --noEmit
+        run: pnpm --dir web run typecheck
 
       - name: Build production WebUI bundle
         run: pnpm --dir web build

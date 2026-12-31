@@ -2171,6 +2171,13 @@ function ChannelAccountModal({
       ? String(channel.daily_quota)
       : "",
   );
+  const [hourlyQuotaAutoPrefilled, setHourlyQuotaAutoPrefilled] =
+    useState<boolean>(false);
+  const [dailyQuotaAutoPrefilled, setDailyQuotaAutoPrefilled] =
+    useState<boolean>(false);
+  const [prefilledPluginName, setPrefilledPluginName] = useState<string | null>(
+    null,
+  );
   const [useProxy, setUseProxy] = useState<boolean>(
     channel?.kind === "smtp" ? false : (channel?.use_proxy ?? false),
   );
@@ -2246,6 +2253,8 @@ function ChannelAccountModal({
             daily_quota?: number;
           }
         | undefined;
+      let appliedHourly = false;
+      let appliedDaily = false;
       if (rl && typeof rl === "object") {
         if (typeof rl.min_interval_secs === "number" && rl.min_interval_secs >= 0) {
           setMinIntervalSecs(rl.min_interval_secs);
@@ -2253,20 +2262,39 @@ function ChannelAccountModal({
         if (typeof rl.jitter_max_secs === "number" && rl.jitter_max_secs >= 0) {
           setJitterMaxSecs(rl.jitter_max_secs);
         }
-        setHourlyQuota(
-          typeof rl.hourly_quota === "number" && rl.hourly_quota > 0
-            ? String(rl.hourly_quota)
-            : "",
-        );
-        setDailyQuota(
-          typeof rl.daily_quota === "number" && rl.daily_quota > 0
-            ? String(rl.daily_quota)
-            : "",
-        );
+        if (hourlyQuota.trim() === "" || hourlyQuotaAutoPrefilled) {
+          if (typeof rl.hourly_quota === "number" && rl.hourly_quota > 0) {
+            setHourlyQuota(String(rl.hourly_quota));
+            setHourlyQuotaAutoPrefilled(true);
+            appliedHourly = true;
+          } else {
+            setHourlyQuota("");
+            setHourlyQuotaAutoPrefilled(false);
+          }
+        }
+        if (dailyQuota.trim() === "" || dailyQuotaAutoPrefilled) {
+          if (typeof rl.daily_quota === "number" && rl.daily_quota > 0) {
+            setDailyQuota(String(rl.daily_quota));
+            setDailyQuotaAutoPrefilled(true);
+            appliedDaily = true;
+          } else {
+            setDailyQuota("");
+            setDailyQuotaAutoPrefilled(false);
+          }
+        }
       } else {
-        setHourlyQuota("");
-        setDailyQuota("");
+        if (hourlyQuotaAutoPrefilled) {
+          setHourlyQuota("");
+          setHourlyQuotaAutoPrefilled(false);
+        }
+        if (dailyQuotaAutoPrefilled) {
+          setDailyQuota("");
+          setDailyQuotaAutoPrefilled(false);
+        }
       }
+      setPrefilledPluginName(
+        appliedHourly || appliedDaily ? plugin.manifest.name : null,
+      );
       setPluginAcctValues(
         initSchemaFieldValues(
           plugin.manifest.account_schema,
@@ -2281,6 +2309,16 @@ function ChannelAccountModal({
           plugin.manifest.allowed_hosts,
         ),
       );
+    } else {
+      if (hourlyQuotaAutoPrefilled) {
+        setHourlyQuota("");
+        setHourlyQuotaAutoPrefilled(false);
+      }
+      if (dailyQuotaAutoPrefilled) {
+        setDailyQuota("");
+        setDailyQuotaAutoPrefilled(false);
+      }
+      setPrefilledPluginName(null);
     }
     setFormError(null);
   };
@@ -2897,7 +2935,10 @@ function ChannelAccountModal({
                 type="number"
                 min={1}
                 value={hourlyQuota}
-                onChange={(e) => setHourlyQuota(e.target.value)}
+                onChange={(e) => {
+                  setHourlyQuota(e.target.value);
+                  setHourlyQuotaAutoPrefilled(false);
+                }}
                 placeholder={m.common.unlimited}
                 className="mt-1 font-mono text-xs"
               />
@@ -2908,12 +2949,31 @@ function ChannelAccountModal({
                 type="number"
                 min={1}
                 value={dailyQuota}
-                onChange={(e) => setDailyQuota(e.target.value)}
+                onChange={(e) => {
+                  setDailyQuota(e.target.value);
+                  setDailyQuotaAutoPrefilled(false);
+                }}
                 placeholder={m.common.unlimited}
                 className="mt-1 font-mono text-xs"
               />
             </div>
           </div>
+
+          {kind === "plugin" &&
+            prefilledPluginName &&
+            (hourlyQuotaAutoPrefilled || dailyQuotaAutoPrefilled) && (
+              <div
+                role="status"
+                className="flex items-start gap-2 rounded-lg border border-sky-200/80 bg-sky-50/70 px-3 py-2 text-xs text-sky-900 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200"
+              >
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {m.channels.wizard.pacing.pluginPrefillNote(
+                    prefilledPluginName,
+                  )}
+                </span>
+              </div>
+            )}
 
           {kind === "smtp" ? (
             <div className="space-y-3 pt-1">

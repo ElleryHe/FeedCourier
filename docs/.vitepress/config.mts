@@ -41,7 +41,7 @@ const enUserGuideSidebar: DefaultTheme.SidebarItem[] = [
     text: "Plugins",
     items: [
       { text: "Overview & Marketplace", link: "/plugins/" },
-      { text: "JS Plugins (ntfy & Bark)", link: "/plugins/js-plugins" },
+      { text: "JS Plugins (Bluesky, ntfy & Bark)", link: "/plugins/js-plugins" },
       { text: "Link Rewrite (YOURLS)", link: "/plugins/link-rewrite" },
       { text: "Plugin Development", link: "/plugins/development" },
     ],
@@ -99,7 +99,7 @@ const zhUserGuideSidebar: DefaultTheme.SidebarItem[] = [
     text: "插件",
     items: [
       { text: "插件概览与市场", link: "/zh/plugins/" },
-      { text: "JS 插件（ntfy 与 Bark）", link: "/zh/plugins/js-plugins" },
+      { text: "JS 插件（Bluesky、ntfy 与 Bark）", link: "/zh/plugins/js-plugins" },
       { text: "链接替换 (YOURLS)", link: "/zh/plugins/link-rewrite" },
       { text: "插件开发手册", link: "/zh/plugins/development" },
     ],
@@ -366,7 +366,7 @@ export default withMermaid(
             "/reference/": enArchitectureSidebar,
           },
           editLink: {
-            pattern: "https://github.com/ElleryHe/FeedCourier/edit/main/docs/:path",
+            pattern: "https://github.com/ElleryHe/FeedCourier/edit/develop/docs/:path",
             text: "Edit this page on GitHub",
           },
           footer: {
@@ -416,7 +416,7 @@ export default withMermaid(
             "/zh/reference/": zhArchitectureSidebar,
           },
           editLink: {
-            pattern: "https://github.com/ElleryHe/FeedCourier/edit/main/docs/:path",
+            pattern: "https://github.com/ElleryHe/FeedCourier/edit/develop/docs/:path",
             text: "在 GitHub 上编辑此页",
           },
           footer: {
@@ -499,7 +499,7 @@ function generateLlmsArtifacts(siteConfig: SiteConfig): void {
   const llmsIndexLines: string[] = [
     "# FeedCourier",
     "",
-    "> Self-hosted RSS, Atom, and JSON Feed subscription delivery service built with Rust, SQLite, and React. Polls feeds, extracts full text via Readability, filters articles, and delivers them to SMTP Email, Telegram (Bot API 10.4 Rich Message / Compact Card / Media Mode + 2000 MiB Local Bot API spooling), Notion (2026-03-11 Markdown v2), and 1-click sandboxed JS plugins (`ntfy`, `Bark`), with an embedded web console and a Streamable HTTP `/mcp` server.",
+    "> Self-hosted RSS, Atom, and JSON Feed subscription delivery service built with Rust, SQLite, and React. Polls feeds, extracts full text via Readability, filters articles, and delivers them to SMTP Email, Telegram (Bot API 10.4 Rich Message / Compact Card / Media Mode + 2000 MiB Local Bot API spooling), Notion (2026-03-11 Markdown v2), and 1-click sandboxed JS plugins (`Bluesky`, `ntfy`, `Bark`), with an embedded web console and a Streamable HTTP `/mcp` server.",
     "",
     `- Official website: [feedcourier.com](${PORTAL_ORIGIN}/)`,
     `- Complete single-file English documentation for LLMs: [llms-full.txt](${SITE_ORIGIN}/llms-full.txt)`,

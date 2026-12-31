@@ -29,7 +29,7 @@ full CI verification suite locally before opening a pull request:
 ```bash
 # 1. Install dependencies, typecheck, and build the embedded WebUI (web/dist)
 pnpm --dir web install --frozen-lockfile
-pnpm --dir web exec tsc --noEmit
+pnpm --dir web run typecheck
 pnpm --dir web build
 
 # 2. Build VitePress documentation site (if docs/ changed)

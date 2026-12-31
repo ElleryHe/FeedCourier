@@ -4,7 +4,7 @@ description: "FeedCourier 持续集成、自动化发版与文档站部署说明
 
 # 持续集成、自动化发版与文档部署
 
-FeedCourier 使用 GitHub Actions 流水线（`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`）执行代码检查、许可证合规校验、四平台二进制编译与 Docker Hub 多架构镜像构建，并通过 Cloudflare Workers Static Assets 部署中英双语文档站（`feedcourier.ellery.me`）。
+FeedCourier 使用五条 GitHub Actions 流水线——**CI**（`.github/workflows/ci.yml`）、**自动化发版**（`.github/workflows/release.yml`）、**主分支 PR 守卫**（`.github/workflows/main-pr-guard.yml`）、**回合并同步**（`.github/workflows/sync-main-to-develop.yml`）与 **IndexNow 推送**（`.github/workflows/indexnow.yml`）——共同负责代码检查、分支纪律守卫、许可证合规校验、四平台二进制编译、Docker Hub 多架构镜像构建，并通过 Cloudflare Workers Static Assets 部署中英双语文档站（`feedcourier.ellery.me`）。
 
 ---
 
@@ -14,7 +14,7 @@ FeedCourier 使用 GitHub Actions 流水线（`.github/workflows/ci.yml` 与 `.g
 
 1. **WebUI 构建与类型检查（`web`）**：
    - 环境：Node.js 24 + `pnpm` 10（启用 `--frozen-lockfile`）；
-   - 执行 `tsc --noEmit` TypeScript 类型检查与 `pnpm --dir web build` 生产构建，并将生成的 `web/dist` 作为构件上传供 Rust 编译内嵌。
+   - 执行 `pnpm --dir web run typecheck`（`tsc -b --noEmit`）TypeScript 类型检查与 `pnpm --dir web build` 生产构建，并将生成的 `web/dist` 作为构件上传供 Rust 编译内嵌。
 2. **Rust 后端检查与测试（`rust`）**：
    - 下载 `web/dist` 前端静态产物（由 `rust-embed` 内嵌进二进制）；
    - 执行 `cargo fmt --all --check` 格式检查；
@@ -96,7 +96,7 @@ flowchart LR
 2. **在 `develop` 分支执行并确保本地检查全部通过**：
 
 ```bash
-pnpm --dir web exec tsc --noEmit && pnpm --dir web build
+pnpm --dir web run typecheck && pnpm --dir web build
 pnpm --dir docs build
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
@@ -109,7 +109,7 @@ cargo test --all-targets --locked
 
 ## 4. 文档站（`feedcourier.ellery.me`）部署说明
 
-中英双语文档站基于 **VitePress** + **`vitepress-plugin-mermaid`** 构建，托管于 **Cloudflare Workers Static Assets**。
+中英双语文档站基于 **VitePress** + **`vitepress-plugin-mermaid`** 构建，托管于 **Cloudflare Workers Static Assets**，并在文档变更合入 `main` 时通过 `.github/workflows/indexnow.yml` 向 IndexNow 推送更新 URL。
 
 配置文件位于 `docs/wrangler.jsonc`：
 

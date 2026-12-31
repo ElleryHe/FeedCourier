@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   ArrowRight,
   BookOpen,
   Check,
@@ -2051,56 +2052,71 @@ function FeedPreviewModal({
                   </div>
                 )}
 
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  {activeChannel?.kind === "telegram" ? (
-                    <div className="flex flex-wrap items-center gap-4">
-                      <div className="flex items-center gap-2">
-                        <Switch
-                          id="debug-push-show-read-original"
-                          checked={pushShowReadOriginal}
-                          onCheckedChange={setPushShowReadOriginal}
-                        />
-                        <label
-                          htmlFor="debug-push-show-read-original"
-                          className="cursor-pointer text-xs font-medium"
-                          title={
-                            pushMode === "media_mode"
-                              ? m.routes.editor.showReadOriginalMediaDesc
-                              : m.routes.editor.showReadOriginalDesc
-                          }
-                        >
-                          {m.routes.editor.showReadOriginalLabel}
-                        </label>
-                      </div>
-                      {pushMode === "compact_card" && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    {activeChannel?.kind === "telegram" ? (
+                      <div className="flex flex-wrap items-center gap-4">
                         <div className="flex items-center gap-2">
                           <Switch
-                            id="debug-push-link-preview"
-                            checked={pushLinkPreview}
-                            onCheckedChange={setPushLinkPreview}
+                            id="debug-push-show-read-original"
+                            checked={pushShowReadOriginal}
+                            onCheckedChange={setPushShowReadOriginal}
                           />
                           <label
-                            htmlFor="debug-push-link-preview"
+                            htmlFor="debug-push-show-read-original"
                             className="cursor-pointer text-xs font-medium"
+                            title={
+                              pushMode === "media_mode"
+                                ? m.routes.editor.showReadOriginalMediaDesc
+                                : m.routes.editor.showReadOriginalDesc
+                            }
                           >
-                            {m.routes.editor.linkPreviewLabel}
+                            {pushMode === "media_mode"
+                              ? m.routes.editor.showReadOriginalMediaLabel
+                              : m.routes.editor.showReadOriginalLabel}
                           </label>
                         </div>
-                      )}
-                    </div>
-                  ) : (
-                    <span />
-                  )}
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => pushMutation.mutate({ key: "latest" })}
-                    loading={pushingKey === "latest"}
-                    disabled={pushMutation.isPending}
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    {m.feeds.preview.pushLatest}
-                  </Button>
+                        {pushMode === "compact_card" && (
+                          <div className="flex items-center gap-2">
+                            <Switch
+                              id="debug-push-link-preview"
+                              checked={pushLinkPreview}
+                              onCheckedChange={setPushLinkPreview}
+                            />
+                            <label
+                              htmlFor="debug-push-link-preview"
+                              className="cursor-pointer text-xs font-medium"
+                            >
+                              {m.routes.editor.linkPreviewLabel}
+                            </label>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <span />
+                    )}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => pushMutation.mutate({ key: "latest" })}
+                      loading={pushingKey === "latest"}
+                      disabled={pushMutation.isPending}
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      {m.feeds.preview.pushLatest}
+                    </Button>
+                  </div>
+                  {activeChannel?.kind === "telegram" &&
+                    pushMode === "media_mode" &&
+                    !pushShowReadOriginal && (
+                      <div
+                        role="status"
+                        className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+                      >
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>{m.routes.editor.pureMediaActiveWarning}</span>
+                      </div>
+                    )}
                 </div>
               </>
             )}
