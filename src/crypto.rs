@@ -8,6 +8,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
@@ -19,6 +20,7 @@ use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -574,6 +576,16 @@ pub fn md5_hex(input: &[u8]) -> String {
     hex::encode(digest)
 }
 
+/// Maximum concurrent Argon2id password hashing/verification operations on the blocking pool.
+///
+/// Default Argon2id parameters allocate ~19 MiB per call (`Params::DEFAULT_M_COST`), so bounding
+/// concurrency caps simultaneous memory spikes during login bursts while keeping Tokio async
+/// worker threads responsive.
+pub const PASSWORD_HASH_MAX_CONCURRENCY: usize = 4;
+
+static PASSWORD_HASH_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(PASSWORD_HASH_MAX_CONCURRENCY)));
+
 /// Hash an administrator password using Argon2id (v19, random CSPRNG salt) into a PHC string.
 pub fn hash_password(password: &str) -> AppResult<String> {
     if password.is_empty() {
@@ -587,6 +599,27 @@ pub fn hash_password(password: &str) -> AppResult<String> {
     Ok(hashed.to_string())
 }
 
+/// Offload Argon2id password hashing to a Tokio blocking thread bounded by
+/// [`PASSWORD_HASH_MAX_CONCURRENCY`].
+pub async fn hash_password_async(password: &str) -> AppResult<String> {
+    if password.is_empty() {
+        return Err(AppError::Validation(
+            "password must not be empty".to_string(),
+        ));
+    }
+    let permit = Arc::clone(&PASSWORD_HASH_SEMAPHORE)
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("password hash semaphore closed")))?;
+    let password = password.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hash_password(&password)
+    })
+    .await
+    .map_err(|err| AppError::Internal(anyhow::anyhow!("password hashing task failed: {err}")))?
+}
+
 /// Verify an administrator password candidate against a stored Argon2id PHC string.
 pub fn verify_password(password: &str, phc_hash: &str) -> AppResult<bool> {
     let parsed = PasswordHash::new(phc_hash)
@@ -594,6 +627,25 @@ pub fn verify_password(password: &str, phc_hash: &str) -> AppResult<bool> {
     Ok(Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok())
+}
+
+/// Offload Argon2id password verification to a Tokio blocking thread bounded by
+/// [`PASSWORD_HASH_MAX_CONCURRENCY`].
+pub async fn verify_password_async(password: &str, phc_hash: &str) -> AppResult<bool> {
+    let permit = Arc::clone(&PASSWORD_HASH_SEMAPHORE)
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("password hash semaphore closed")))?;
+    let password = password.to_owned();
+    let phc_hash = phc_hash.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_password(&password, &phc_hash)
+    })
+    .await
+    .map_err(|err| {
+        AppError::Internal(anyhow::anyhow!("password verification task failed: {err}"))
+    })?
 }
 
 /// Compute lowercase 64-character SHA-256 hex digest of `data`.
