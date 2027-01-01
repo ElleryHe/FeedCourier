@@ -110,7 +110,7 @@ before(async () => {
   vite = await createServer({
     root: WEB_ROOT,
     logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: "custom",
   });
   utilsMod = await vite.ssrLoadModule("/src/lib/utils.ts");
@@ -177,7 +177,7 @@ describe("formatDateTime caching and parity", () => {
       const zhVite = await createServer({
         root: WEB_ROOT,
         logLevel: "error",
-        server: { middlewareMode: true, hmr: false },
+        server: { middlewareMode: true, hmr: false, ws: false },
         appType: "custom",
       });
       try {

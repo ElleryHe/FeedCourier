@@ -18,7 +18,7 @@ let errorBoundaryMod;
 before(async () => {
   viteServer = await createServer({
     root: WEB_ROOT,
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: "custom",
     logLevel: "error",
   });

@@ -33,6 +33,29 @@ static SQLX_QUERY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 struct SqlxQueryCountLayer;
 
+#[derive(Default)]
+struct SqlxSummaryVisitor {
+    is_pragma: bool,
+}
+
+impl tracing::field::Visit for SqlxSummaryVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "summary" && value.trim_start().starts_with("PRAGMA ") {
+            self.is_pragma = true;
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "summary" {
+            let rendered = format!("{value:?}");
+            let trimmed = rendered.trim_matches('"').trim_start();
+            if trimmed.starts_with("PRAGMA ") {
+                self.is_pragma = true;
+            }
+        }
+    }
+}
+
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SqlxQueryCountLayer {
     fn on_event(
         &self,
@@ -40,7 +63,13 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SqlxQueryCountLaye
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
         if event.metadata().target() == "sqlx::query" {
-            SQLX_QUERY_COUNT.fetch_add(1, Ordering::SeqCst);
+            let mut visitor = SqlxSummaryVisitor::default();
+            event.record(&mut visitor);
+            // Ignore lazy SQLite pool connection-initialization PRAGMA statements so the count
+            // strictly measures application queries executed by each HTTP handler.
+            if !visitor.is_pragma {
+                SQLX_QUERY_COUNT.fetch_add(1, Ordering::SeqCst);
+            }
         }
     }
 }
