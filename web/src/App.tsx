@@ -6,7 +6,6 @@ import {
   Suspense,
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -44,48 +43,72 @@ function lazyWithRetry<T extends ComponentType<any>>(
   });
 }
 
-function createLazyViews() {
-  return {
-    AuthGateView: lazyWithRetry(() =>
+const LAZY_VIEW_FACTORIES = {
+  auth: () =>
+    lazyWithRetry(() =>
       import("@/views/AuthGateView").then((mod) => ({
         default: mod.AuthGateView,
       })),
     ),
-    ChannelsView: lazyWithRetry(() =>
+  channels: () =>
+    lazyWithRetry(() =>
       import("@/views/ChannelsView").then((mod) => ({
         default: mod.ChannelsView,
       })),
     ),
-    FeedsView: lazyWithRetry(() =>
+  feeds: () =>
+    lazyWithRetry(() =>
       import("@/views/FeedsView").then((mod) => ({
         default: mod.FeedsView,
       })),
     ),
-    OverviewView: lazyWithRetry(() =>
+  overview: () =>
+    lazyWithRetry(() =>
       import("@/views/OverviewView").then((mod) => ({
         default: mod.OverviewView,
       })),
     ),
-    PluginsView: lazyWithRetry(() =>
+  plugins: () =>
+    lazyWithRetry(() =>
       import("@/views/PluginsView").then((mod) => ({
         default: mod.PluginsView,
       })),
     ),
-    RoutesView: lazyWithRetry(() =>
+  routes: () =>
+    lazyWithRetry(() =>
       import("@/views/RoutesView").then((mod) => ({
         default: mod.RoutesView,
       })),
     ),
-    SettingsView: lazyWithRetry(() =>
+  settings: () =>
+    lazyWithRetry(() =>
       import("@/views/SettingsView").then((mod) => ({
         default: mod.SettingsView,
       })),
     ),
-    TasksView: lazyWithRetry(() =>
+  tasks: () =>
+    lazyWithRetry(() =>
       import("@/views/TasksView").then((mod) => ({
         default: mod.TasksView,
       })),
     ),
+} as const;
+
+type LazyViewKey = keyof typeof LAZY_VIEW_FACTORIES;
+type LazyViewsMap = {
+  [K in LazyViewKey]: ReturnType<(typeof LAZY_VIEW_FACTORIES)[K]>;
+};
+
+function createInitialLazyViews(): LazyViewsMap {
+  return {
+    auth: LAZY_VIEW_FACTORIES.auth(),
+    channels: LAZY_VIEW_FACTORIES.channels(),
+    feeds: LAZY_VIEW_FACTORIES.feeds(),
+    overview: LAZY_VIEW_FACTORIES.overview(),
+    plugins: LAZY_VIEW_FACTORIES.plugins(),
+    routes: LAZY_VIEW_FACTORIES.routes(),
+    settings: LAZY_VIEW_FACTORIES.settings(),
+    tasks: LAZY_VIEW_FACTORIES.tasks(),
   };
 }
 
@@ -114,20 +137,25 @@ export function App() {
   const toast = useToast();
   const queryClient = useQueryClient();
 
-  const [chunkRetryNonce, setChunkRetryNonce] = useState(0);
-  const handleChunkRetry = useCallback(() => {
-    setChunkRetryNonce((n) => n + 1);
+  const [lazyViews, setLazyViews] = useState<LazyViewsMap>(
+    createInitialLazyViews,
+  );
+  const handleChunkRetry = useCallback((viewKey: LazyViewKey) => {
+    setLazyViews((prev) => ({
+      ...prev,
+      [viewKey]: LAZY_VIEW_FACTORIES[viewKey](),
+    }));
   }, []);
   const {
-    AuthGateView,
-    ChannelsView,
-    FeedsView,
-    OverviewView,
-    PluginsView,
-    RoutesView,
-    SettingsView,
-    TasksView,
-  } = useMemo(() => createLazyViews(), [chunkRetryNonce]);
+    auth: AuthGateView,
+    channels: ChannelsView,
+    feeds: FeedsView,
+    overview: OverviewView,
+    plugins: PluginsView,
+    routes: RoutesView,
+    settings: SettingsView,
+    tasks: TasksView,
+  } = lazyViews;
 
   const [section, setSection] = useState<NavSection>(parseHashSection);
   const [feedFilterPreset, setFeedFilterPreset] = useState<{
@@ -209,12 +237,16 @@ export function App() {
   const repoUrl = authQuery.data?.repo_url || DEFAULT_REPO_URL;
   const license = authQuery.data?.license || DEFAULT_LICENSE;
 
-  const fullScreenLoadingFallback = (
+  const renderFullScreenLoading = (label: string) => (
     <div className="flex min-h-screen flex-col bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
       <div className="flex flex-1 items-center justify-center">
-        <div className="flex items-center gap-2.5 text-xs text-zinc-500">
-          <Loader2 className="h-4 w-4 animate-spin" />
-          {m.shell.connecting}
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-2.5 text-xs text-zinc-600 dark:text-zinc-400"
+        >
+          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+          <span>{label}</span>
         </div>
       </div>
       <ComplianceFooter
@@ -227,16 +259,20 @@ export function App() {
 
   const sectionLoadingFallback = (
     <div className="flex min-h-[40vh] items-center justify-center">
-      <div className="flex items-center gap-2.5 text-xs text-zinc-500">
-        <Loader2 className="h-4 w-4 animate-spin" />
-        {m.shell.connecting}
+      <div
+        role="status"
+        aria-live="polite"
+        className="flex items-center gap-2.5 text-xs text-zinc-600 dark:text-zinc-400"
+      >
+        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+        <span>{m.shell.loadingView}</span>
       </div>
     </div>
   );
 
   // Initial loading state
   if (authQuery.isLoading) {
-    return fullScreenLoadingFallback;
+    return renderFullScreenLoading(m.shell.connecting);
   }
 
   // Backend unreachable diagnostic state
@@ -286,8 +322,8 @@ export function App() {
   // Setup or Login Gate
   if (!authenticated) {
     return (
-      <ErrorBoundary scope="root" onRetry={handleChunkRetry}>
-        <Suspense fallback={fullScreenLoadingFallback}>
+      <ErrorBoundary scope="root" onRetry={() => handleChunkRetry("auth")}>
+        <Suspense fallback={renderFullScreenLoading(m.shell.loadingView)}>
           <AuthGateView
             setupRequired={Boolean(authQuery.data?.setup_required)}
             version={version}
@@ -321,7 +357,11 @@ export function App() {
       repoUrl={repoUrl}
       license={license}
     >
-      <ErrorBoundary key={section} scope="section" onRetry={handleChunkRetry}>
+      <ErrorBoundary
+        key={section}
+        scope="section"
+        onRetry={() => handleChunkRetry(section)}
+      >
         <Suspense fallback={sectionLoadingFallback}>
           {section === "overview" && (
             <OverviewView
