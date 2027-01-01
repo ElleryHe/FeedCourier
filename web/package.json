@@ -1,14 +1,16 @@
 {
   "name": "feedcourier-web",
   "private": true,
-  "version": "0.3.7",
+  "version": "0.3.8",
   "license": "AGPL-3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --noEmit",
-    "preview": "vite preview"
+    "test": "node --test tests/*.test.mjs",
+    "preview": "vite preview",
+    "verify:bundle": "node scripts/verify-bundle-split.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.108.9",

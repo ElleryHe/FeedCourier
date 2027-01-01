@@ -2,12 +2,12 @@
 layout: home
 title: "FeedCourier"
 titleTemplate: ":title — Self-Hosted RSS, Atom & JSON Feed Delivery Service"
-description: "Self-hosted RSS, Atom, and JSON Feed subscription delivery service built with Rust, SQLite, and React. Delivers articles to SMTP Email, Telegram, and Notion, with an embedded WebUI and MCP server."
+description: "Self-hosted RSS, Atom, and JSON Feed subscription delivery service built with Rust, SQLite, and React. Delivers articles to SMTP Email, Telegram, Notion, and 1-click sandboxed JS plugins (ntfy, Bark), with an embedded WebUI and MCP server."
 
 hero:
   name: "FeedCourier"
   text: "RSS / Atom / JSON Feed Subscription Delivery Service"
-  tagline: "Built with Rust, SQLite, and React. Polls feeds, extracts full text when needed, filters by route rules, and delivers articles to SMTP Email, Telegram, and Notion, with an embedded web console and /mcp server."
+  tagline: "Built with Rust, SQLite, and React. Polls feeds, extracts full text when needed, filters by route rules, and delivers articles to SMTP Email, Telegram, Notion, and 1-click sandboxed JS plugins (ntfy, Bark), with an embedded web console and /mcp server."
   image:
     light: /logo-light.svg
     dark: /logo-dark.svg
@@ -24,10 +24,10 @@ hero:
       link: /reference/architecture
 
 features:
-  - title: Built-In Plugin Framework & Link Rewrite
-    details: Protocol v1 delivery-time hooks (on_render) with a built-in YOURLS Link Rewrite plugin, encrypted multi-provider instances, 90-day SQLite short-link cache, per-route selection, and a live marketplace catalog powered by ElleryHe/FeedCourier-Plugins.
-    link: /plugins/
-    linkText: Explore Plugins & Marketplace
+  - title: In-Process JS Plugins & Link Rewrite
+    details: Pure-Rust boa_engine sandbox with zero sidecar containers—1-click Marketplace install for official ntfy and Bark push channels or custom plugin.js uploads—alongside the built-in YOURLS Link Rewrite processor (90-day SQLite short-link cache) powered by ElleryHe/FeedCourier-Plugins.
+    link: /plugins/js-plugins
+    linkText: Explore JS Plugins & Marketplace
   - title: Compliant SMTP Email Delivery
     details: Sends individual per-recipient emails with manual-trigger double opt-in verification (6-digit code + optional /v/{token}), RFC 8058 one-click unsubscribe (/u/{token}), synchronous 5xx hard-bounce protection, Force-From alignment, and responsive Outlook-safe templates.
     link: /channels/smtp
@@ -70,6 +70,7 @@ flowchart LR
         T --> SMTP["SMTP Email"]
         T --> TG["Telegram"]
         T --> NT["Notion"]
+        T --> JS["JS Plugins (ntfy / Bark)"]
     end
 
     UI["Embedded Web Console"] <--> Storage

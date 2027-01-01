@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.8] - 2027-01-01
+
+### Added
+
+- **JS Plugin Host API v1.1 (`min_core: 0.3.8`, `api_version: "1"`) & Official Bluesky Channel Support (`migrations/0007_plugin_account_state.sql`, `src/plugins/`, `src/channels/image_transcode.rs`, `src/api/handlers.rs`, `web/src/views/ChannelsView.tsx`, `docs/{,zh/}plugins/`)**:
+  - Added encrypted, per-channel persistent plugin state (`fc.accountState.get` / `set` / `delete` backed by migration `0007_plugin_account_state.sql`) so JS plugins reuse and refresh long-lived sessions (such as Bluesky AT Protocol JWTs) across deliveries without re-logging in on every post.
+  - Added SSRF-safe image upload preparation (`fc.fetchImageForUpload`, automatically transcoding/downscaling images to fit caller byte budgets), `fc.fetch({ bodyBase64 })` for binary uploads, Unicode grapheme utilities (`fc.graphemeLength`, `fc.truncateGraphemes`), `cooldown_credential_group` on `RateLimited` results, and `manifest.capabilities.default_rate_limit` auto-prefill in the WebUI channel modal.
+  - Synchronized the embedded `src/plugins/market_snapshot.json` and bilingual plugin documentation with the official **Bluesky** single-file JS channel plugin (`0.3.8` in `FeedCourier-Plugins`) supporting `@atproto/api` RichText facets, JWT session reuse/refresh, native image blob uploads, and AT Protocol pacing defaults (`1,500/hr`, `10,500/day`).
+- **Telegram `MediaMode` Strict Pure-Media Delivery (`src/channels/telegram.rs`, `web/src/views/{RoutesView,FeedsView}.tsx`, `web/src/i18n/`, `src/mcp/tools.rs`, `docs/{,zh/}channels/telegram.md`)**:
+  - Disabling `show_read_original` on a Telegram `MediaMode` route now delivers strictly pure media with no captions, author names, summary snippets, or jump links; zero-media entries are silently skipped and degraded text-link fallbacks are suppressed.
+  - Clarified WebUI route and feed-preview toggles with explicit pure-media wording and inline status callouts in English and Simplified Chinese.
+- **Dual-Branch Governance, CI Frontend Verification & Automated Portal Release Sync (`.github/workflows/`, `.github/dependabot.yml`, `CONTRIBUTING.md`, `web/package.json`)**:
+  - Added `main-pr-guard.yml` (`Allow only develop -> main PRs`) and `sync-main-to-develop.yml` to enforce persistent `develop → main` promotion with automated post-release back-merges, and retargeted Dependabot PRs to `develop` with patch-only Cargo grouping.
+  - Wired real TypeScript project-reference checking (`pnpm --dir web run typecheck` / `tsc -b --noEmit`), Node frontend regression tests (`pnpm --dir web test`), and Vite bundle-split verification (`pnpm --dir web run verify:bundle`) into both CI and Release workflows, and added automated `feedcourier-site` portal release dispatch to `release.yml`.
+
+### Changed
+
+- **Backend, Storage & Engine Performance Overhaul (`src/api/`, `src/db/repo.rs`, `src/crypto.rs`, `src/logging/layer.rs`, `src/ingest/`, `src/plugins/js_runtime.rs`, `src/channels/{hls,telegram}.rs`)**:
+  - Added `tower-http` gzip/brotli `CompressionLayer` for REST API payloads and embedded SPA assets (`src/api/mod.rs`).
+  - Eliminated N+1 SQLite queries across WebUI list endpoints (`feeds`, `channels`, `routes`, `plugins`) with constant query counts (`tests/webui_list_query_counts.rs`) and replaced `Overview` full entry scans with indexed scalar subqueries (`src/db/repo.rs`).
+  - Moved SHA-256 fingerprint deduplication ahead of `ammonia` HTML sanitization and offloaded `ammonia` sanitization, `Argon2id` password hashing/verification (4-permit semaphore), and pure-Rust HLS CMAF/MPEG-TS remuxing (1-permit semaphore) onto `tokio::task::spawn_blocking` to keep Tokio async workers responsive.
+  - Introduced a warm pooled `JsWorkerPool` for Boa JS plugins that releases CPU semaphore permits across async `fc.fetch` I/O, added 4-way bounded concurrency to Readability full-text prefetching and HLS segment downloads, and cached proxied `reqwest::Client` instances in `TelegramSender` and `DefaultMediaStreamFetcher` for TCP keep-alive reuse while preserving SSRF checks.
+  - Implemented `register_callsite`, `enabled`, `max_level_hint`, and `EnvFilter` span lifecycle forwarding on `RedactingLayer` (`src/logging/layer.rs`) to short-circuit disabled third-party `trace!`/`debug!` spans and events before allocation or regex redaction.
+- **WebUI Code Splitting, Vendor Chunking, Rendering Speed & Async Recovery (`web/vite.config.ts`, `web/src/`, `web/scripts/verify-bundle-split.mjs`, `web/tests/`)**:
+  - Lazy-loaded all 8 views and active EN/ZH locale catalogs on demand and configured Vite 8 Rolldown `codeSplitting.groups` (`vendor-react`, `vendor-query`, `vendor-icons`), consolidating 24 `lucide-react` micro-chunks and shrinking the initial entry script by **89.2%** (`776.42 kB → 83.83 kB` raw, `24.24 kB` gzip; 17 total JS chunks).
+  - Refactored `TasksView` to mount a single responsive DOM tree (`useMediaQuery`), memoized `Set`-based bulk selection, and cached `Intl.DateTimeFormat` instances (~`50–60x` faster 250-task selection and formatting benchmark).
+  - Added bilingual cold-start loading and recovery cards with explicit Reload actions, locale-switch loading indicators and failure toasts, cross-browser stale chunk-error detection in `ErrorBoundary` promoting page reload, and per-view scoped lazy retries.
+
+### Fixed
+
+- **WebUI Channel Account Quota Isolation (`web/src/views/ChannelsView.tsx`)**: Prevented plugin `default_rate_limit` prefill values from leaking into built-in channel forms when switching channel types.
+- **Documentation SEO, Headers, Contrast & Bilingual Parity (`docs/`)**: Hardened Cloudflare Pages `_headers`, fixed nested canonical trailing slashes, unified Schema.org JSON-LD with portal backlinks, upgraded WCAG AA contrast tokens, pointed VitePress `editLink` targets to `develop`, and added `docs/DESIGN.md`.
+
 ## [0.3.7] - 2026-12-30
 
 ### Added
@@ -387,7 +420,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Encrypted Credential Vault & Scoped Auth**: Channel credentials are encrypted at rest with `ChaCha20-Poly1305` AEAD (`master.key`, `0600`); WebUI administrator passwords use `Argon2id` PHC hashing with `HttpOnly` session cookies (`fc_session`); and `/mcp` Bearer tokens are stored exclusively as `SHA-256` hashes.
 - **MCP Trust Boundaries & Untrusted Content Framing**: Channel secrets and recipient targets (email addresses, `chat_id`, `data_source_id`) are strictly locked to the WebUI and opaque to `/mcp` tools, while untrusted external feed text surfaced to AI agents is sanitized, truncated, and isolated inside `<untrusted_feed_content>` XML boundary tags (`src/mcp/sanitize.rs`), complemented by `ammonia` HTML sanitization across ingest and delivery pipelines.
 
-[Unreleased]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.7...HEAD
+[Unreleased]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.8...HEAD
+[0.3.8]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/ElleryHe/FeedCourier/compare/v0.3.4...v0.3.5

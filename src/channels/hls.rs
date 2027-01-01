@@ -15,8 +15,12 @@
 //!   (`ftyp` + `moov` + `mdat`) compatible with Telegram `supports_streaming = true`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::channels::telegram::{MediaStreamFetcher, VideoMetadata};
@@ -44,6 +48,14 @@ const MAX_VIDEO_DIMENSION: u32 = 16_384;
 
 /// Headroom reserved for ISO-BMFF `ftyp` + `moov` headers so the final `.mp4` never exceeds `max_bytes`.
 const MP4_CONTAINER_RESERVE_BYTES: usize = 256 * 1024;
+
+/// Maximum concurrent HLS media segment downloads per playlist (keeps memory & origin load bounded).
+const HLS_SEGMENT_CONCURRENCY: usize = 4;
+
+/// Process-wide single-permit gate serializing CPU-heavy HLS remuxing on Tokio's blocking pool
+/// so concurrent deliveries never starve async workers or overlap multi-hundred-MiB remux spikes.
+static HLS_REMUX_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(1)));
 
 /// Output of a successful HLS fetch + lossless MP4 remux.
 #[derive(Debug, Clone)]
@@ -628,6 +640,141 @@ async fn fetch_segment_bytes(
     Ok((fetched.bytes, downloaded_len))
 }
 
+/// Download all segments of a playlist while enforcing the shared cumulative `raw_budget` cap and
+/// returning bytes in original playlist order. Uses bounded concurrent downloads for standard
+/// distinct-URL segments, and falls back to sequential `range_cache` reuse for `#EXT-X-BYTERANGE`
+/// playlists so shared backing files are never fetched multiple times.
+async fn download_segments_ordered<'a>(
+    fetcher: &'a dyn MediaStreamFetcher,
+    segments: &[MediaSegment],
+    raw_budget: usize,
+    downloaded_total: &mut usize,
+    use_proxy: bool,
+    range_cache: &mut HashMap<String, Bytes>,
+    budget_err_msg: &'static str,
+) -> AppResult<Vec<Bytes>> {
+    if segments.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if segments.iter().any(|seg| seg.byte_range.is_some()) {
+        let mut out = Vec::with_capacity(segments.len());
+        for seg in segments {
+            let rem = raw_budget.saturating_sub(*downloaded_total);
+            if rem == 0 {
+                return Err(AppError::Validation(budget_err_msg.to_owned()));
+            }
+            let (seg_bytes, used) = fetch_segment_bytes(
+                fetcher,
+                &seg.uri,
+                seg.byte_range,
+                rem,
+                use_proxy,
+                range_cache,
+            )
+            .await?;
+            *downloaded_total = downloaded_total.saturating_add(used);
+            out.push(seg_bytes);
+        }
+        return Ok(out);
+    }
+
+    let total_counter = Arc::new(AtomicUsize::new(*downloaded_total));
+    let mut ordered: Vec<Option<Bytes>> = vec![None; segments.len()];
+    let mut next_idx = 0usize;
+    let mut in_flight = FuturesUnordered::new();
+
+    let spawn_one = |idx: usize,
+                     uri: Url,
+                     counter: Arc<AtomicUsize>,
+                     fetcher: &'a dyn MediaStreamFetcher| async move {
+        let used_so_far = counter.load(Ordering::Acquire);
+        let rem = raw_budget.saturating_sub(used_so_far);
+        if rem == 0 {
+            return Err(AppError::Validation(budget_err_msg.to_owned()));
+        }
+        let fetched = fetcher.fetch_media(uri.as_str(), rem, use_proxy).await?;
+        let len = fetched.bytes.len();
+        let prev = counter.fetch_add(len, Ordering::AcqRel);
+        if prev.saturating_add(len) > raw_budget {
+            return Err(AppError::Validation(budget_err_msg.to_owned()));
+        }
+        Ok((idx, fetched.bytes))
+    };
+
+    while next_idx < segments.len() && in_flight.len() < HLS_SEGMENT_CONCURRENCY {
+        let uri = segments[next_idx].uri.clone();
+        in_flight.push(spawn_one(
+            next_idx,
+            uri,
+            Arc::clone(&total_counter),
+            fetcher,
+        ));
+        next_idx += 1;
+    }
+
+    while let Some(res) = in_flight.next().await {
+        let (idx, bytes) = res?;
+        ordered[idx] = Some(bytes);
+        if next_idx < segments.len() {
+            let uri = segments[next_idx].uri.clone();
+            in_flight.push(spawn_one(
+                next_idx,
+                uri,
+                Arc::clone(&total_counter),
+                fetcher,
+            ));
+            next_idx += 1;
+        }
+    }
+
+    *downloaded_total = total_counter.load(Ordering::Acquire);
+    Ok(ordered
+        .into_iter()
+        .map(|slot| slot.expect("all HLS segments populated"))
+        .collect())
+}
+
+async fn run_hls_remux_blocking<T, F>(work: F) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> AppResult<T> + Send + 'static,
+{
+    let permit = HLS_REMUX_SEMAPHORE
+        .acquire()
+        .await
+        .expect("HLS remux semaphore is never closed");
+    let result = tokio::task::spawn_blocking(work).await;
+    drop(permit);
+    result.map_err(|err| AppError::Internal(anyhow::anyhow!("HLS remux task panicked: {err}")))?
+}
+
+fn finalize_remuxed_mp4(
+    mp4_bytes: Vec<u8>,
+    max_bytes: usize,
+    variant_resolution: Option<(u32, u32)>,
+    container_label: &str,
+) -> AppResult<RemuxedHlsVideo> {
+    if mp4_bytes.len() > max_bytes {
+        return Err(AppError::Validation(format!(
+            "remuxed {container_label} ({} bytes) exceeded cap ({max_bytes} bytes)",
+            mp4_bytes.len()
+        )));
+    }
+    let mut video_meta = crate::channels::telegram::parse_mp4_metadata(&mp4_bytes);
+    if video_meta.width.is_none()
+        && let Some((w, h)) = variant_resolution
+    {
+        video_meta.width = Some(w);
+        video_meta.height = Some(h);
+    }
+    Ok(RemuxedHlsVideo {
+        mp4_bytes: Bytes::from(mp4_bytes),
+        video_meta,
+        variant_resolution,
+    })
+}
+
 async fn download_and_remux_media_playlist(
     fetcher: &dyn MediaStreamFetcher,
     playlist: &MediaPlaylist,
@@ -659,34 +806,40 @@ async fn download_and_remux_media_playlist(
         .await?;
         downloaded_total = downloaded_total.saturating_add(used);
 
-        let mut fragments = Vec::with_capacity(playlist.segments.len());
-        for seg in &playlist.segments {
-            let rem = raw_budget.saturating_sub(downloaded_total);
-            if rem == 0 {
-                return Err(AppError::Validation(
-                    "HLS fMP4 segments exceeded size budget".to_owned(),
-                ));
-            }
-            let (seg_bytes, used) = fetch_segment_bytes(
-                fetcher,
-                &seg.uri,
-                seg.byte_range,
-                rem,
-                use_proxy,
-                &mut range_cache,
-            )
-            .await?;
-            downloaded_total = downloaded_total.saturating_add(used);
-            fragments.push(seg_bytes);
-        }
+        let fragments = download_segments_ordered(
+            fetcher,
+            &playlist.segments,
+            raw_budget,
+            &mut downloaded_total,
+            use_proxy,
+            &mut range_cache,
+            "HLS fMP4 segments exceeded size budget",
+        )
+        .await?;
 
-        let mut tracks = parse_cmaf_tracks(&init_bytes, &fragments, MAX_HLS_TOTAL_SAMPLES)?;
+        // When no separate fMP4 audio playlist exists, parse, mux, and extract metadata in a
+        // single blocking call.
+        let Some(audio_pl) = separate_audio.filter(|pl| pl.init_map.is_some()) else {
+            return run_hls_remux_blocking(move || {
+                let tracks = parse_cmaf_tracks(&init_bytes, &fragments, MAX_HLS_TOTAL_SAMPLES)?;
+                let mp4_bytes = write_faststart_mp4(&tracks)?;
+                finalize_remuxed_mp4(mp4_bytes, max_bytes, variant_resolution, "fMP4")
+            })
+            .await;
+        };
+        let audio_map = audio_pl
+            .init_map
+            .as_ref()
+            .expect("filtered separate audio playlist has init_map");
 
-        // Optional separate fMP4 audio rendition
-        if let Some(audio_pl) = separate_audio
-            && let Some(ref audio_map) = audio_pl.init_map
-            && !tracks.iter().any(|t| t.handler == TrackHandler::Audio)
-        {
+        let mut tracks = run_hls_remux_blocking(move || {
+            parse_cmaf_tracks(&init_bytes, &fragments, MAX_HLS_TOTAL_SAMPLES)
+        })
+        .await?;
+
+        // Optional separate fMP4 audio rendition (downloaded asynchronously outside the remux gate)
+        let mut separate_audio_bufs: Option<(Bytes, Vec<Bytes>, usize)> = None;
+        if !tracks.iter().any(|t| t.handler == TrackHandler::Audio) {
             let used_samples: usize = tracks.iter().map(|t| t.samples.len()).sum();
             let remaining_samples = MAX_HLS_TOTAL_SAMPLES.saturating_sub(used_samples);
             let rem = raw_budget.saturating_sub(downloaded_total);
@@ -703,142 +856,78 @@ async fn download_and_remux_media_playlist(
                 .await
             {
                 downloaded_total = downloaded_total.saturating_add(a_used);
-                let mut a_frags = Vec::with_capacity(audio_pl.segments.len());
-                let mut audio_ok = true;
-                for seg in &audio_pl.segments {
-                    let r = raw_budget.saturating_sub(downloaded_total);
-                    if r == 0 {
-                        audio_ok = false;
-                        break;
-                    }
-                    match fetch_segment_bytes(
-                        fetcher,
-                        &seg.uri,
-                        seg.byte_range,
-                        r,
-                        use_proxy,
-                        &mut range_cache,
-                    )
-                    .await
-                    {
-                        Ok((b, u)) => {
-                            downloaded_total = downloaded_total.saturating_add(u);
-                            a_frags.push(b);
-                        }
-                        Err(_) => {
-                            audio_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if audio_ok
-                    && let Ok(a_tracks) = parse_cmaf_tracks(&a_init, &a_frags, remaining_samples)
+                if let Ok(a_frags) = download_segments_ordered(
+                    fetcher,
+                    &audio_pl.segments,
+                    raw_budget,
+                    &mut downloaded_total,
+                    use_proxy,
+                    &mut range_cache,
+                    "HLS fMP4 audio segments exceeded size budget",
+                )
+                .await
                 {
-                    for at in a_tracks {
-                        if at.handler == TrackHandler::Audio {
-                            tracks.push(at);
-                            break;
-                        }
-                    }
+                    separate_audio_bufs = Some((a_init, a_frags, remaining_samples));
                 }
             }
         }
 
-        let mp4_bytes = write_faststart_mp4(&tracks)?;
-        if mp4_bytes.len() > max_bytes {
-            return Err(AppError::Validation(format!(
-                "remuxed fMP4 ({} bytes) exceeded cap ({max_bytes} bytes)",
-                mp4_bytes.len()
-            )));
-        }
-        let mut video_meta = crate::channels::telegram::parse_mp4_metadata(&mp4_bytes);
-        if video_meta.width.is_none()
-            && let Some((w, h)) = variant_resolution
-        {
-            video_meta.width = Some(w);
-            video_meta.height = Some(h);
-        }
-        return Ok(RemuxedHlsVideo {
-            mp4_bytes: Bytes::from(mp4_bytes),
-            video_meta,
-            variant_resolution,
-        });
+        return run_hls_remux_blocking(move || {
+            if let Some((a_init, a_frags, remaining_samples)) = separate_audio_bufs
+                && let Ok(a_tracks) = parse_cmaf_tracks(&a_init, &a_frags, remaining_samples)
+            {
+                for at in a_tracks {
+                    if at.handler == TrackHandler::Audio {
+                        tracks.push(at);
+                        break;
+                    }
+                }
+            }
+
+            let mp4_bytes = write_faststart_mp4(&tracks)?;
+            finalize_remuxed_mp4(mp4_bytes, max_bytes, variant_resolution, "fMP4")
+        })
+        .await;
     }
 
     // MPEG-TS (`.ts`) path
-    let mut ts_segments = Vec::with_capacity(playlist.segments.len());
-    for seg in &playlist.segments {
-        let rem = raw_budget.saturating_sub(downloaded_total);
-        if rem == 0 {
-            return Err(AppError::Validation(
-                "HLS MPEG-TS segments exceeded size budget".to_owned(),
-            ));
-        }
-        let (seg_bytes, used) = fetch_segment_bytes(
-            fetcher,
-            &seg.uri,
-            seg.byte_range,
-            rem,
-            use_proxy,
-            &mut range_cache,
-        )
-        .await?;
-        downloaded_total = downloaded_total.saturating_add(used);
-        ts_segments.push(seg_bytes);
-    }
+    let ts_segments = download_segments_ordered(
+        fetcher,
+        &playlist.segments,
+        raw_budget,
+        &mut downloaded_total,
+        use_proxy,
+        &mut range_cache,
+        "HLS MPEG-TS segments exceeded size budget",
+    )
+    .await?;
 
     let mut separate_audio_segments: Vec<Bytes> = Vec::new();
     if let Some(audio_pl) = separate_audio
         && audio_pl.init_map.is_none()
+        && let Ok(segs) = download_segments_ordered(
+            fetcher,
+            &audio_pl.segments,
+            raw_budget,
+            &mut downloaded_total,
+            use_proxy,
+            &mut range_cache,
+            "HLS MPEG-TS audio segments exceeded size budget",
+        )
+        .await
     {
-        for seg in &audio_pl.segments {
-            let rem = raw_budget.saturating_sub(downloaded_total);
-            if rem == 0 {
-                separate_audio_segments.clear();
-                break;
-            }
-            match fetch_segment_bytes(
-                fetcher,
-                &seg.uri,
-                seg.byte_range,
-                rem,
-                use_proxy,
-                &mut range_cache,
-            )
-            .await
-            {
-                Ok((b, u)) => {
-                    downloaded_total = downloaded_total.saturating_add(u);
-                    separate_audio_segments.push(b);
-                }
-                Err(_) => {
-                    separate_audio_segments.clear();
-                    break;
-                }
-            }
-        }
+        separate_audio_segments = segs;
     }
 
-    let mp4_bytes =
-        remux_mpegts_segments_to_mp4(&ts_segments, &separate_audio_segments, variant_resolution)?;
-    if mp4_bytes.len() > max_bytes {
-        return Err(AppError::Validation(format!(
-            "remuxed MP4 ({} bytes) exceeded cap ({max_bytes} bytes)",
-            mp4_bytes.len()
-        )));
-    }
-    let mut video_meta = crate::channels::telegram::parse_mp4_metadata(&mp4_bytes);
-    if video_meta.width.is_none()
-        && let Some((w, h)) = variant_resolution
-    {
-        video_meta.width = Some(w);
-        video_meta.height = Some(h);
-    }
-    Ok(RemuxedHlsVideo {
-        mp4_bytes: Bytes::from(mp4_bytes),
-        video_meta,
-        variant_resolution,
+    run_hls_remux_blocking(move || {
+        let mp4_bytes = remux_mpegts_segments_to_mp4(
+            &ts_segments,
+            &separate_audio_segments,
+            variant_resolution,
+        )?;
+        finalize_remuxed_mp4(mp4_bytes, max_bytes, variant_resolution, "MP4")
     })
+    .await
 }
 
 // ============================================================================
@@ -3007,5 +3096,400 @@ video1.ts?session_id=&dur=5.633333
             pkt[4..4 + pes.len()].copy_from_slice(&pes);
         }
         pkt
+    }
+
+    struct MockHlsFetcher {
+        responses: HashMap<String, Bytes>,
+        requested_urls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MockHlsFetcher {
+        fn new(entries: impl IntoIterator<Item = (&'static str, Bytes)>) -> Self {
+            Self {
+                responses: entries
+                    .into_iter()
+                    .map(|(url, bytes)| (url.to_owned(), bytes))
+                    .collect(),
+                requested_urls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requested_urls(&self) -> Vec<String> {
+            self.requested_urls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MediaStreamFetcher for MockHlsFetcher {
+        async fn fetch_media(
+            &self,
+            url: &str,
+            max_bytes: usize,
+            _use_proxy: bool,
+        ) -> AppResult<crate::channels::telegram::FetchedMedia> {
+            self.requested_urls.lock().unwrap().push(url.to_owned());
+            let Some(bytes) = self.responses.get(url) else {
+                return Err(AppError::Validation(format!("unexpected mock URL: {url}")));
+            };
+            if bytes.len() > max_bytes {
+                return Err(AppError::Validation(format!(
+                    "mock payload for {url} exceeded max_bytes ({max_bytes})"
+                )));
+            }
+            Ok(crate::channels::telegram::FetchedMedia {
+                bytes: bytes.clone(),
+                content_type: None,
+                filename: "mock".to_owned(),
+            })
+        }
+    }
+
+    fn build_synthetic_mpegts_segment() -> Bytes {
+        let sps: &[u8] = &[
+            0x67, 0x42, 0xC0, 0x15, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
+            0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x62, 0xE4, 0x80,
+        ];
+        let pps: &[u8] = &[0x68, 0xCB, 0x8C, 0xB2];
+        let idr: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x33, 0xFF];
+        let non_idr: &[u8] = &[0x41, 0x9A, 0x24, 0x6C, 0x41];
+
+        let mut frame1_annexb = Vec::new();
+        for nal in [sps, pps, idr] {
+            frame1_annexb.extend_from_slice(&[0, 0, 0, 1]);
+            frame1_annexb.extend_from_slice(nal);
+        }
+        let mut frame2_annexb = Vec::new();
+        frame2_annexb.extend_from_slice(&[0, 0, 0, 1]);
+        frame2_annexb.extend_from_slice(non_idr);
+
+        let adts_frame: [u8; 11] = [
+            0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x7F, 0xFC, 0x21, 0x10, 0x04, 0x60,
+        ];
+
+        let mut ts = Vec::new();
+        ts.extend_from_slice(&build_test_pat(0x0100));
+        ts.extend_from_slice(&build_test_pmt(0x0100, 0x0101, 0x0102));
+        ts.extend_from_slice(&build_test_pes_ts(0x0101, 0xE0, 90_000, &frame1_annexb));
+        ts.extend_from_slice(&build_test_pes_ts(0x0101, 0xE0, 93_000, &frame2_annexb));
+        ts.extend_from_slice(&build_test_pes_ts(0x0102, 0xC0, 90_000, &adts_frame));
+        Bytes::from(ts)
+    }
+
+    fn build_synthetic_cmaf_video_init_and_frag() -> (Bytes, Bytes) {
+        let sps: &[u8] = &[
+            0x67, 0x42, 0xC0, 0x15, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
+            0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x62, 0xE4, 0x80,
+        ];
+        let pps: &[u8] = &[0x68, 0xCB, 0x8C, 0xB2];
+        let avc1_entry = build_avc1_stsd_entry(640, 360, &[sps.to_vec()], &[pps.to_vec()]).unwrap();
+
+        let init_track = MuxTrack {
+            handler: TrackHandler::Video,
+            timescale: 30_000,
+            width: 640,
+            height: 360,
+            initial_delay_ms: 0,
+            stsd_entry: avc1_entry,
+            samples: Vec::new(),
+        };
+        let empty_moov = build_moov_box(&[init_track], &[Vec::new()], 0);
+        let mut trex_body = Vec::new();
+        trex_body.extend_from_slice(&1u32.to_be_bytes());
+        trex_body.extend_from_slice(&1u32.to_be_bytes());
+        trex_body.extend_from_slice(&1000u32.to_be_bytes());
+        trex_body.extend_from_slice(&6u32.to_be_bytes());
+        trex_body.extend_from_slice(&0u32.to_be_bytes());
+        let mvex = mp4_box(b"mvex", &mp4_full_box(b"trex", 0, 0, &trex_body));
+        let mut moov_inner = empty_moov[8..].to_vec();
+        moov_inner.extend_from_slice(&mvex);
+        let init_mp4 = mp4_box(b"moov", &moov_inner);
+
+        let sample_a = [0x00, 0x00, 0x00, 0x02, 0x65, 0x88];
+        let sample_b = [0x00, 0x00, 0x00, 0x02, 0x41, 0x9A];
+        let mut mdat_body = Vec::new();
+        mdat_body.extend_from_slice(&sample_a);
+        mdat_body.extend_from_slice(&sample_b);
+
+        let tfhd = mp4_full_box(b"tfhd", 0, 0x020000, &1u32.to_be_bytes());
+        let build_moof = |data_offset: i32| {
+            let mut trun_body = Vec::new();
+            trun_body.extend_from_slice(&2u32.to_be_bytes());
+            trun_body.extend_from_slice(&data_offset.to_be_bytes());
+            let trun = mp4_full_box(b"trun", 0, 0x000001, &trun_body);
+            let mut traf_inner = tfhd.clone();
+            traf_inner.extend_from_slice(&trun);
+            mp4_box(b"moof", &mp4_box(b"traf", &traf_inner))
+        };
+        let moof_len = build_moof(0).len();
+        let moof = build_moof((moof_len + 8) as i32);
+        let mdat = mp4_box(b"mdat", &mdat_body);
+        let mut frag = moof;
+        frag.extend_from_slice(&mdat);
+        (Bytes::from(init_mp4), Bytes::from(frag))
+    }
+
+    fn build_synthetic_cmaf_audio_init_and_frag() -> (Bytes, Bytes) {
+        // AAC-LC 48kHz stereo AudioSpecificConfig: 0x11, 0x90
+        let mp4a_entry = build_mp4a_stsd_entry(48_000, 2, &[0x11, 0x90]);
+        let init_track = MuxTrack {
+            handler: TrackHandler::Audio,
+            timescale: 48_000,
+            width: 0,
+            height: 0,
+            initial_delay_ms: 0,
+            stsd_entry: mp4a_entry,
+            samples: Vec::new(),
+        };
+        let empty_moov = build_moov_box(&[init_track], &[Vec::new()], 0);
+        let mut trex_body = Vec::new();
+        trex_body.extend_from_slice(&1u32.to_be_bytes());
+        trex_body.extend_from_slice(&1u32.to_be_bytes());
+        trex_body.extend_from_slice(&1024u32.to_be_bytes());
+        trex_body.extend_from_slice(&4u32.to_be_bytes());
+        trex_body.extend_from_slice(&0u32.to_be_bytes());
+        let mvex = mp4_box(b"mvex", &mp4_full_box(b"trex", 0, 0, &trex_body));
+        let mut moov_inner = empty_moov[8..].to_vec();
+        moov_inner.extend_from_slice(&mvex);
+        let init_mp4 = mp4_box(b"moov", &moov_inner);
+
+        let sample = [0x21u8, 0x10, 0x04, 0x60];
+        let tfhd = mp4_full_box(b"tfhd", 0, 0x020000, &1u32.to_be_bytes());
+        let build_moof = |data_offset: i32| {
+            let mut trun_body = Vec::new();
+            trun_body.extend_from_slice(&1u32.to_be_bytes());
+            trun_body.extend_from_slice(&data_offset.to_be_bytes());
+            let trun = mp4_full_box(b"trun", 0, 0x000001, &trun_body);
+            let mut traf_inner = tfhd.clone();
+            traf_inner.extend_from_slice(&trun);
+            mp4_box(b"moof", &mp4_box(b"traf", &traf_inner))
+        };
+        let moof_len = build_moof(0).len();
+        let moof = build_moof((moof_len + 8) as i32);
+        let mdat = mp4_box(b"mdat", &sample);
+        let mut frag = moof;
+        frag.extend_from_slice(&mdat);
+        (Bytes::from(init_mp4), Bytes::from(frag))
+    }
+
+    #[tokio::test]
+    async fn fetches_and_remuxes_mpegts_hls_playlist_to_mp4() {
+        let playlist = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-TARGETDURATION:4
+#EXTINF:2.0,
+seg0.ts
+#EXT-X-ENDLIST
+";
+        let fetcher = MockHlsFetcher::new([
+            (
+                "https://cdn.example.com/ts/index.m3u8",
+                Bytes::from_static(playlist.as_bytes()),
+            ),
+            (
+                "https://cdn.example.com/ts/seg0.ts",
+                build_synthetic_mpegts_segment(),
+            ),
+        ]);
+
+        let remuxed = fetch_and_remux_hls_to_mp4(
+            &fetcher,
+            "https://cdn.example.com/ts/index.m3u8",
+            4 * 1024 * 1024,
+            false,
+        )
+        .await
+        .expect("async MPEG-TS HLS fetch and remux must succeed");
+
+        assert_eq!(&remuxed.mp4_bytes[4..8], b"ftyp");
+        let moov_pos = remuxed
+            .mp4_bytes
+            .windows(4)
+            .position(|w| w == b"moov")
+            .unwrap();
+        let mdat_pos = remuxed
+            .mp4_bytes
+            .windows(4)
+            .position(|w| w == b"mdat")
+            .unwrap();
+        assert!(moov_pos < mdat_pos, "moov must precede mdat for faststart");
+        assert_eq!(remuxed.video_meta.width, Some(320));
+        assert_eq!(remuxed.video_meta.height, Some(240));
+    }
+
+    #[tokio::test]
+    async fn fetches_and_remuxes_cmaf_hls_playlist_to_mp4() {
+        let (init_mp4, frag) = build_synthetic_cmaf_video_init_and_frag();
+        let playlist = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXTINF:2.0,
+frag0.m4s
+#EXT-X-ENDLIST
+";
+        let fetcher = MockHlsFetcher::new([
+            (
+                "https://cdn.example.com/cmaf/index.m3u8",
+                Bytes::from_static(playlist.as_bytes()),
+            ),
+            ("https://cdn.example.com/cmaf/init.mp4", init_mp4),
+            ("https://cdn.example.com/cmaf/frag0.m4s", frag),
+        ]);
+
+        let remuxed = fetch_and_remux_hls_to_mp4(
+            &fetcher,
+            "https://cdn.example.com/cmaf/index.m3u8",
+            4 * 1024 * 1024,
+            false,
+        )
+        .await
+        .expect("async CMAF HLS fetch and remux must succeed");
+
+        assert_eq!(&remuxed.mp4_bytes[4..8], b"ftyp");
+        let moov_pos = remuxed
+            .mp4_bytes
+            .windows(4)
+            .position(|w| w == b"moov")
+            .unwrap();
+        let mdat_pos = remuxed
+            .mp4_bytes
+            .windows(4)
+            .position(|w| w == b"mdat")
+            .unwrap();
+        assert!(moov_pos < mdat_pos, "moov must precede mdat for faststart");
+        assert_eq!(remuxed.video_meta.width, Some(640));
+        assert_eq!(remuxed.video_meta.height, Some(360));
+    }
+
+    #[tokio::test]
+    async fn fetches_and_remuxes_cmaf_hls_with_separate_audio_playlist() {
+        let (v_init, v_frag) = build_synthetic_cmaf_video_init_and_frag();
+        let (a_init, a_frag) = build_synthetic_cmaf_audio_init_and_frag();
+        let master = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",DEFAULT=YES,URI=\"audio/index.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS=\"avc1.42c015,mp4a.40.2\",RESOLUTION=640x360,AUDIO=\"aud\"
+video/index.m3u8
+";
+        let video_pl = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXTINF:2.0,
+frag0.m4s
+#EXT-X-ENDLIST
+";
+        let audio_pl = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXTINF:2.0,
+frag0.m4s
+#EXT-X-ENDLIST
+";
+        let fetcher = MockHlsFetcher::new([
+            (
+                "https://cdn.example.com/cmaf_sep/master.m3u8",
+                Bytes::from_static(master.as_bytes()),
+            ),
+            (
+                "https://cdn.example.com/cmaf_sep/video/index.m3u8",
+                Bytes::from_static(video_pl.as_bytes()),
+            ),
+            ("https://cdn.example.com/cmaf_sep/video/init.mp4", v_init),
+            ("https://cdn.example.com/cmaf_sep/video/frag0.m4s", v_frag),
+            (
+                "https://cdn.example.com/cmaf_sep/audio/index.m3u8",
+                Bytes::from_static(audio_pl.as_bytes()),
+            ),
+            ("https://cdn.example.com/cmaf_sep/audio/init.mp4", a_init),
+            ("https://cdn.example.com/cmaf_sep/audio/frag0.m4s", a_frag),
+        ]);
+
+        let remuxed = fetch_and_remux_hls_to_mp4(
+            &fetcher,
+            "https://cdn.example.com/cmaf_sep/master.m3u8",
+            4 * 1024 * 1024,
+            false,
+        )
+        .await
+        .expect("async CMAF HLS with separate audio must succeed");
+
+        assert_eq!(&remuxed.mp4_bytes[4..8], b"ftyp");
+        assert_eq!(remuxed.video_meta.width, Some(640));
+        assert_eq!(remuxed.video_meta.height, Some(360));
+        let requested = fetcher.requested_urls();
+        assert!(
+            requested
+                .iter()
+                .any(|u| u == "https://cdn.example.com/cmaf_sep/audio/init.mp4"),
+            "separate CMAF audio init map must be fetched asynchronously"
+        );
+        assert!(
+            requested
+                .iter()
+                .any(|u| u == "https://cdn.example.com/cmaf_sep/audio/frag0.m4s"),
+            "separate CMAF audio fragment must be fetched asynchronously"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn offloads_hls_remux_without_blocking_current_thread_runtime() {
+        let runtime_thread = std::thread::current().id();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<std::thread::ThreadId>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let remux_task = tokio::spawn(async move {
+            run_hls_remux_blocking(move || {
+                let _ = started_tx.send(std::thread::current().id());
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|err| {
+                        AppError::Internal(anyhow::anyhow!(
+                            "concurrent async task failed to make progress: {err}"
+                        ))
+                    })?;
+                Ok(42usize)
+            })
+            .await
+        });
+
+        let blocking_thread = started_rx
+            .await
+            .expect("blocking remux worker must start while runtime thread stays responsive");
+        assert_ne!(
+            blocking_thread, runtime_thread,
+            "HLS remux work must execute on Tokio's blocking thread pool"
+        );
+
+        let progressed = Arc::new(AtomicUsize::new(0));
+        let progressed_clone = Arc::clone(&progressed);
+        let concurrent_task = tokio::spawn(async move {
+            for _ in 0..5 {
+                progressed_clone.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        concurrent_task
+            .await
+            .expect("concurrent async task must complete while remux worker is busy");
+        assert_eq!(progressed.load(Ordering::Relaxed), 5);
+
+        release_tx
+            .send(())
+            .expect("release signal must reach blocking remux worker");
+        let value = remux_task
+            .await
+            .expect("remux task join must succeed")
+            .expect("remux helper must return Ok");
+        assert_eq!(value, 42);
     }
 }

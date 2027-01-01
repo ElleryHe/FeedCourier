@@ -38,10 +38,16 @@ jobs:
         run: pnpm --dir web install --frozen-lockfile
 
       - name: Typecheck frontend
-        run: pnpm --dir web exec tsc --noEmit
+        run: pnpm --dir web run typecheck
+
+      - name: Run frontend tests
+        run: pnpm --dir web test
 
       - name: Build production WebUI bundle
         run: pnpm --dir web build
+
+      - name: Verify WebUI bundle split
+        run: pnpm --dir web run verify:bundle
 
       - name: Upload compiled WebUI dist
         uses: actions/upload-artifact@v7

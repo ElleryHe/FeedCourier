@@ -50,8 +50,8 @@ use crate::db::models::{
     AppLocale, Channel, ChannelDestination, DeliveryTaskStatus, FeedHealthStatus, NewChannel,
     NewDestination, NewFeed, NewRoute, SETTING_LOCALE, SETTING_OUTBOUND_PROXY_URL,
     SETTING_PUBLIC_URL, SETTING_SSRF_ALLOWLIST, SETTING_TIMEZONE, SmtpRecipientRow,
-    SmtpRecipientStatus, UpdateChannel, UpdateDestination, UpdateFeed, UpdateRoute, now_unix,
-    unix_to_rfc3339,
+    SmtpRecipientStatus, SmtpRecipientSummary, UpdateChannel, UpdateDestination, UpdateFeed,
+    UpdateRoute, now_unix, unix_to_rfc3339,
 };
 use crate::db::repo::{DeleteGuardOutcome, DeleteJsPluginOutcome};
 use crate::error::{AppError, AppResult};
@@ -424,10 +424,78 @@ pub async fn list_channels(State(state): State<AppState>) -> AppResult<Json<Vec<
         dests_by_channel.entry(d.channel_id).or_default().push(d);
     }
 
+    let smtp_dest_ids: Vec<i64> = channels
+        .iter()
+        .filter(|ch| ch.kind == ChannelKind::Smtp)
+        .flat_map(|ch| {
+            dests_by_channel
+                .get(&ch.id)
+                .into_iter()
+                .flatten()
+                .map(|d| d.id)
+        })
+        .collect();
+    let smtp_summaries = state
+        .db()
+        .get_smtp_recipient_summaries(&smtp_dest_ids)
+        .await?;
+
+    let mut fallback_plugin_schemas: Option<
+        HashMap<String, (serde_json::Value, serde_json::Value)>,
+    > = None;
     let mut out = Vec::with_capacity(channels.len());
     for ch in channels {
+        let plugin_schemas = if ch.kind == ChannelKind::Plugin {
+            match extract_plugin_id_from_channel(&state, &ch) {
+                Some(pid) => {
+                    if let Some(j) = state.runtime().plugins().get_js(&pid) {
+                        Some((
+                            j.manifest.account_schema.clone(),
+                            j.manifest.destination_schema.clone(),
+                        ))
+                    } else {
+                        let cache = match fallback_plugin_schemas.as_ref() {
+                            Some(map) => map,
+                            None => {
+                                let mut map = HashMap::new();
+                                if let Ok(rows) = state.db().list_plugins().await {
+                                    for row in rows {
+                                        if let Some(json) = row.manifest_json.as_deref()
+                                            && let Ok(manifest) = serde_json::from_str::<
+                                                crate::plugins::PluginManifest,
+                                            >(
+                                                json
+                                            )
+                                        {
+                                            map.insert(
+                                                row.id,
+                                                (
+                                                    manifest.account_schema,
+                                                    manifest.destination_schema,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                fallback_plugin_schemas.insert(map)
+                            }
+                        };
+                        cache.get(&pid).cloned()
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let dests = dests_by_channel.remove(&ch.id).unwrap_or_default();
-        out.push(build_channel_dto(&state, ch, dests).await?);
+        out.push(build_channel_dto_with_preloaded(
+            &state,
+            ch,
+            dests,
+            plugin_schemas.as_ref(),
+            &smtp_summaries,
+        )?);
     }
     Ok(Json(out))
 }
@@ -516,8 +584,8 @@ pub async fn create_channel(
         ));
     }
     validate_pacing_and_quotas(
-        Some(req.min_interval_secs),
-        Some(req.jitter_max_secs),
+        req.min_interval_secs,
+        req.jitter_max_secs,
         req.hourly_quota,
         req.daily_quota,
     )?;
@@ -629,12 +697,58 @@ pub async fn create_channel(
                 .validate_config(state.http(), "account", &plugin_cfg.config, req.use_proxy)
                 .await?;
             plugin_cfg.config = normalized;
+            // Apply plugin-recommended rate limits (`capabilities.default_rate_limit`) when the
+            // caller did not explicitly specify custom pacing or quotas.
+            if let Some(rl) = js_plugin
+                .manifest
+                .capabilities
+                .get("default_rate_limit")
+                .and_then(serde_json::Value::as_object)
+            {
+                if req.min_interval_secs.is_none()
+                    && let Some(v) = rl
+                        .get("min_interval_secs")
+                        .and_then(serde_json::Value::as_i64)
+                    && v >= 0
+                {
+                    req.min_interval_secs = Some(v);
+                }
+                if req.jitter_max_secs.is_none()
+                    && let Some(v) = rl
+                        .get("jitter_max_secs")
+                        .and_then(serde_json::Value::as_i64)
+                    && v >= 0
+                {
+                    req.jitter_max_secs = Some(v);
+                }
+                if req.hourly_quota.is_none()
+                    && let Some(v) = rl.get("hourly_quota").and_then(serde_json::Value::as_i64)
+                    && v > 0
+                {
+                    req.hourly_quota = Some(v);
+                }
+                if req.daily_quota.is_none()
+                    && let Some(v) = rl.get("daily_quota").and_then(serde_json::Value::as_i64)
+                    && v > 0
+                {
+                    req.daily_quota = Some(v);
+                }
+            }
             (
                 js_plugin.manifest.name.clone(),
                 serde_json::to_string(&js_plugin.manifest.capabilities)?,
             )
         }
     };
+
+    let min_interval_secs = req.min_interval_secs.unwrap_or(15);
+    let jitter_max_secs = req.jitter_max_secs.unwrap_or(10);
+    validate_pacing_and_quotas(
+        Some(min_interval_secs),
+        Some(jitter_max_secs),
+        req.hourly_quota,
+        req.daily_quota,
+    )?;
 
     let name = explicit_name.unwrap_or(derived_name);
     let credential_group_key = req.config.credential_group_key();
@@ -648,8 +762,8 @@ pub async fn create_channel(
             encrypted_config,
             credential_group_key,
             capabilities_json,
-            min_interval_secs: req.min_interval_secs,
-            jitter_max_secs: req.jitter_max_secs,
+            min_interval_secs,
+            jitter_max_secs,
             hourly_quota: req.hourly_quota,
             daily_quota: req.daily_quota,
             use_proxy: req.use_proxy,
@@ -923,8 +1037,13 @@ pub async fn test_channel(
                 })?;
             let runtime = ensure_channel_plugin_usable(&js_plugin, &plugin_cfg.plugin_id, "")?;
             let effective_locale = req.locale.unwrap_or_else(|| state.runtime().locale());
+            let state_scope = crate::plugins::js_runtime::FcAccountStateScope {
+                db: state.db().clone(),
+                master_key: state.master_key().clone(),
+                scope_key: channel.credential_group_key.clone(),
+            };
             let message = runtime
-                .test_config(
+                .test_config_with_state(
                     state.http(),
                     "account",
                     Some(&plugin_cfg.config),
@@ -932,6 +1051,7 @@ pub async fn test_channel(
                     None,
                     channel.use_proxy,
                     effective_locale.as_str(),
+                    Some(&state_scope),
                 )
                 .await?;
             Ok(Json(TestChannelResponse {
@@ -954,9 +1074,33 @@ pub async fn list_channel_destinations(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("channel {channel_id} not found")))?;
     let dests = state.db().list_destinations_for_channel(channel_id).await?;
+    let plugin_dest_schema = if channel.kind == ChannelKind::Plugin && !dests.is_empty() {
+        resolve_plugin_channel_schemas_for_channel(&state, &channel)
+            .await
+            .map(|(_, ds)| ds)
+    } else {
+        None
+    };
+    let smtp_summaries = if channel.kind == ChannelKind::Smtp {
+        let dest_ids: Vec<i64> = dests.iter().map(|d| d.id).collect();
+        state.db().get_smtp_recipient_summaries(&dest_ids).await?
+    } else {
+        HashMap::new()
+    };
     let mut out = Vec::with_capacity(dests.len());
     for d in dests {
-        out.push(build_destination_dto(&state, d, channel.kind).await?);
+        let smtp_summary = if channel.kind == ChannelKind::Smtp {
+            Some(smtp_summaries.get(&d.id).cloned().unwrap_or_default())
+        } else {
+            None
+        };
+        out.push(ChannelDestinationDto::from_model_with_schema(
+            d,
+            channel.kind,
+            state.master_key(),
+            smtp_summary,
+            plugin_dest_schema.as_ref(),
+        )?);
     }
     Ok(Json(out))
 }
@@ -1291,38 +1435,46 @@ async fn build_destination_dto(
     )
 }
 
-async fn build_channel_dto(
+fn extract_plugin_id_from_channel(state: &AppState, channel: &Channel) -> Option<String> {
+    if channel.kind != ChannelKind::Plugin {
+        return None;
+    }
+    state
+        .master_key()
+        .decrypt_json::<ChannelConfig>(&channel.encrypted_config)
+        .ok()
+        .and_then(|cfg| match cfg {
+            ChannelConfig::Plugin(p) => Some(p.plugin_id),
+            _ => None,
+        })
+}
+
+async fn resolve_plugin_channel_schemas_for_channel(
+    state: &AppState,
+    channel: &Channel,
+) -> Option<(serde_json::Value, serde_json::Value)> {
+    let plugin_id = extract_plugin_id_from_channel(state, channel)?;
+    resolve_plugin_channel_schemas(state, &plugin_id).await
+}
+
+fn build_channel_dto_with_preloaded(
     state: &AppState,
     channel: Channel,
     destinations: Vec<ChannelDestination>,
+    plugin_schemas: Option<&(serde_json::Value, serde_json::Value)>,
+    smtp_summaries: &HashMap<i64, SmtpRecipientSummary>,
 ) -> AppResult<ChannelDto> {
-    let plugin_schemas = if channel.kind == ChannelKind::Plugin {
-        let plugin_id = state
-            .master_key()
-            .decrypt_json::<ChannelConfig>(&channel.encrypted_config)
-            .ok()
-            .and_then(|cfg| match cfg {
-                ChannelConfig::Plugin(p) => Some(p.plugin_id),
-                _ => None,
-            });
-        match plugin_id {
-            Some(pid) => resolve_plugin_channel_schemas(state, &pid).await,
-            None => None,
-        }
-    } else {
-        None
-    };
     let mut dto = ChannelDto::from_model_with_schema(
         channel.clone(),
         Vec::new(),
         state.master_key(),
-        plugin_schemas.as_ref().map(|(a, _)| a),
-        plugin_schemas.as_ref().map(|(_, ds)| ds),
+        plugin_schemas.map(|(a, _)| a),
+        plugin_schemas.map(|(_, ds)| ds),
     )?;
     let mut dest_dtos = Vec::with_capacity(destinations.len());
     for d in destinations {
         let smtp_summary = if channel.kind == ChannelKind::Smtp {
-            Some(state.db().get_smtp_recipient_summary(d.id).await?)
+            Some(smtp_summaries.get(&d.id).cloned().unwrap_or_default())
         } else {
             None
         };
@@ -1331,11 +1483,32 @@ async fn build_channel_dto(
             channel.kind,
             state.master_key(),
             smtp_summary,
-            plugin_schemas.as_ref().map(|(_, ds)| ds),
+            plugin_schemas.map(|(_, ds)| ds),
         )?);
     }
     dto.destinations = dest_dtos;
     Ok(dto)
+}
+
+async fn build_channel_dto(
+    state: &AppState,
+    channel: Channel,
+    destinations: Vec<ChannelDestination>,
+) -> AppResult<ChannelDto> {
+    let plugin_schemas = resolve_plugin_channel_schemas_for_channel(state, &channel).await;
+    let smtp_summaries = if channel.kind == ChannelKind::Smtp {
+        let dest_ids: Vec<i64> = destinations.iter().map(|d| d.id).collect();
+        state.db().get_smtp_recipient_summaries(&dest_ids).await?
+    } else {
+        HashMap::new()
+    };
+    build_channel_dto_with_preloaded(
+        state,
+        channel,
+        destinations,
+        plugin_schemas.as_ref(),
+        &smtp_summaries,
+    )
 }
 
 async fn derive_default_destination_name(
@@ -2120,24 +2293,14 @@ pub async fn update_settings(
 // Plugins & Marketplace (`/api/v1/plugins*`)
 // ===========================================================================
 
-async fn build_plugin_dto_for_manifest(
-    state: &AppState,
+fn assemble_plugin_dto(
     manifest: crate::plugins::PluginManifest,
     source: &str,
     script_sha256: Option<String>,
     row: Option<&crate::db::models::PluginRow>,
     compatible_override: Option<(bool, Option<String>)>,
-) -> AppResult<PluginDto> {
-    let registry = state.runtime().plugins();
-    let mut instances = Vec::new();
-    if manifest.kind == PluginKind::Processor
-        && let Some(plugin) = registry.get(&manifest.id)
-    {
-        let raw_instances = state.db().list_plugin_instances(&manifest.id).await?;
-        for inst in raw_instances {
-            instances.push(build_plugin_instance_dto(state, plugin.as_ref(), inst).await?);
-        }
-    }
+    instances: Vec<PluginInstanceDto>,
+) -> PluginDto {
     let (enabled, installed_version, settings, disabled_reason, updated_at) = match row {
         Some(r) => {
             let settings: serde_json::Value =
@@ -2162,7 +2325,7 @@ async fn build_plugin_dto_for_manifest(
         check_plugin_compatibility(&manifest.api_version, manifest.min_core.as_deref())
     });
     let allowed_hosts = manifest.allowed_hosts.clone();
-    Ok(PluginDto {
+    PluginDto {
         id: manifest.id.clone(),
         source: source.to_string(),
         kind: manifest.kind,
@@ -2179,7 +2342,66 @@ async fn build_plugin_dto_for_manifest(
         instance_count: instances.len(),
         instances,
         updated_at,
-    })
+    }
+}
+
+fn build_preloaded_plugin_instance_dtos(
+    state: &AppState,
+    plugin: Option<&dyn crate::plugins::Plugin>,
+    raw_instances: Vec<crate::db::models::PluginInstanceRow>,
+    cache_counts: &HashMap<i64, i64>,
+) -> AppResult<Vec<PluginInstanceDto>> {
+    let Some(plugin) = plugin else {
+        return Ok(Vec::new());
+    };
+    let mut instances = Vec::with_capacity(raw_instances.len());
+    for inst in raw_instances {
+        let cache_entries = cache_counts.get(&inst.id).copied().unwrap_or(0);
+        instances.push(build_plugin_instance_dto_with_cache_entries(
+            state,
+            plugin,
+            inst,
+            cache_entries,
+        )?);
+    }
+    Ok(instances)
+}
+
+async fn build_plugin_dto_for_manifest(
+    state: &AppState,
+    manifest: crate::plugins::PluginManifest,
+    source: &str,
+    script_sha256: Option<String>,
+    row: Option<&crate::db::models::PluginRow>,
+    compatible_override: Option<(bool, Option<String>)>,
+) -> AppResult<PluginDto> {
+    let registry = state.runtime().plugins();
+    let instances = if manifest.kind == PluginKind::Processor
+        && let Some(plugin) = registry.get(&manifest.id)
+    {
+        let raw_instances = state.db().list_plugin_instances(&manifest.id).await?;
+        let instance_ids: Vec<i64> = raw_instances.iter().map(|inst| inst.id).collect();
+        let cache_counts = state
+            .db()
+            .count_plugin_link_cache_by_instances(&instance_ids)
+            .await?;
+        build_preloaded_plugin_instance_dtos(
+            state,
+            Some(plugin.as_ref()),
+            raw_instances,
+            &cache_counts,
+        )?
+    } else {
+        Vec::new()
+    };
+    Ok(assemble_plugin_dto(
+        manifest,
+        source,
+        script_sha256,
+        row,
+        compatible_override,
+        instances,
+    ))
 }
 
 /// `GET /api/v1/plugins`
@@ -2188,28 +2410,65 @@ pub async fn list_plugins(State(state): State<AppState>) -> AppResult<Json<Vec<P
     let rows = state.db().list_plugins().await?;
     let row_by_id: HashMap<String, _> = rows.into_iter().map(|r| (r.id.clone(), r)).collect();
 
+    let all_instances = state.db().list_all_plugin_instances().await?;
+    let instance_ids: Vec<i64> = all_instances.iter().map(|inst| inst.id).collect();
+    let cache_counts = state
+        .db()
+        .count_plugin_link_cache_by_instances(&instance_ids)
+        .await?;
+    let mut instances_by_plugin: HashMap<String, Vec<crate::db::models::PluginInstanceRow>> =
+        HashMap::new();
+    for inst in all_instances {
+        instances_by_plugin
+            .entry(inst.plugin_id.clone())
+            .or_default()
+            .push(inst);
+    }
+
     let mut out = Vec::new();
     for plugin in registry.list() {
         let manifest = plugin.manifest().clone();
         let row = row_by_id.get(&manifest.id);
-        out.push(
-            build_plugin_dto_for_manifest(&state, manifest, "builtin", None, row, None).await?,
-        );
+        let raw_instances = if manifest.kind == PluginKind::Processor {
+            instances_by_plugin.remove(&manifest.id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let instances = build_preloaded_plugin_instance_dtos(
+            &state,
+            Some(plugin.as_ref()),
+            raw_instances,
+            &cache_counts,
+        )?;
+        out.push(assemble_plugin_dto(
+            manifest, "builtin", None, row, None, instances,
+        ));
     }
     for js_plugin in registry.list_js() {
         let manifest = js_plugin.manifest.clone();
         let row = row_by_id.get(&manifest.id);
-        out.push(
-            build_plugin_dto_for_manifest(
-                &state,
-                manifest,
-                &js_plugin.source,
-                js_plugin.script_sha256.clone(),
-                row,
-                Some((js_plugin.compatible, js_plugin.compatibility_reason.clone())),
+        let (plugin_ref, raw_instances) = if manifest.kind == PluginKind::Processor {
+            (
+                registry.get(&manifest.id),
+                instances_by_plugin.remove(&manifest.id).unwrap_or_default(),
             )
-            .await?,
-        );
+        } else {
+            (None, Vec::new())
+        };
+        let instances = build_preloaded_plugin_instance_dtos(
+            &state,
+            plugin_ref.as_deref(),
+            raw_instances,
+            &cache_counts,
+        )?;
+        out.push(assemble_plugin_dto(
+            manifest,
+            &js_plugin.source,
+            js_plugin.script_sha256.clone(),
+            row,
+            Some((js_plugin.compatible, js_plugin.compatibility_reason.clone())),
+            instances,
+        ));
     }
     Ok(Json(out))
 }
@@ -2690,10 +2949,13 @@ pub async fn list_plugin_instances(
         .get(&plugin_id)
         .ok_or_else(|| AppError::NotFound(format!("plugin '{plugin_id}' not found")))?;
     let raw = state.db().list_plugin_instances(&plugin_id).await?;
-    let mut out = Vec::with_capacity(raw.len());
-    for inst in raw {
-        out.push(build_plugin_instance_dto(&state, plugin.as_ref(), inst).await?);
-    }
+    let instance_ids: Vec<i64> = raw.iter().map(|inst| inst.id).collect();
+    let cache_counts = state
+        .db()
+        .count_plugin_link_cache_by_instances(&instance_ids)
+        .await?;
+    let out =
+        build_preloaded_plugin_instance_dtos(&state, Some(plugin.as_ref()), raw, &cache_counts)?;
     Ok(Json(out))
 }
 
@@ -3022,17 +3284,14 @@ pub async fn get_plugin_market(
     }))
 }
 
-async fn build_plugin_instance_dto(
+fn build_plugin_instance_dto_with_cache_entries(
     state: &AppState,
     plugin: &dyn crate::plugins::Plugin,
     inst: crate::db::models::PluginInstanceRow,
+    cache_entries: i64,
 ) -> AppResult<PluginInstanceDto> {
     let decrypted: serde_json::Value = state.master_key().decrypt_json(&inst.encrypted_config)?;
     let redacted = plugin.redact_instance_config(&decrypted);
-    let cache_entries = state
-        .db()
-        .count_plugin_link_cache_by_instance(inst.id)
-        .await?;
     Ok(PluginInstanceDto {
         id: inst.id,
         plugin_id: inst.plugin_id,
@@ -3043,6 +3302,18 @@ async fn build_plugin_instance_dto(
         created_at: unix_to_rfc3339(inst.created_at),
         updated_at: unix_to_rfc3339(inst.updated_at),
     })
+}
+
+async fn build_plugin_instance_dto(
+    state: &AppState,
+    plugin: &dyn crate::plugins::Plugin,
+    inst: crate::db::models::PluginInstanceRow,
+) -> AppResult<PluginInstanceDto> {
+    let cache_entries = state
+        .db()
+        .count_plugin_link_cache_by_instance(inst.id)
+        .await?;
+    build_plugin_instance_dto_with_cache_entries(state, plugin, inst, cache_entries)
 }
 
 // ===========================================================================

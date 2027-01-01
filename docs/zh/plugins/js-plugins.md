@@ -1,12 +1,12 @@
 ---
-description: "在 FeedCourier (v0.3.1+) 中通过 WebUI 插件市场一键安装进程内沙箱 JS 插件，涵盖官方 ntfy 与 Bark 推送通道以及自定义单文件 .js 插件导入，零 sidecar 容器。"
+description: "在 FeedCourier (v0.3.1+) 中通过 WebUI 插件市场一键安装进程内沙箱 JS 插件，涵盖官方 Bluesky、ntfy 与 Bark 通道以及自定义单文件 .js 插件导入，零 sidecar 容器。"
 ---
 
-# JS 插件（`ntfy`、`Bark` 与自定义 `.js`）
+# JS 插件（`Bluesky`、`ntfy`、`Bark` 与自定义 `.js`）
 
 自 **`v0.3.1`** 起，FeedCourier 内置了**纯 Rust 进程内 JavaScript 沙箱引擎（`boa_engine`）**，可直接在单一主程序二进制中运行单文件 `plugin.js` 插件——**无需额外部署 Docker Compose sidecar、无需暴露新端口，也不依赖 Node.js 或 Python 运行时**。
 
-管理员可以在 **WebUI 插件市场一键安装** 官方维护的 **ntfy** 与 **Bark** 推送通道，随时在线审计已安装插件的完整源码，或直接上传自定义的 `.js` 单文件插件。
+管理员可以在 **WebUI 插件市场一键安装** 官方维护的 **Bluesky**、**ntfy** 与 **Bark** 投递通道，随时在线审计已安装插件的完整源码，或直接上传自定义的 `.js` 单文件插件。
 
 > [!IMPORTANT]
 > JS 插件会接收渲染后的文章内容（标题、摘要、清洗后的 HTML/纯文本与原文链接），并在隔离的 `boa_engine` 沙箱内执行（无本地文件系统、Shell 或环境变量权限）。请仅安装来自可信仓库的插件，或在确认安装前核对其源码与 `allowed_hosts` 域名白名单。
@@ -15,7 +15,7 @@ description: "在 FeedCourier (v0.3.1+) 中通过 WebUI 插件市场一键安装
 
 ## 沙箱与网络安全边界
 
-- **纯 Rust 进程内沙箱（`boa_engine`）**：每次调用在独立沙箱上下文中执行，完全隔离本地文件系统、环境变量、子进程与原始 Socket。
+- **纯 Rust 进程内沙箱（`boa_engine` 常驻热 Worker 池）**：插件运行在常驻 Worker 线程池（`JsWorkerPool`，全局最多 4 个并发 Worker，空闲 30 秒自动回收）中，每个 Worker 仅首次编译一次 ES 模块并复用 Boa `Context`/`Module`，完全隔离本地文件系统、环境变量、子进程与原始 Socket。每次调用结束后宿主会自动清空 `FcHostState`、冻结 `globalThis.fc` 与 `globalThis.fc.accountState`，并在超时、运行报错或空闲到期时立即销毁 Worker；在 `fc.fetch()` / `fc.fetchImageForUpload()` 等待网络 I/O 期间自动释放 Boa CPU 并发许可，避免慢速接口饿死其他插件。
 - **显式 `allowed_hosts` + 管理员显式提交 `format: "uri"` 策略**：`fc.fetch()` 仅允许请求以下两类目标：
   1. 插件在 `meta.allowed_hosts` 中显式声明的公网域名（例如 `ntfy.sh` 或 `api.day.app`），这些域名会直接展示在插件市场卡片与安装确认弹窗中，并全程经过连接层防 DNS Rebinding SSRF 的 `ProtectedHttpClient`。
   2. **仅由管理员显式提交的非空 `format: "uri"` 字段**所对应的精确 `(scheme, host, port)`（如自建 LAN / Docker 的 `ntfy` 或 `Bark` `server_url`），可精确放行直连而**无需放宽订阅源的全局 `SSRF_ALLOWLIST`**。`format: "uri"` 的 Schema `default` **仅当**其主机名是插件自身 `meta.allowed_hosts` 中声明的公网域名（如 `ntfy.sh`、`api.day.app`）时才允许前后端自动填充，且始终走公网 SSRF 防护（不赋予私网直连豁免）；凡不在 `meta.allowed_hosts` 内的 URI `default` 一律不自动填充（前端仅作灰色 `placeholder` 提示）。同时，插件 `validate()` 返回的 `normalized_config` 不得新增 `format: "uri"` 字段，也不得篡改已有 `format: "uri"` 字段的 `(scheme, host, port)` 源站。
@@ -72,6 +72,22 @@ description: "在 FeedCourier (v0.3.1+) 中通过 WebUI 插件市场一键安装
    - **设备密钥（`device_key`）**：填写 Bark App 中的 Device Key（落盘时经 ChaCha20-Poly1305 加密，读取接口自动脱敏）。
    - 按需填写 **分组（`group`）**、**铃声（`sound`）**、**时效级别（`level`）** 或 **图标（`icon`）** 等可选参数。
 5. 点击 **发送测试** 在设备上查收测试通知，随后在 **路由规则** 中绑定即可。
+
+### 3. Bluesky 发帖通道（`bluesky`，`min_core: 0.3.8`）
+
+将 RSS / Atom / JSON Feed 文章直接发布到 **[Bluesky](https://bsky.app/)**（官方 `https://bsky.social` 或自建 AT Protocol PDS），内置官方 **`@atproto/api` `RichText`** 富文本解析器（精确 UTF-8 字节偏移链接、`#标签`、`$股票标签` 与带 24h DID 缓存的 `@mention`）、300 Grapheme 精炼单帖排版、智能配图/外链卡片 Embed（自动压缩最多 4 张图片至 `<= 976 KB` 并附带 `aspectRatio`）、加密会话令牌复用与自动刷新，以及默认写入速率控制。
+
+1. 进入 **插件中心 → 插件市场** → 找到 **Bluesky** → 点击 **一键安装** → **确认安装**。
+2. 进入 **投递通道 → 新建账号** → 选择 **Bluesky**。
+   - FeedCourier 会自动预填安全的 Bluesky 推荐限流配额（`min_interval_secs: 2`、每小时 `1,500` 帖、每天 `10,500` 帖），为 Bluesky 单账号 `5,000 分/小时`、`35,000 分/天`（每帖扣 3 分）写入上限保留安全余量。
+3. 填写 **账号配置**：
+   - **PDS 服务地址（`service_url`）**：默认 `https://bsky.social`，也可填写自建 PDS 地址。
+   - **Handle 或 DID（`identifier`）**：Bluesky Handle（如 `alice.bsky.social`）或 `did:plc:...`。
+   - **应用密码（`app_password`）**：请在 Bluesky 设置 → 隐私与安全 → 应用密码中生成专用 App Password（入库使用 ChaCha20-Poly1305 加密）。
+4. 填写 **首个目的地配置**：
+   - **Embed 模式（`embed_mode`）**：`auto`（默认：正文含图时上传最多 4 张图片并在正文附带可点击原文链接；无图时生成外链预览卡片）、`images_only`、`external_card` 或 `none`。
+   - 可选配置 **解析 `@mention` DID（`resolve_mentions`）**、**正文附加链接（`append_link`）**、**默认标签（`default_hashtags`）** 与 **帖子语言覆盖（`langs_override`）**。
+5. 点击 **验证账号**（会自动预热并加密缓存会话令牌，后续发帖直接复用而无需重复 `createSession`），随后在 **路由规则** 中绑定投递即可。
 
 ---
 

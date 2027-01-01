@@ -14,7 +14,7 @@ use feedcourier::channels::{
 use feedcourier::config::AppConfig;
 use feedcourier::crypto::{
     MasterKey, NONCE_LEN, TAG_LEN, generate_mcp_token, generate_session_token, hash_password,
-    hash_token, sha256_hex, verify_password,
+    hash_password_async, hash_token, sha256_hex, verify_password, verify_password_async,
 };
 use feedcourier::db::Database;
 use feedcourier::db::models::{
@@ -157,6 +157,74 @@ fn argon2id_password_and_sha256_token_helpers() {
     assert!(mcp_raw.starts_with("fcm_adm_"));
     assert_eq!(mcp_hash, hash_token(&mcp_raw));
     assert_eq!(mcp_prefix, &mcp_raw[..12]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn argon2id_async_helpers_do_not_block_single_worker_runtime() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    assert!(
+        hash_password_async("").await.is_err(),
+        "empty password must fail fast"
+    );
+
+    let phc = hash_password_async("correct-horse-battery-staple")
+        .await
+        .expect("async hash");
+    assert!(phc.starts_with("$argon2id$v=19$"));
+    assert!(
+        verify_password_async("correct-horse-battery-staple", &phc)
+            .await
+            .expect("async verify right")
+    );
+    assert!(
+        !verify_password_async("wrong-password", &phc)
+            .await
+            .expect("async verify wrong")
+    );
+    assert!(
+        verify_password_async("correct-horse-battery-staple", "not-a-valid-phc")
+            .await
+            .is_err(),
+        "malformed PHC hash must fail"
+    );
+
+    // Spawn more concurrent verifications than the semaphore concurrency cap (4) on a 1-worker
+    // runtime and verify a fast timer task completes without waiting for Argon2id to finish.
+    let total_tasks = 6usize;
+    let completed = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::with_capacity(total_tasks);
+    for _ in 0..total_tasks {
+        let hash = phc.clone();
+        let completed_clone = Arc::clone(&completed);
+        handles.push(tokio::spawn(async move {
+            let ok = verify_password_async("correct-horse-battery-staple", &hash)
+                .await
+                .expect("concurrent verify");
+            completed_clone.fetch_add(1, Ordering::Release);
+            ok
+        }));
+    }
+
+    // Yield once so the spawned verification tasks begin polling and enter `spawn_blocking`.
+    tokio::task::yield_now().await;
+
+    let timer_handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    });
+    timer_handle.await.expect("timer task completed");
+    let done_when_timer_finished = completed.load(Ordering::Acquire);
+    assert!(
+        done_when_timer_finished < total_tasks,
+        "timer task should complete before all {total_tasks} Argon2id tasks finish (completed={done_when_timer_finished})"
+    );
+
+    for handle in handles {
+        assert!(handle.await.expect("join verify task"));
+    }
+    assert_eq!(completed.load(Ordering::Acquire), total_tasks);
 }
 
 #[tokio::test]
@@ -1993,6 +2061,251 @@ async fn list_delivery_task_details_uses_status_id_composite_index_without_temp_
     assert_eq!(page.len(), 2);
     assert_eq!(page[0].id, delivered_ids[3]);
     assert_eq!(page[1].id, delivered_ids[2]);
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn batch_plugin_link_cache_counts_and_smtp_summaries_handle_edge_cases_and_chunking() {
+    use feedcourier::db::models::{SmtpRecipientStatus, SmtpRecipientSummary};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db = Database::connect(&tmp.path().join("batch_counts.db"), 4)
+        .await
+        .expect("connect db");
+    let key = MasterKey::generate();
+
+    // 1. Empty slices must return empty maps immediately without errors.
+    assert!(
+        db.count_plugin_link_cache_by_instances(&[])
+            .await
+            .expect("empty cache count")
+            .is_empty()
+    );
+    assert!(
+        db.get_smtp_recipient_summaries(&[])
+            .await
+            .expect("empty smtp summaries")
+            .is_empty()
+    );
+
+    // 2. Plugin link cache batch counts: missing IDs, zero-row instances, duplicate IDs, and >500 chunking.
+    db.ensure_plugin_row("link_rewrite_yourls", "1.0.0")
+        .await
+        .expect("ensure plugin row");
+    let enc_inst_cfg = key.encrypt_json(&serde_json::json!({})).expect("encrypt");
+    let inst_a = db
+        .create_plugin_instance("link_rewrite_yourls", "Inst A", &enc_inst_cfg, true)
+        .await
+        .expect("inst A");
+    let inst_b = db
+        .create_plugin_instance("link_rewrite_yourls", "Inst B", &enc_inst_cfg, true)
+        .await
+        .expect("inst B");
+    let inst_empty = db
+        .create_plugin_instance("link_rewrite_yourls", "Inst Empty", &enc_inst_cfg, true)
+        .await
+        .expect("inst empty");
+
+    db.put_plugin_link_cache_batch(
+        inst_a.id,
+        &[
+            (
+                sample_fingerprint("url-a1"),
+                "https://sho.rt/a1".to_string(),
+            ),
+            (
+                sample_fingerprint("url-a2"),
+                "https://sho.rt/a2".to_string(),
+            ),
+            (
+                sample_fingerprint("url-a3"),
+                "https://sho.rt/a3".to_string(),
+            ),
+        ],
+        1_700_000_000,
+    )
+    .await
+    .expect("cache inst A");
+    db.put_plugin_link_cache_batch(
+        inst_b.id,
+        &[(
+            sample_fingerprint("url-b1"),
+            "https://sho.rt/b1".to_string(),
+        )],
+        1_700_000_000,
+    )
+    .await
+    .expect("cache inst B");
+
+    // Build >500 IDs with inst_a in chunk 1, inst_b in chunk 2, plus duplicates and missing IDs.
+    let mut cache_query_ids: Vec<i64> = vec![inst_a.id, inst_empty.id, 999_001];
+    cache_query_ids.extend(10_000..10_520);
+    cache_query_ids.push(inst_b.id);
+    cache_query_ids.push(inst_a.id); // duplicate across chunk boundary
+    assert!(cache_query_ids.len() > 500);
+
+    let cache_counts = db
+        .count_plugin_link_cache_by_instances(&cache_query_ids)
+        .await
+        .expect("batch cache counts");
+    assert_eq!(cache_counts.get(&inst_a.id), Some(&3));
+    assert_eq!(cache_counts.get(&inst_b.id), Some(&1));
+    assert_eq!(cache_counts.get(&inst_empty.id), None);
+    assert_eq!(cache_counts.get(&999_001), None);
+    assert_eq!(cache_counts.len(), 2);
+
+    // 3. SMTP recipient summaries: multi-status, missing IDs, zero-row dests, duplicates, and >500 chunking.
+    let smtp_cfg = ChannelConfig::Smtp(SmtpChannelConfig {
+        host: "smtp.example.com".to_string(),
+        port: 587,
+        security: SmtpSecurity::StartTls,
+        username: Some("mailer@example.com".to_string()),
+        password: Some("secret".to_string()),
+        from_address: "mailer@example.com".to_string(),
+        sender_identity: None,
+    });
+    let smtp_channel = db
+        .create_channel(&NewChannel {
+            name: "Batch SMTP".to_string(),
+            kind: ChannelKind::Smtp,
+            credential_group_key: smtp_cfg.credential_group_key(),
+            encrypted_config: key.encrypt_json(&smtp_cfg).expect("encrypt smtp"),
+            capabilities_json: "{}".to_string(),
+            min_interval_secs: 5,
+            jitter_max_secs: 0,
+            hourly_quota: None,
+            daily_quota: None,
+            use_proxy: false,
+            enabled: true,
+        })
+        .await
+        .expect("create smtp channel");
+
+    let enc_dest = key
+        .encrypt_json(&DestinationConfig::Smtp(SmtpDestinationConfig {
+            to_addresses: vec!["a@example.com".to_string()],
+            reply_to: None,
+        }))
+        .expect("encrypt dest");
+    let dest_multi = db
+        .create_destination(&NewDestination {
+            channel_id: smtp_channel.id,
+            name: "Multi Status Dest".to_string(),
+            encrypted_config: enc_dest.clone(),
+            enabled: true,
+        })
+        .await
+        .expect("dest_multi");
+    let dest_chunk2 = db
+        .create_destination(&NewDestination {
+            channel_id: smtp_channel.id,
+            name: "Chunk 2 Dest".to_string(),
+            encrypted_config: enc_dest.clone(),
+            enabled: true,
+        })
+        .await
+        .expect("dest_chunk2");
+    let dest_empty = db
+        .create_destination(&NewDestination {
+            channel_id: smtp_channel.id,
+            name: "Empty Dest".to_string(),
+            encrypted_config: enc_dest,
+            enabled: true,
+        })
+        .await
+        .expect("dest_empty");
+
+    // Populate all 5 statuses on dest_multi: 2 verified, 1 pending, 1 unverified, 1 unsubscribed, 1 bounced.
+    let multi_hmacs: Vec<String> = (1..=6)
+        .map(|i| key.smtp_recipient_hmac(&format!("user{i}@example.com")))
+        .collect();
+    let multi_rows = db
+        .sync_smtp_recipients_for_destination(
+            dest_multi.id,
+            &multi_hmacs,
+            SmtpRecipientStatus::Unverified,
+            None,
+        )
+        .await
+        .expect("sync multi recipients");
+    assert_eq!(multi_rows.len(), 6);
+    db.mark_smtp_recipient_verified(multi_rows[0].id, "email_code", 1_700_000_001)
+        .await
+        .expect("verify 0");
+    db.mark_smtp_recipient_verified(multi_rows[1].id, "email_code", 1_700_000_002)
+        .await
+        .expect("verify 1");
+    db.set_smtp_recipient_verification_code(
+        multi_rows[2].id,
+        &sample_fingerprint("code-2"),
+        1_700_001_800,
+        1_700_000_003,
+    )
+    .await
+    .expect("pending 2");
+    // multi_rows[3] remains unverified
+    db.mark_smtp_recipient_unsubscribed(multi_rows[4].id, "one_click", 1_700_000_004)
+        .await
+        .expect("unsub 4");
+    db.mark_smtp_recipient_bounced(multi_rows[5].id, "550 5.1.1 user unknown", 1_700_000_005)
+        .await
+        .expect("bounce 5");
+
+    // Populate chunk 2 destination with 2 verified recipients.
+    let chunk2_hmacs = vec![
+        key.smtp_recipient_hmac("chunk2-a@example.com"),
+        key.smtp_recipient_hmac("chunk2-b@example.com"),
+    ];
+    db.sync_smtp_recipients_for_destination(
+        dest_chunk2.id,
+        &chunk2_hmacs,
+        SmtpRecipientStatus::Verified,
+        Some("manual"),
+    )
+    .await
+    .expect("sync chunk2 recipients");
+
+    let mut smtp_query_ids: Vec<i64> = vec![dest_multi.id, dest_empty.id, 888_001];
+    smtp_query_ids.extend(20_000..20_520);
+    smtp_query_ids.push(dest_chunk2.id);
+    smtp_query_ids.push(dest_multi.id); // duplicate across chunk boundary must NOT double-count
+    assert!(smtp_query_ids.len() > 500);
+
+    let summaries = db
+        .get_smtp_recipient_summaries(&smtp_query_ids)
+        .await
+        .expect("batch smtp summaries");
+    let expected_multi = db
+        .get_smtp_recipient_summary(dest_multi.id)
+        .await
+        .expect("single summary multi");
+    assert_eq!(
+        expected_multi,
+        SmtpRecipientSummary {
+            total: 6,
+            verified: 2,
+            pending: 1,
+            unverified: 1,
+            unsubscribed: 1,
+            bounced: 1,
+        }
+    );
+    assert_eq!(summaries.get(&dest_multi.id), Some(&expected_multi));
+    assert_eq!(
+        summaries.get(&dest_chunk2.id),
+        Some(&SmtpRecipientSummary {
+            total: 2,
+            verified: 2,
+            pending: 0,
+            unverified: 0,
+            unsubscribed: 0,
+            bounced: 0,
+        })
+    );
+    assert_eq!(summaries.get(&dest_empty.id), None);
+    assert_eq!(summaries.get(&888_001), None);
+    assert_eq!(summaries.len(), 2);
 
     db.close().await;
 }

@@ -461,7 +461,10 @@ impl DeliveryDispatcher {
         .with_locale(initial_locale);
         let notion_sender = Arc::new(NotionSender::new(net_settings.outbound_proxy_url)?);
         let plugins = PluginRegistry::with_builtins();
-        let plugin_sender = JsChannelSender::new(plugins.clone(), http.clone()).with_db(db.clone());
+        let plugin_sender = JsChannelSender::new(plugins.clone(), http.clone())
+            .with_db(db.clone())
+            .with_master_key(master_key.clone())
+            .with_media_fetcher(Arc::clone(&media_fetcher) as Arc<dyn MediaStreamFetcher>);
         let market_cache = MarketIndexCache::new(config.plugin_index_url.clone());
 
         Ok(Self {

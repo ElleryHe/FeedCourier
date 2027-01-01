@@ -4,7 +4,7 @@ description: "FeedCourier 持续集成、自动化发版与文档站部署说明
 
 # 持续集成、自动化发版与文档部署
 
-FeedCourier 使用 GitHub Actions 流水线（`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`）执行代码检查、许可证合规校验、四平台二进制编译与 Docker Hub 多架构镜像构建，并通过 Cloudflare Workers Static Assets 部署中英双语文档站（`feedcourier.ellery.me`）。
+FeedCourier 使用五条 GitHub Actions 流水线——**CI**（`.github/workflows/ci.yml`）、**自动化发版**（`.github/workflows/release.yml`）、**主分支 PR 守卫**（`.github/workflows/main-pr-guard.yml`）、**回合并同步**（`.github/workflows/sync-main-to-develop.yml`）与 **IndexNow 推送**（`.github/workflows/indexnow.yml`）——共同负责代码检查、分支纪律守卫、许可证合规校验、四平台二进制编译、Docker Hub 多架构镜像构建，并通过 Cloudflare Workers Static Assets 部署中英双语文档站（`feedcourier.ellery.me`）。
 
 ---
 
@@ -14,7 +14,7 @@ FeedCourier 使用 GitHub Actions 流水线（`.github/workflows/ci.yml` 与 `.g
 
 1. **WebUI 构建与类型检查（`web`）**：
    - 环境：Node.js 24 + `pnpm` 10（启用 `--frozen-lockfile`）；
-   - 执行 `tsc --noEmit` TypeScript 类型检查与 `pnpm --dir web build` 生产构建，并将生成的 `web/dist` 作为构件上传供 Rust 编译内嵌。
+   - 执行 `pnpm --dir web run typecheck`（`tsc -b --noEmit`）TypeScript 类型检查与 `pnpm --dir web build` 生产构建，并将生成的 `web/dist` 作为构件上传供 Rust 编译内嵌。
 2. **Rust 后端检查与测试（`rust`）**：
    - 下载 `web/dist` 前端静态产物（由 `rust-embed` 内嵌进二进制）；
    - 执行 `cargo fmt --all --check` 格式检查；
@@ -26,7 +26,15 @@ FeedCourier 使用 GitHub Actions 流水线（`.github/workflows/ci.yml` 与 `.g
 4. **VitePress 双语文档站构建与死链检测（`docs`）**：
    - 运行 `pnpm --dir docs build`，通过 VitePress 构建期死链检测排查中英文内部断链或语法错误。
 5. **容器入口校验与合入总门禁（`docker-web-stage` & `CI Gate`）**：
-   - 验证 `docker-entrypoint.sh` 降权逻辑与 Dockerfile 构建阶段，最终通过 **`CI Gate`** 汇总任务（`if: always()`）要求上述全部 5 个任务均为 `success` 才放行；在 `main` 分支的 `protect-main` 规则集中将其设为必需状态检查，防止失败构建合入并触发自动发版。
+   - 验证 `docker-entrypoint.sh` 降权逻辑与 Dockerfile 构建阶段，最终通过 **`CI Gate`** 汇总任务（`if: always()`）要求上述全部 5 个任务均为 `success` 才放行；**`develop`** 与 **`main`** 分支的规则集均要求通过 **`CI Gate`**，且 **`main`** 额外强制要求 **`Allow only develop -> main PRs`**（`.github/workflows/main-pr-guard.yml`），防止非发版 PR 直接合入并触发自动发版。
+
+---
+
+## 分支模型与自动回合并闭环（`develop` + `main`）
+
+- **`develop`（持久集成开发分支）**：承载全部日常细粒度提交历史、外部贡献者 PR 与自动化 Bot PR（Dependabot / Stitch Loop）。仓库管理员保留直推豁免，所有 Bot 与外部 PR 均须通过 **`CI Gate`** 后合入。
+- **`main`（默认展示与唯一发版分支）**：仅接受来自本仓 `develop` 的发版 PR，通过 **Squash and merge** 保持「每版本 1 条提交」的极简历史。
+- **自动单向回合并（`.github/workflows/sync-main-to-develop.yml`）**：每次 `main` 更新后，使用最小权限 GitHub App 令牌（仅限 `contents: write`，仅在 `develop` 规则集放行、绝不放行 `main`）对 `develop` 自动执行 `git merge --no-ff origin/main`。常规 Squash 发版零文件差异时自动附加 `[skip ci]` 零冗余开销对齐 `merge-base`，真实 Hotfix 改动则自动在 `develop` 触发全套 CI 校验。
 
 ---
 
@@ -64,6 +72,7 @@ flowchart LR
   - `latest`（仅对不带 `-rc` / `-beta` / `-alpha` 后缀的正式版标签更新）
 - **发布环境隔离与标签保护**：
   - `docker-build`、`docker` 与 `release` 任务绑定至 **`release`** GitHub Environment，可在仓库设置中限制仅 `main` 分支与 `v*.*.*` 标签可部署并将 Docker Hub 凭据收口到该环境；
+  - 可在 `release` 环境额外配置可选 Secret `SITE_DISPATCH_TOKEN`（仅授权 `ElleryHe/feedcourier-site` 的 `Contents: Read & Write` 细粒度 PAT），发版完成后即刻发送 `repository_dispatch` 自动刷新 `feedcourier.com` 版本标签（未配置时自动跳过，由官网 6 小时定时任务兜底同步）；
   - 建议配置 `v*.*.*` Tag Ruleset 禁止删除与覆盖既有版本标签（保持 `github-actions[bot]` 创建新标签的权限）。
 
 ### 第三步：自动打标、`CHANGELOG.md` 提取与 `SHA256SUMS.txt` 发布
@@ -87,20 +96,20 @@ flowchart LR
 2. **在 `develop` 分支执行并确保本地检查全部通过**：
 
 ```bash
-pnpm --dir web exec tsc --noEmit && pnpm --dir web build
+pnpm --dir web run typecheck && pnpm --dir web build
 pnpm --dir docs build
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
 ```
 
-3. **发起 PR 合入 `main` 分支**：合并后 GitHub Actions 将自动创建 `v<version>` 附注标签，构建四平台归档与双架构 Docker 镜像，并发布 GitHub Release。
+3. **发起 `develop → main` 发版 PR 并执行 Squash and merge**：合并后 GitHub Actions 将自动创建 `v<version>` 附注标签、构建四平台归档与双架构 Docker 镜像、发布 GitHub Release，并由 `sync-main-to-develop.yml` 自动零差异（`[skip ci]`）回合并至 `develop`。
 
 ---
 
 ## 4. 文档站（`feedcourier.ellery.me`）部署说明
 
-中英双语文档站基于 **VitePress** + **`vitepress-plugin-mermaid`** 构建，托管于 **Cloudflare Workers Static Assets**。
+中英双语文档站基于 **VitePress** + **`vitepress-plugin-mermaid`** 构建，托管于 **Cloudflare Workers Static Assets**，并在文档变更合入 `main` 时通过 `.github/workflows/indexnow.yml` 向 IndexNow 推送更新 URL。
 
 配置文件位于 `docs/wrangler.jsonc`：
 

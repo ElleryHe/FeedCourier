@@ -2741,9 +2741,8 @@ impl Database {
         let (entries_total_fingerprints, entries_active_payloads): (i64, i64) = sqlx::query_as(
             r#"
             SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN payload_purged_at IS NULL THEN 1 ELSE 0 END), 0)
-            FROM entries
+                (SELECT COUNT(*) FROM entries),
+                (SELECT COUNT(*) FROM entries WHERE payload_purged_at IS NULL)
             "#,
         )
         .fetch_one(&self.read_pool)
@@ -3419,12 +3418,80 @@ impl Database {
                 .bind(plugin_id)
                 .execute(&mut *tx)
                 .await?;
+        if res.rows_affected() > 0 {
+            sqlx::query("DELETE FROM plugin_account_state WHERE plugin_id = ?1")
+                .bind(plugin_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         if res.rows_affected() > 0 {
             Ok(DeleteJsPluginOutcome::Deleted)
         } else {
             Ok(DeleteJsPluginOutcome::NotFound)
         }
+    }
+
+    // =========================================================================
+    // Encrypted JS Plugin Account State KV (`plugin_account_state`)
+    // =========================================================================
+
+    /// Fetch the encrypted account-level state blob for `(plugin_id, state_scope_key)`.
+    pub async fn get_plugin_account_state(
+        &self,
+        plugin_id: &str,
+        state_scope_key: &str,
+    ) -> AppResult<Option<Vec<u8>>> {
+        let row: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT encrypted_json FROM plugin_account_state WHERE plugin_id = ?1 AND state_scope_key = ?2",
+        )
+        .bind(plugin_id)
+        .bind(state_scope_key)
+        .fetch_optional(&self.read_pool)
+        .await?;
+        Ok(row.map(|(blob,)| blob))
+    }
+
+    /// Upsert the encrypted account-level state blob for `(plugin_id, state_scope_key)`.
+    pub async fn upsert_plugin_account_state(
+        &self,
+        plugin_id: &str,
+        state_scope_key: &str,
+        encrypted_json: &[u8],
+    ) -> AppResult<()> {
+        let now = now_unix();
+        sqlx::query(
+            r#"
+            INSERT INTO plugin_account_state (plugin_id, state_scope_key, encrypted_json, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT (plugin_id, state_scope_key) DO UPDATE SET
+                encrypted_json = excluded.encrypted_json,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(plugin_id)
+        .bind(state_scope_key)
+        .bind(encrypted_json)
+        .bind(now)
+        .execute(&self.write_pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Delete the persisted account-level state blob for `(plugin_id, state_scope_key)`.
+    pub async fn delete_plugin_account_state(
+        &self,
+        plugin_id: &str,
+        state_scope_key: &str,
+    ) -> AppResult<bool> {
+        let res = sqlx::query(
+            "DELETE FROM plugin_account_state WHERE plugin_id = ?1 AND state_scope_key = ?2",
+        )
+        .bind(plugin_id)
+        .bind(state_scope_key)
+        .execute(&self.write_pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Fetch due persistent `plugin_events` ready for `on_delivered` dispatch.
@@ -3649,6 +3716,39 @@ impl Database {
                 .fetch_one(&self.read_pool)
                 .await?;
         Ok(count)
+    }
+
+    pub async fn count_plugin_link_cache_by_instances(
+        &self,
+        instance_ids: &[i64],
+    ) -> AppResult<HashMap<i64, i64>> {
+        let mut out = HashMap::new();
+        if instance_ids.is_empty() {
+            return Ok(out);
+        }
+        let mut seen = HashSet::with_capacity(instance_ids.len());
+        let unique_ids: Vec<i64> = instance_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect();
+        // Single `IN (...)` batch query per chunk (capped at 500 params to stay well under
+        // SQLite's bind variable limit).
+        for chunk in unique_ids.chunks(500) {
+            let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT instance_id, COUNT(*) FROM plugin_link_cache WHERE instance_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for &instance_id in chunk {
+                sep.push_bind(instance_id);
+            }
+            sep.push_unseparated(") GROUP BY instance_id");
+            let rows: Vec<(i64, i64)> = qb.build_query_as().fetch_all(&self.read_pool).await?;
+            for (instance_id, count) in rows {
+                out.insert(instance_id, count);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn get_plugin_link_cache_batch(
@@ -3944,6 +4044,22 @@ impl Database {
         Ok(row)
     }
 
+    fn apply_smtp_recipient_status_count(
+        summary: &mut SmtpRecipientSummary,
+        status: &str,
+        count: i64,
+    ) {
+        summary.total += count;
+        match status {
+            "verified" => summary.verified = count,
+            "pending" => summary.pending = count,
+            "unverified" => summary.unverified = count,
+            "unsubscribed" => summary.unsubscribed = count,
+            "bounced" => summary.bounced = count,
+            _ => {}
+        }
+    }
+
     pub async fn get_smtp_recipient_summary(
         &self,
         destination_id: i64,
@@ -3956,17 +4072,44 @@ impl Database {
         .await?;
         let mut s = SmtpRecipientSummary::default();
         for (st, count) in rows {
-            s.total += count;
-            match st.as_str() {
-                "verified" => s.verified = count,
-                "pending" => s.pending = count,
-                "unverified" => s.unverified = count,
-                "unsubscribed" => s.unsubscribed = count,
-                "bounced" => s.bounced = count,
-                _ => {}
-            }
+            Self::apply_smtp_recipient_status_count(&mut s, st.as_str(), count);
         }
         Ok(s)
+    }
+
+    pub async fn get_smtp_recipient_summaries(
+        &self,
+        destination_ids: &[i64],
+    ) -> AppResult<HashMap<i64, SmtpRecipientSummary>> {
+        let mut out: HashMap<i64, SmtpRecipientSummary> = HashMap::new();
+        if destination_ids.is_empty() {
+            return Ok(out);
+        }
+        let mut seen = HashSet::with_capacity(destination_ids.len());
+        let unique_ids: Vec<i64> = destination_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect();
+        // Single `IN (...)` batch query per chunk (capped at 500 params to stay well under
+        // SQLite's bind variable limit).
+        for chunk in unique_ids.chunks(500) {
+            let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT destination_id, status, COUNT(*) FROM smtp_recipients WHERE destination_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for &destination_id in chunk {
+                sep.push_bind(destination_id);
+            }
+            sep.push_unseparated(") GROUP BY destination_id, status");
+            let rows: Vec<(i64, String, i64)> =
+                qb.build_query_as().fetch_all(&self.read_pool).await?;
+            for (destination_id, status, count) in rows {
+                let summary = out.entry(destination_id).or_default();
+                Self::apply_smtp_recipient_status_count(summary, status.as_str(), count);
+            }
+        }
+        Ok(out)
     }
 
     /// Atomically validate recipient status, 60s resend cooldown, and hourly cap on `write_pool`,

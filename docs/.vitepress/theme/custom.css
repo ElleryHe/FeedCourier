@@ -1,14 +1,14 @@
 :root {
-  --vp-c-brand-1: #10b981;
-  --vp-c-brand-2: #059669;
-  --vp-c-brand-3: #047857;
-  --vp-c-brand-soft: rgba(16, 185, 129, 0.14);
+  --vp-c-brand-1: #047857;
+  --vp-c-brand-2: #065f46;
+  --vp-c-brand-3: #064e3b;
+  --vp-c-brand-soft: rgba(4, 120, 87, 0.12);
 
   --vp-home-hero-name-color: transparent;
   --vp-home-hero-name-background: -webkit-linear-gradient(
     120deg,
-    #10b981 30%,
-    #34d399
+    #047857 30%,
+    #065f46
   );
   --vp-home-hero-image-background-image: linear-gradient(
     -45deg,
@@ -28,6 +28,11 @@
   --vp-c-brand-2: #10b981;
   --vp-c-brand-3: #059669;
   --vp-c-brand-soft: rgba(52, 211, 153, 0.16);
+  --vp-home-hero-name-background: -webkit-linear-gradient(
+    120deg,
+    #34d399 30%,
+    #6ee7b7
+  );
 
   --vp-c-bg: #09090b;
   --vp-c-bg-alt: #121215;
@@ -111,18 +116,33 @@
 }
 
 .fc-badge-builtin {
-  background: var(--vp-c-brand-soft);
-  color: var(--vp-c-brand-1);
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.dark .fc-badge-builtin {
+  background: rgba(2, 44, 34, 0.7);
+  color: #34d399;
 }
 
 .fc-badge-external {
-  background: rgba(59, 130, 246, 0.14);
-  color: #3b82f6;
+  background: #f0f9ff;
+  color: #0369a1;
+}
+
+.dark .fc-badge-external {
+  background: rgba(8, 47, 73, 0.7);
+  color: #38bdf8;
 }
 
 .fc-badge-soon {
-  background: rgba(245, 158, 11, 0.16);
-  color: #d97706;
+  background: #fffbeb;
+  color: #92400e;
+}
+
+.dark .fc-badge-soon {
+  background: rgba(69, 26, 3, 0.7);
+  color: #fcd34d;
 }
 
 .fc-plugin-desc {

@@ -1,5 +1,5 @@
 ---
-description: "FeedCourier Plugin Framework overview and live Plugin Marketplace catalog powered by ElleryHe/FeedCourier-Plugins (Protocol v1 — built-in Rust plugins & in-process sandboxed JS plugins)."
+description: "FeedCourier Plugin Framework overview and live Plugin Marketplace catalog powered by ElleryHe/FeedCourier-Plugins (Protocol v1 — built-in Rust plugins & in-process sandboxed JS plugins including Bluesky, ntfy, and Bark)."
 ---
 
 # Plugins & Marketplace
@@ -20,7 +20,7 @@ flowchart LR
 
 - **Two Runtime Models Sharing Protocol v1**:
   - **Built-in (`runtime: "builtin"`)**: First-party Rust plugins compiled directly into the single FeedCourier binary (such as [Link Rewrite (YOURLS)](/plugins/link-rewrite)).
-  - **In-Process JS Sandbox (`runtime: "js"`, `v0.3.1+`)**: Single-file `plugin.js` ES modules executed inside a pure-Rust `boa_engine` sandbox — installed in one click from the WebUI Marketplace (with SHA-256 verification) or imported directly via `.js` upload. JS plugins can implement custom **delivery channels** (`deliver`, such as **ntfy** and **Bark**), **render processors** (`onRender`, with `ammonia` HTML re-sanitization), or **post-delivery subscribers** (`onDelivered`).
+  - **In-Process JS Sandbox (`runtime: "js"`, `v0.3.1+`)**: Single-file `plugin.js` ES modules executed inside a pure-Rust `boa_engine` sandbox — installed in one click from the WebUI Marketplace (with SHA-256 verification) or imported directly via `.js` upload. JS plugins can implement custom **delivery channels** (`deliver`, such as **Bluesky**, **ntfy**, and **Bark**), **render processors** (`onRender`, with `ammonia` HTML re-sanitization), or **post-delivery subscribers** (`onDelivered`).
 - **Strict Sandbox & Network Isolation**: JS plugins have zero filesystem, shell, or environment access. Outbound HTTP calls through `fc.fetch()` are constrained strictly to declared `allowed_hosts` plus explicit administrator-configured URI fields, enforced by connect-time DNS SSRF protection and supporting channel `use_proxy` for public hosts.
 - **Per-Route Configuration & Execution Ordering (`RouteOptions.plugins` & `plugin_order`)**: Enable processor plugins globally, configure per-route options, and control execution sequence with up/down ordering arrows in the route editor. Each plugin runs under an isolated 15s wall-clock timeout; non-strict failures record warnings without blocking delivery.
 - **Persistent `on_delivered` Events (`plugin_events`)**: Subscriptions to `on_delivered` are enqueued inside the same SQLite transaction that commits task delivery and dispatched asynchronously with an idempotency key and exponential backoff (up to 5 attempts).
@@ -49,6 +49,6 @@ When you open **Plugins → Marketplace** in the WebUI (`GET /api/v1/plugins/mar
 
 ## Next Steps
 
-- **[JS Plugins (ntfy & Bark)](/plugins/js-plugins)**: One-click WebUI Marketplace setup for **ntfy** and **Bark**, custom `.js` uploads, source inspection, and sandbox network security.
+- **[JS Plugins (Bluesky, ntfy & Bark)](/plugins/js-plugins)**: One-click WebUI Marketplace setup for **Bluesky**, **ntfy**, and **Bark**, custom `.js` uploads, source inspection, and sandbox network security.
 - **[Link Rewrite (YOURLS)](/plugins/link-rewrite)**: Set up self-hosted YOURLS short-link rewriting, authentication modes, `SSRF_ALLOWLIST`, caching, and channel-specific behavior.
 - **[Plugin Development](/plugins/development)**: Plugin API v1 (`plugin.js`) specification, `globalThis.fc` host utilities, sandbox limits, unit testing with `node --test`, and submitting to [`ElleryHe/FeedCourier-Plugins`](https://github.com/ElleryHe/FeedCourier-Plugins).

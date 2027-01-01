@@ -2,6 +2,8 @@ version: 2
 updates:
   - package-ecosystem: "cargo"
     directory: "/"
+    target-branch: "develop"
+    open-pull-requests-limit: 10
     schedule:
       interval: "monthly"
     groups:
@@ -9,8 +11,13 @@ updates:
         applies-to: version-updates
         patterns:
           - "*"
+        exclude-patterns:
+          - "telegram-rich"
+        update-types:
+          - "patch"
   - package-ecosystem: "npm"
     directory: "/web"
+    target-branch: "develop"
     schedule:
       interval: "monthly"
     groups:
@@ -20,6 +27,7 @@ updates:
           - "*"
   - package-ecosystem: "npm"
     directory: "/docs"
+    target-branch: "develop"
     schedule:
       interval: "monthly"
     groups:
@@ -34,6 +42,7 @@ updates:
           - ">= 12.0.0"
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "develop"
     schedule:
       interval: "monthly"
     groups:
@@ -43,6 +52,7 @@ updates:
           - "*"
   - package-ecosystem: "docker"
     directory: "/"
+    target-branch: "develop"
     schedule:
       interval: "monthly"
     ignore:

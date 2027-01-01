@@ -1,5 +1,5 @@
 ---
-description: "FeedCourier 插件框架概览与实时插件市场索引：支持官方内置 Rust 插件与进程内纯 Rust JS 沙箱插件（boa_engine，一键安装 ntfy / Bark 等通道与处理器）。"
+description: "FeedCourier 插件框架概览与实时插件市场索引：支持官方内置 Rust 插件与进程内纯 Rust JS 沙箱插件（boa_engine，一键安装 Bluesky / ntfy / Bark 等通道与处理器）。"
 ---
 
 # 插件概览与市场
@@ -20,7 +20,7 @@ flowchart LR
 
 - **双运行时共用 Protocol v1**：
   - **内置插件（`runtime: "builtin"`）**：第一方 Rust 插件直接编译进单文件二进制（例如 [链接替换 (YOURLS)](/zh/plugins/link-rewrite)）。
-  - **进程内 JS 沙箱插件（`runtime: "js"`，`v0.3.1+`）**：单文件 `plugin.js` ES 模块在纯 Rust `boa_engine` 沙箱中执行，支持在 WebUI 插件市场**一键安装与更新**（强制 SHA-256 校验）或手动上传自定义 `.js` 文件。可实现自定义**投递通道**（`deliver`，如官方 **ntfy** 与 **Bark**）、**渲染处理插件**（`onRender`，返回 HTML 强制经 `ammonia` 清洗）或**投递完成回调**（`onDelivered`）。
+  - **进程内 JS 沙箱插件（`runtime: "js"`，`v0.3.1+`）**：单文件 `plugin.js` ES 模块在纯 Rust `boa_engine` 沙箱中执行，支持在 WebUI 插件市场**一键安装与更新**（强制 SHA-256 校验）或手动上传自定义 `.js` 文件。可实现自定义**投递通道**（`deliver`，如官方 **Bluesky**、**ntfy** 与 **Bark**）、**渲染处理插件**（`onRender`，返回 HTML 强制经 `ammonia` 清洗）或**投递完成回调**（`onDelivered`）。
 - **严格沙箱与网络隔离**：JS 插件无文件系统、Shell 或环境变量权限；通过 `fc.fetch()` 发起的 HTTP 请求严格限制在插件声明的 `allowed_hosts` 及管理员填写的 URI 主机范围内，统一经过连接层防 SSRF 校验，并支持在插件通道账号上开启 `use_proxy` 走全局出站代理访问公网域名。
 - **路由级配置与执行顺序（`RouteOptions.plugins` 与 `plugin_order`）**：在路由编辑器中按需绑定处理插件，并通过上下箭头调整多插件执行顺序。每个插件独立计时（单插件 15 秒超时），非严格模式报错仅记告警、不阻断投递。
 - **持久化 `on_delivered` 回调（`plugin_events`）**：在任务标记为已投递的同一 SQLite 事务内写入事件，由独立调度循环携带幂等键推送，支持最多 5 次指数退避重试。
@@ -49,6 +49,6 @@ flowchart LR
 
 ## 下一步阅读
 
-- **[JS 插件（ntfy 与 Bark）](/zh/plugins/js-plugins)**：一键安装并配置 **ntfy** 与 **Bark** 推送通道、导入自定义 `.js` 插件、查看源码与了解沙箱安全边界。
+- **[JS 插件（Bluesky、ntfy 与 Bark）](/zh/plugins/js-plugins)**：一键安装并配置 **Bluesky**、**ntfy** 与 **Bark** 推送通道、导入自定义 `.js` 插件、查看源码与了解沙箱安全边界。
 - **[链接替换 (YOURLS)](/zh/plugins/link-rewrite)**：配置自托管 YOURLS 短链服务商、鉴权模式、`SSRF_ALLOWLIST` 内网放行、缓存与各渠道行为说明。
 - **[插件开发手册](/zh/plugins/development)**：Plugin API v1（`plugin.js`）模块导出规范、`globalThis.fc` 宿主工具函数、沙箱限制、`node --test` 单元测试与向 [`ElleryHe/FeedCourier-Plugins`](https://github.com/ElleryHe/FeedCourier-Plugins) 提交 PR 指南。

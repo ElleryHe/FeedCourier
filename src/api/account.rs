@@ -15,7 +15,7 @@ use crate::api::dto::{
     TotpEnableRequest, TotpSetupResponse, UpdateAccountRequest,
 };
 use crate::config::validate_admin_username;
-use crate::crypto::{hash_password, hash_token, verify_password};
+use crate::crypto::{hash_password_async, hash_token, verify_password_async};
 use crate::db::models::{
     DEFAULT_ADMIN_USERNAME, SETTING_ADMIN_PASSWORD_HASH, SETTING_ADMIN_RECOVERY_HASHES,
     SETTING_ADMIN_TOTP_LAST_STEP, SETTING_ADMIN_TOTP_PENDING, SETTING_ADMIN_TOTP_SECRET,
@@ -119,7 +119,7 @@ async fn verify_current_password(state: &AppState, password: &str) -> AppResult<
         .get_setting_typed::<String>(SETTING_ADMIN_PASSWORD_HASH)
         .await?;
     let ok = match stored {
-        Some(phc) => verify_password(password, &phc)?,
+        Some(phc) => verify_password_async(password, &phc).await?,
         None => false,
     };
     if !ok {
@@ -219,7 +219,7 @@ pub async fn update_account(
             .await?;
     }
     if let Some(pw) = new_password {
-        let phc = hash_password(pw)?;
+        let phc = hash_password_async(pw).await?;
         state
             .db()
             .set_setting_typed(SETTING_ADMIN_PASSWORD_HASH, &phc)

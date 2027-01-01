@@ -141,10 +141,16 @@ jobs:
         run: pnpm --dir web install --frozen-lockfile
 
       - name: Typecheck frontend
-        run: pnpm --dir web exec tsc --noEmit
+        run: pnpm --dir web run typecheck
+
+      - name: Run frontend tests
+        run: pnpm --dir web test
 
       - name: Build production WebUI bundle
         run: pnpm --dir web build
+
+      - name: Verify WebUI bundle split
+        run: pnpm --dir web run verify:bundle
 
       - name: Upload compiled WebUI dist
         uses: actions/upload-artifact@v7
@@ -561,3 +567,30 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/SHA256SUMS.txt
+
+      - name: Notify feedcourier-site portal to sync release version
+        continue-on-error: true
+        env:
+          SITE_DISPATCH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${SITE_DISPATCH_TOKEN}" ]]; then
+            echo "::notice::SITE_DISPATCH_TOKEN is not configured; skipping instant feedcourier-site dispatch (feedcourier-site scheduled sync will still pick up ${TAG})."
+            exit 0
+          fi
+          PUBLISHED_DATE="$(date -u +%Y-%m-%d)"
+          PAYLOAD="$(jq -nc \
+            --arg tag "${TAG}" \
+            --arg version "${VERSION}" \
+            --arg date "${PUBLISHED_DATE}" \
+            '{event_type: "feedcourier-release", client_payload: {tag: $tag, version: $version, published_date: $date}}')"
+          curl -fsS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${SITE_DISPATCH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/ElleryHe/feedcourier-site/dispatches" \
+            -d "${PAYLOAD}"
+          echo "Dispatched feedcourier-release (${TAG}) to ElleryHe/feedcourier-site."

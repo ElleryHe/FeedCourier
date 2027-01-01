@@ -6,6 +6,12 @@ channel delivery regressions) and focused pull requests are very welcome. For
 full system architecture, database schema, and release pipeline details, see
 the [FeedCourier Documentation](https://feedcourier.ellery.me/reference/architecture).
 
+## Branching & Pull Request Policy
+
+- **Target `develop` for all contributions**: Fork or branch from `develop` and open your pull request targeting **`develop`** (not `main`).
+- **`main` is release-only**: `main` remains the repository default branch and accepts **Squash release merges exclusively from `develop`**. PRs from other branches or forks targeting `main` are blocked automatically by `.github/workflows/main-pr-guard.yml`.
+- **Automated `main → develop` alignment**: After every release squash-merge to `main`, `.github/workflows/sync-main-to-develop.yml` automatically performs a non-destructive `git merge --no-ff` back into `develop` (appending `[skip ci]` on zero-diff release alignments) so detailed commit history on `develop` is preserved with zero merge drift.
+
 ## Prerequisites
 
 - **Rust `stable`** (`2024` Edition, `1.94+`) with `rustfmt` and `clippy`
@@ -21,17 +27,23 @@ so build the frontend bundle before running `cargo` checks or tests. Run the
 full CI verification suite locally before opening a pull request:
 
 ```bash
-# 1. Install dependencies, typecheck, and build the embedded WebUI (web/dist)
+# 1. Install dependencies, typecheck, test, build, and verify the embedded WebUI (web/dist)
 pnpm --dir web install --frozen-lockfile
-pnpm --dir web exec tsc --noEmit
+pnpm --dir web run typecheck
+pnpm --dir web test
 pnpm --dir web build
+pnpm --dir web run verify:bundle
 
-# 2. Check Rust formatting, Clippy lints, and unit + integration tests
+# 2. Build VitePress documentation site (if docs/ changed)
+pnpm --dir docs install --frozen-lockfile
+pnpm --dir docs build
+
+# 3. Check Rust formatting, Clippy lints, and unit + integration tests
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 
-# 3. Audit dependency advisories, licenses, crate bans, and registry sources
+# 4. Audit dependency advisories, licenses, crate bans, and registry sources
 cargo deny check advisories licenses bans sources
 ```
 

@@ -19,7 +19,7 @@ use crate::api::dto::{
 };
 use crate::config::validate_admin_username;
 use crate::crypto::{
-    generate_session_token, hash_password, hash_token, sha256_hex, verify_password,
+    generate_session_token, hash_password_async, hash_token, sha256_hex, verify_password_async,
 };
 use crate::db::models::{
     DEFAULT_ADMIN_USERNAME, SETTING_ADMIN_PASSWORD_HASH, SETTING_ADMIN_USERNAME, now_unix,
@@ -221,7 +221,7 @@ pub async fn auth_setup(
     };
     validate_admin_username(&username)?;
 
-    let phc_hash = hash_password(&req.password)?;
+    let phc_hash = hash_password_async(&req.password).await?;
     state
         .db()
         .set_setting_typed(SETTING_ADMIN_PASSWORD_HASH, &phc_hash)
@@ -250,7 +250,7 @@ pub async fn auth_login(
         .await?;
 
     let password_ok = if let Some(phc_hash) = stored_hash {
-        verify_password(&req.password, &phc_hash)?
+        verify_password_async(&req.password, &phc_hash).await?
     } else if let Some(env_pw) = state
         .config()
         .admin_password
@@ -259,7 +259,7 @@ pub async fn auth_login(
     {
         let matched = constant_time_str_eq(&req.password, env_pw);
         if matched {
-            let phc_hash = hash_password(env_pw)?;
+            let phc_hash = hash_password_async(env_pw).await?;
             state
                 .db()
                 .set_setting_typed(SETTING_ADMIN_PASSWORD_HASH, &phc_hash)

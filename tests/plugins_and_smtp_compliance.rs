@@ -4156,3 +4156,329 @@ async fn round2_qa_regressions_rg01_rg02_rg04_rg05_and_bounce_classifier() {
         overrides.warnings
     );
 }
+
+#[tokio::test]
+async fn webui_list_endpoints_batch_sqlite_queries_and_preserve_dto_payloads() {
+    use feedcourier::channels::{PluginChannelConfig, PluginDestinationConfig};
+
+    let h = V3Harness::new_with_allowlist(false, None, None).await;
+    let cookie = h.setup_admin().await;
+    let now = now_unix();
+
+    // Ensure builtin YOURLS plugin row exists.
+    h.db.ensure_plugin_row("link-rewrite", "1.0.0")
+        .await
+        .expect("ensure link-rewrite row");
+
+    // Seed an unloaded JS channel plugin row (present in SQLite `plugins.manifest_json` only,
+    // NOT loaded into in-memory `PluginRegistry`) to verify secret redaction fallback.
+    let unloaded_manifest = json!({
+        "id": "unloaded_webhook_channel",
+        "name": "Unloaded Webhook",
+        "version": "1.0.0",
+        "api_version": "1",
+        "kind": "channel",
+        "runtime": "js",
+        "account_schema": {
+            "type": "object",
+            "properties": {
+                "api_token": { "type": "string", "secret": true },
+                "endpoint": { "type": "string" }
+            }
+        },
+        "destination_schema": {
+            "type": "object",
+            "properties": {
+                "webhook_secret": { "type": "string", "secret": true },
+                "room": { "type": "string" }
+            }
+        }
+    });
+    h.db.upsert_js_plugin(
+        "unloaded_webhook_channel",
+        "custom",
+        "channel",
+        "1.0.0",
+        "// unloaded",
+        &sha256_hex(b"// unloaded"),
+        &unloaded_manifest.to_string(),
+        Some(false),
+    )
+    .await
+    .expect("upsert unloaded plugin");
+
+    // Seed 12 YOURLS instances with varied cache counts (including 0).
+    let mut created_instance_ids: Vec<(i64, i64)> = Vec::with_capacity(12);
+    for i in 0..12_usize {
+        let cfg = json!({
+            "api_url": format!("https://sho.rt/api-{i}.php"),
+            "auth_mode": "signature",
+            "signature": format!("super-secret-sig-{i}"),
+            "use_proxy": false
+        });
+        let enc = h
+            .master_key
+            .encrypt_json(&cfg)
+            .expect("encrypt yourls inst");
+        let inst =
+            h.db.create_plugin_instance("link-rewrite", &format!("YOURLS #{i:02}"), &enc, true)
+                .await
+                .expect("create yourls inst");
+        let cache_len = (i % 4) as i64; // includes 0 for i % 4 == 0
+        if cache_len > 0 {
+            let entries: Vec<(String, String)> = (0..cache_len)
+                .map(|j| {
+                    (
+                        sha256_hex(format!("url-{i}-{j}").as_bytes()),
+                        format!("https://sho.rt/{i}-{j}"),
+                    )
+                })
+                .collect();
+            h.db.put_plugin_link_cache_batch(inst.id, &entries, now)
+                .await
+                .expect("put cache");
+        }
+        created_instance_ids.push((inst.id, cache_len));
+    }
+
+    // Create 1 SMTP channel and 1 unloaded Plugin channel.
+    let smtp_cfg = ChannelConfig::Smtp(SmtpChannelConfig {
+        host: "smtp.example.test".to_string(),
+        port: 587,
+        security: SmtpSecurity::StartTls,
+        username: Some("bot@example.test".to_string()),
+        password: Some("smtp-secret-password".to_string()),
+        from_address: "bot@example.test".to_string(),
+        sender_identity: None,
+    });
+    let smtp_channel =
+        h.db.create_channel(&NewChannel {
+            name: "Batch SMTP Account".to_string(),
+            kind: ChannelKind::Smtp,
+            credential_group_key: smtp_cfg.credential_group_key(),
+            encrypted_config: h.master_key.encrypt_json(&smtp_cfg).expect("encrypt smtp"),
+            capabilities_json: "{}".to_string(),
+            min_interval_secs: 5,
+            jitter_max_secs: 0,
+            hourly_quota: None,
+            daily_quota: None,
+            use_proxy: false,
+            enabled: true,
+        })
+        .await
+        .expect("create smtp channel");
+
+    let plugin_cfg = ChannelConfig::Plugin(PluginChannelConfig {
+        plugin_id: "unloaded_webhook_channel".to_string(),
+        config: json!({
+            "api_token": "raw-account-secret-token",
+            "endpoint": "https://hooks.example.test"
+        }),
+    });
+    let plugin_channel =
+        h.db.create_channel(&NewChannel {
+            name: "Unloaded Plugin Account".to_string(),
+            kind: ChannelKind::Plugin,
+            credential_group_key: plugin_cfg.credential_group_key(),
+            encrypted_config: h
+                .master_key
+                .encrypt_json(&plugin_cfg)
+                .expect("encrypt plugin channel"),
+            capabilities_json: "{}".to_string(),
+            min_interval_secs: 5,
+            jitter_max_secs: 0,
+            hourly_quota: None,
+            daily_quota: None,
+            use_proxy: false,
+            enabled: true,
+        })
+        .await
+        .expect("create plugin channel");
+
+    let mut expected_smtp_dests = Vec::with_capacity(12);
+    for i in 0..12_usize {
+        let dest_cfg = DestinationConfig::Smtp(SmtpDestinationConfig {
+            to_addresses: vec![format!("v{i}@example.test"), format!("u{i}@example.test")],
+            reply_to: None,
+        });
+        let dest =
+            h.db.create_destination(&NewDestination {
+                channel_id: smtp_channel.id,
+                name: format!("SMTP Dest #{i:02}"),
+                encrypted_config: h
+                    .master_key
+                    .encrypt_json(&dest_cfg)
+                    .expect("encrypt smtp dest"),
+                enabled: true,
+            })
+            .await
+            .expect("create smtp dest");
+        if i % 3 == 0 {
+            expected_smtp_dests.push((dest.id, 0_i64, 0_i64, 0_i64));
+        } else {
+            let hmacs = vec![
+                h.master_key
+                    .smtp_recipient_hmac(&format!("v{i}@example.test")),
+                h.master_key
+                    .smtp_recipient_hmac(&format!("u{i}@example.test")),
+            ];
+            let rows =
+                h.db.sync_smtp_recipients_for_destination(
+                    dest.id,
+                    &hmacs,
+                    SmtpRecipientStatus::Unverified,
+                    None,
+                )
+                .await
+                .expect("sync recipients");
+            h.db.mark_smtp_recipient_verified(rows[0].id, "email_code", now)
+                .await
+                .expect("verify 0");
+            expected_smtp_dests.push((dest.id, 2_i64, 1_i64, 1_i64));
+        }
+    }
+
+    for i in 0..12_usize {
+        let dest_cfg = DestinationConfig::Plugin(PluginDestinationConfig {
+            config: json!({
+                "webhook_secret": format!("raw-dest-secret-{i}"),
+                "room": format!("room-{i:02}")
+            }),
+        });
+        h.db.create_destination(&NewDestination {
+            channel_id: plugin_channel.id,
+            name: format!("Plugin Dest #{i:02}"),
+            encrypted_config: h
+                .master_key
+                .encrypt_json(&dest_cfg)
+                .expect("encrypt plugin dest"),
+            enabled: true,
+        })
+        .await
+        .expect("create plugin dest");
+    }
+
+    let (st1, _, body_plugins) = h
+        .send_json(Method::GET, "/api/v1/plugins", Some(&cookie), None)
+        .await;
+    assert_eq!(st1, StatusCode::OK);
+
+    let (st2, _, body_insts) = h
+        .send_json(
+            Method::GET,
+            "/api/v1/plugins/link-rewrite/instances",
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st2, StatusCode::OK);
+
+    let (st3, _, body_channels) = h
+        .send_json(Method::GET, "/api/v1/channels", Some(&cookie), None)
+        .await;
+    assert_eq!(st3, StatusCode::OK);
+
+    let (st4, _, body_smtp_dests) = h
+        .send_json(
+            Method::GET,
+            &format!("/api/v1/channels/{}/destinations", smtp_channel.id),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st4, StatusCode::OK);
+
+    let (st5, _, body_plugin_dests) = h
+        .send_json(
+            Method::GET,
+            &format!("/api/v1/channels/{}/destinations", plugin_channel.id),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st5, StatusCode::OK);
+
+    // Verify exact DTO payloads, ordering, secret redaction, and counts across all 4 endpoints.
+    let plugins_json = parse_json(&body_plugins);
+    let yourls_plugin = plugins_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "link-rewrite")
+        .expect("link-rewrite plugin present");
+    assert_eq!(yourls_plugin["instance_count"], 12);
+    let list_plugin_insts = yourls_plugin["instances"].as_array().unwrap();
+    let direct_insts = parse_json(&body_insts);
+    assert_eq!(
+        list_plugin_insts,
+        direct_insts.as_array().unwrap(),
+        "GET /api/v1/plugins instances must match GET /api/v1/plugins/{{id}}/instances identically"
+    );
+    let actual_inst_pairs: Vec<(i64, i64)> = list_plugin_insts
+        .iter()
+        .map(|inst| {
+            assert!(
+                !inst["config"].to_string().contains("super-secret-sig-"),
+                "instance secret must be redacted"
+            );
+            (
+                inst["id"].as_i64().unwrap(),
+                inst["cache_entries"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(actual_inst_pairs, created_instance_ids);
+
+    let channels_json = parse_json(&body_channels);
+    let channels_arr = channels_json.as_array().unwrap();
+    let smtp_ch_dto = channels_arr
+        .iter()
+        .find(|c| c["id"] == smtp_channel.id)
+        .expect("smtp channel present");
+    let smtp_dests_from_list = smtp_ch_dto["destinations"].as_array().unwrap();
+    let smtp_dests_direct = parse_json(&body_smtp_dests);
+    assert_eq!(
+        smtp_dests_from_list,
+        smtp_dests_direct.as_array().unwrap(),
+        "SMTP destinations in GET /api/v1/channels must match GET /api/v1/channels/{{id}}/destinations"
+    );
+    let actual_smtp_tuples: Vec<(i64, i64, i64, i64)> = smtp_dests_from_list
+        .iter()
+        .map(|d| {
+            let s = &d["smtp_summary"];
+            (
+                d["id"].as_i64().unwrap(),
+                s["total"].as_i64().unwrap(),
+                s["verified"].as_i64().unwrap(),
+                s["unverified"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(actual_smtp_tuples, expected_smtp_dests);
+
+    // Verify unloaded JS plugin channel + destination secrets are redacted via manifest_json fallback.
+    let plugin_ch_dto = channels_arr
+        .iter()
+        .find(|c| c["id"] == plugin_channel.id)
+        .expect("plugin channel present");
+    assert!(
+        !plugin_ch_dto["config"]
+            .to_string()
+            .contains("raw-account-secret-token"),
+        "unloaded plugin account secret must stay redacted via manifest_json fallback"
+    );
+    let plugin_dests_from_list = plugin_ch_dto["destinations"].as_array().unwrap();
+    let plugin_dests_direct = parse_json(&body_plugin_dests);
+    assert_eq!(
+        plugin_dests_from_list,
+        plugin_dests_direct.as_array().unwrap(),
+        "Plugin destinations in GET /api/v1/channels must match GET /api/v1/channels/{{id}}/destinations"
+    );
+    assert_eq!(plugin_dests_from_list.len(), 12);
+    for d in plugin_dests_from_list {
+        assert!(
+            !d["config"].to_string().contains("raw-dest-secret-"),
+            "unloaded plugin destination secret must stay redacted via manifest_json fallback"
+        );
+    }
+}

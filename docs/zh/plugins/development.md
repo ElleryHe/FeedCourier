@@ -33,6 +33,15 @@ export const meta = {
   hooks: [], // 例如 ["on_render"] 或 ["on_delivered"]
   permissions: ["network"],
   allowed_hosts: ["api.example.com"],
+  capabilities: {
+    // 可选（v0.3.8+）：在 WebUI 与创建通道 API 自动预填推荐限流与配额
+    default_rate_limit: {
+      min_interval_secs: 2,
+      jitter_max_secs: 1,
+      hourly_quota: 1500,
+      daily_quota: 10500
+    }
+  },
   account_schema: {
     type: "object",
     required: ["server_url"],
@@ -95,7 +104,7 @@ export function deliver(input) {
 | `meta` | 全部（必填） | 编译期 | 静态清单对象，声明 `id`、`name`、`version`、`api_version: "1"`、`kind`、`min_core`、`allowed_hosts`、字段 Schema 与 `hooks`。 |
 | `validate(input)` | 全部（可选） | `10s` | 校验 `{ scope: "account" \| "destination" \| "instance", config }`，返回 `{ ok: true, normalized_config? }` 或 `{ ok: false, error }`。`normalized_config` 不得新增 `format: "uri"` 字段，也不得篡改已有 `format: "uri"` 字段的 `(scheme, host, port)` 源站。 |
 | `test(input)` | 全部（可选） | `10s` | 对 `{ scope, account?, destination?, instance?, locale? }` 执行实时连通性测试，返回 `{ ok: true \| false, message?, error? }`。 |
-| `deliver(input)` | `kind: "channel"` | `30s` | 向自定义通道投递渲染后的文章，返回 `{ outcome, status_code?, external_id?, checkpoint?, retry_after_secs?, next_window_at?, diagnostic? }`。 |
+| `deliver(input)` | `kind: "channel"` | `30s` | 向自定义通道投递渲染后的文章，返回 `{ outcome, status_code?, external_id?, checkpoint?, retry_after_secs?, cooldown_credential_group?, next_window_at?, diagnostic? }`。 |
 | `onRender(input)` | `hooks: ["on_render"]` | `15s` | 在通道渲染前改写 `content_html` / `primary_link`；返回的 HTML **强制再次经 `ammonia` 清洗**。 |
 | `onDelivered(input)` | `hooks: ["on_delivered"]` | `10s` | 接收来自持久化 `plugin_events` 队列的至少一次投递完成回调（最多 5 次指数退避重试）。 |
 
@@ -111,7 +120,7 @@ export function deliver(input) {
   - `checkpoint`：上次投递记录的断点 JSON 或 `null`
 - **返回 `outcome`**：
   - `"delivered"`：投递成功（可选附带 `status_code`、`external_id`、`checkpoint`、`diagnostic`）
-  - `"retry"`：临时错误，支持返回 `retry_after_secs`（上游 `429` 或指定 `retry_after_secs` 会触发账号凭据组冷却）
+  - `"retry"`：临时错误，支持返回 `retry_after_secs` 与可选的 `cooldown_credential_group: boolean`（当 `status_code === 429` 或指定 `retry_after_secs` 时默认视为 `true`，触发同凭据组所有通道共享冷却）
   - `"permanent_failure"`：不可重试的永久错误（任务转入 `dead_letter`）
   - `"deferred"`：不消耗尝试次数的延后投递（可选 `next_window_at` 或 `retry_after_secs`）
 
@@ -123,7 +132,11 @@ FeedCourier 会向每次沙箱执行注入只读的 `globalThis.fc` 宿主对象
 
 | 函数 | 签名 | 说明 |
 | :--- | :--- | :--- |
-| `fc.fetch` | `fc.fetch({ method?, url, headers?, body?, timeoutMs? }) -> { status, ok, headers, body }` | 同步 HTTP(S) 请求（通道/校验/测试/onDelivered 每次最多 4 次，`onRender` 最多 10 次；`timeoutMs` 限制在 `100..=15000` 且自动截断至剩余钩子预算内；响应上限 `1 MiB`；禁止重定向；响应头键名统一小写）。每次调用前检查钩子取消标记，执行双层白名单（`meta.allowed_hosts` 走 `ProtectedHttpClient` 防 SSRF + 管理员显式提交的 `format: "uri"` 精确 `(scheme, host, port)` 直连），永久硬拦截云元数据 IP 与主机名（直连或代理均生效），完整遵循通道/实例的 `use_proxy`。 |
+| `fc.fetch` | `fc.fetch({ method?, url, headers?, body?, bodyBase64?, timeoutMs? }) -> { status, ok, headers, body }` | 同步 HTTP(S) 请求（`validate`/`onDelivered` 最多 4 次，`test` 最多 6 次，`onRender` 最多 10 次，`deliver` 最多 16 次；等待网络 I/O 期间自动释放 Boa CPU 信号量许可；支持上限 `1 MiB` 的 UTF-8 `body` 或解码后上限 `2 MiB` 的二进制 `bodyBase64`；`timeoutMs` 限制在 `100..=15000` 且截断至剩余钩子预算内；响应上限 `1 MiB`；禁止重定向；响应头键名统一小写）。执行双层白名单与云元数据硬拦截，完整遵循 `use_proxy`。 |
+| `fc.fetchImageForUpload` | `fc.fetchImageForUpload(url: string, opts?: { maxBytes?, maxDimension?, timeoutMs? }) -> { base64, mimeType, width, height, byteLength }` | *（`0.3.8+` 仅 `deliver()` 可用）* 仅允许抓取当前文章 `entry.media`、`entry.content_html` 或 `feed.favicon_url` 中的图片 URL（不放宽 `allowed_hosts`；原始下载上限 `15 MiB`；与 `fc.fetch()` 共享每次 `deliver` 最多 `16` 次的网络预算，且网络等待期间自动释放 Boa CPU 信号量许可），经由 `ProtectedMediaFetcher` 防 SSRF 下载后自动修正 EXIF 方向、白底合成透明通道并缩放压缩至 `<= maxBytes`（默认 `976,562` 字节）与 `<= maxDimension`（默认 `2048` px），返回 Base64 内容与精确像素宽高。 |
+| `fc.accountState` | `fc.accountState.get() / .set(obj) / .delete()` | *（`0.3.8+` `deliver()` 与 `test()` 可用）* 账号级加密持久化 JSON KV 存储（上限 `32 KiB`，使用 `MasterKey` ChaCha20-Poly1305 加密落盘，按 `(plugin_id, credential_group_key)` 隔离共享），用于跨任务复用/刷新 Bluesky 或 OAuth 会话令牌与 DID 缓存。 |
+| `fc.graphemeLength` | `fc.graphemeLength(str: string) -> number` | *（`0.3.8+`）* 计算 Unicode 扩展字素簇数量（对齐 Bluesky 300 grapheme 上限）。 |
+| `fc.truncateGraphemes` | `fc.truncateGraphemes(str: string, maxGraphemes: number, ellipsis?: string) -> string` | *（`0.3.8+`）* 按 Unicode 扩展字素簇边界安全截断文本（支持可选省略号），永不破坏 Emoji 组合序列。 |
 | `fc.sha256` | `fc.sha256(input: string, encoding?: "hex" \| "base64" \| "base64url") -> string` | 计算 UTF-8 字符串的 SHA-256 摘要（默认小写 `"hex"`）。 |
 | `fc.hmacSha256` | `fc.hmacSha256(message: string, secret: string, encoding?: "hex" \| "base64" \| "base64url") -> string` | 计算 HMAC-SHA256 签名（默认小写 `"hex"`）。 |
 | `fc.md5` | `fc.md5(input: string) -> string` | 计算小写十六进制 MD5 摘要（适配传统 API 签名）。 |
@@ -140,7 +153,7 @@ FeedCourier 会向每次沙箱执行注入只读的 `globalThis.fc` 宿主对象
 
 ## 3. 沙箱与核心安全边界
 
-- **纯 Rust 隔离沙箱（`boa_engine`）**：沙箱内不暴露文件系统、`process`、环境变量、原生扩展、`import` 语句（`IdleModuleLoader`）或原始 Socket。所有钩子必须同步返回（返回 `Promise` 会被拒绝）。
+- **纯 Rust 隔离沙箱（`boa_engine` 常驻热 Worker 池）**：沙箱内不暴露文件系统、`process`、环境变量、原生扩展、`import` 语句（`IdleModuleLoader`）或原始 Socket。所有钩子必须同步返回（返回 `Promise` 会被拒绝）。自 `v0.3.8` 起，`JsWorkerPool` 在每个常驻 Worker 线程上仅首次编译一次模块并复用 Boa `Context`/`Module`（最多 4 个并发 Worker，空闲 `30s` 自动销毁），同时冻结 `globalThis.fc` 与 `globalThis.fc.accountState`、每次调用后清理 `FcHostState`，并在超时、报错或空闲到期时立即淘汰 Worker；`fc.fetch()` 与 `fc.fetchImageForUpload()` 等待网络 I/O 期间临时释放 Boa CPU 并发许可。
 - **双层白名单与管理员显式 `format: "uri"` 策略**：
   - 向未列入 `meta.allowed_hosts` 且非管理员显式提交的 `format: "uri"` 精确 `(scheme, host, port)` 的目标发起 `fc.fetch()` 会在 DNS 解析前立即拒绝（`403 ssrf_blocked`）。
   - 仅**管理员显式提交的非空 `format: "uri"` 字段值**才会进入私网/LAN `admin_uri_origins` 白名单。`format: "uri"` 的 Schema `default` **仅当**其主机名是插件 `meta.allowed_hosts` 中声明的公网域名（如 `ntfy.sh` / `api.day.app`）时才允许前后端自动填充，且始终走公网 SSRF 防护（不豁免私网）；凡不在 `meta.allowed_hosts` 内的 URI `default` 一律不自动填充（前端仅作灰色 `placeholder` 提示）。
@@ -162,7 +175,7 @@ FeedCourier 会向每次沙箱执行注入只读的 `globalThis.fc` 宿主对象
 
 ## 4. 插件市场与单元测试（`ElleryHe/FeedCourier-Plugins`）
 
-官方与社区 JS 插件统一托管在 **[`ElleryHe/FeedCourier-Plugins`](https://github.com/ElleryHe/FeedCourier-Plugins)**（内置 **`ntfy`** 与 **`bark`** 官方通道插件），支持使用 Node.js 24+ 直接运行零依赖单元测试：
+官方与社区 JS 插件统一托管在 **[`ElleryHe/FeedCourier-Plugins`](https://github.com/ElleryHe/FeedCourier-Plugins)**（内置 **`bluesky`**、**`ntfy`** 与 **`bark`** 官方通道插件），支持使用 Node.js 24+ 直接运行零依赖单元测试：
 
 ```bash
 cd FeedCourier-Plugins
@@ -182,11 +195,11 @@ node scripts/build-index.mjs --check --verify-index
 | `homepage`、`repository` | `string` | 严格 `https://` 文档与源码仓库地址。 |
 | `allowed_hosts` | `string[]` | 插件允许通过 `fc.fetch()` 访问的公网域名列表（在 WebUI 卡片与安装弹窗中显式展示）。 |
 | `latest`、`versions` | `string` / `object[]` | 版本列表（`{ version, min_core, path, sha256, changelog_path?, changelog? }`），一键安装时强制执行 SHA-256 校验。 |
-| `hooks`、`permissions` | `string[]` | 钩子声明（`on_render`、`on_delivered`）与权限声明（`["network"]`）。 |
+| `hooks`、`permissions`、`capabilities` | `string[]` / `object` | 钩子声明（`on_render`、`on_delivered`）、权限声明（`["network"]`）以及可选能力声明（如 `default_rate_limit`：`{ min_interval_secs?, jitter_max_secs?, hourly_quota?, daily_quota? }`）。 |
 | `account_schema`、`destination_schema`、`instance_schema`、`route_option_schema` | `object` | 驱动 WebUI 动态表单的 JSON Schema（`format: "password"` 或 `x-secret: true` 字段自动加密与脱敏）。 |
 
 ### 向 `ElleryHe/FeedCourier-Plugins` 提交上架
 
 1. Fork `ElleryHe/FeedCourier-Plugins`，新增 `plugins/<channels|processors>/<id>/<version>/plugin.js`、`CHANGELOG.md`、`plugins/<channels|processors>/<id>/README.md`（及 `README.zh-CN.md`）与 `tests/<id>.test.mjs`。
 2. 在本地运行 `node --test tests/*.test.mjs` 与 `node scripts/build-index.mjs --check` 验证通过。
-3. **请勿在 PR 中手动修改 `index.json`。** PR 阶段由 GitHub Actions 自动校验，合入 `main` 后自动重新生成 `index.json` 与所有版本的 `sha256` 校验值。
+3. **请勿在 PR 中手动修改 `index.json`。** 插件 PR 请统一提交至 `develop` 分支；PR 阶段由 GitHub Actions 自动校验，合入 `develop` 后自动重新生成 `index.json` 与所有版本的 `sha256` 校验值，随后再经 `develop → main` 发版上线。

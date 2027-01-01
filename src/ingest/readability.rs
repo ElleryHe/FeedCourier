@@ -13,8 +13,8 @@ use url::Url;
 use crate::ingest::html::{SanitizedHtmlOutput, sanitize_and_extract_html};
 use crate::net::{DEFAULT_MAX_ARTICLE_BYTES, OutboundRequest, ProtectedHttpClient};
 
-/// Default maximum concurrent Readability full-page fetches & DOM extractions (`2`).
-pub const DEFAULT_READABILITY_CONCURRENCY: usize = 2;
+/// Default maximum concurrent Readability full-page fetches & DOM extractions (`4`).
+pub const DEFAULT_READABILITY_CONCURRENCY: usize = 4;
 
 /// Independent request timeout for full-article fetches so slow origin sites cannot stall feed polling.
 pub const DEFAULT_READABILITY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -40,6 +40,7 @@ pub struct ExtractedArticle {
 #[derive(Debug, Clone)]
 pub struct ReadabilityExtractor {
     semaphore: Arc<Semaphore>,
+    concurrency: usize,
     timeout: Duration,
 }
 
@@ -52,10 +53,17 @@ impl Default for ReadabilityExtractor {
 impl ReadabilityExtractor {
     /// Construct a [`ReadabilityExtractor`] with the given concurrency cap (minimum `1`).
     pub fn new(concurrency: usize) -> Self {
+        let bounded = concurrency.max(1);
         Self {
-            semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
+            semaphore: Arc::new(Semaphore::new(bounded)),
+            concurrency: bounded,
             timeout: DEFAULT_READABILITY_TIMEOUT,
         }
+    }
+
+    /// Configured maximum concurrent Readability extractions.
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
     }
 
     /// Override the per-article HTTP fetch timeout.

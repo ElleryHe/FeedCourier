@@ -8,9 +8,10 @@ pub mod html;
 pub mod opml;
 pub mod readability;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
+use futures_util::stream::{self, StreamExt};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,8 @@ pub use self::filter::{
     CompiledContentFilter, ContentFilterRules, route_matches_entry, route_matches_feed,
 };
 pub use self::fingerprint::{
-    FingerprintInput, FingerprintTier, compute_entry_fingerprint, normalize_canonical_url,
+    FingerprintInput, FingerprintTier, compute_entry_fingerprint, compute_fast_entry_fingerprint,
+    normalize_canonical_url,
 };
 pub use self::html::{
     SanitizedHtmlOutput, classify_media_kind, deduplicate_media, extract_first_sentence,
@@ -280,22 +282,54 @@ impl IngestEngine {
         let meta = extract_feed_metadata(&parsed_feed, &resp.final_url, feed.site_url.as_deref());
         let mut discovered_favicon = meta.favicon_url.clone();
 
-        // Prepare candidate entries (4-tier fingerprint + native HTML sanitization + enclosures).
-        let mut candidates = prepare_candidates(&parsed_feed, &resp.final_url, &meta);
-        order_candidates_oldest_first(&mut candidates);
-
-        // Check which candidate fingerprints already exist on this feed so we never waste
-        // Readability HTTP fetches on already-ingested historical items (without loading the
-        // feed's full historical fingerprint set).
-        let candidate_fps: Vec<&str> = candidates
+        // Phase 1: Lightweight extraction + Tier 1-3 fast fingerprinting BEFORE running `ammonia`
+        // HTML sanitization so already-ingested entries are skipped with zero DOM/HTML work.
+        let raw_candidates = prepare_raw_candidates(&parsed_feed, &resp.final_url, &meta);
+        let all_have_published_at = raw_candidates.iter().all(|c| c.published_at.is_some());
+        let fast_fps: Vec<&str> = raw_candidates
             .iter()
-            .map(|cand| cand.fingerprint_sha256.as_str())
+            .filter_map(|c| c.fast_fingerprint.as_deref())
             .collect();
-        let existing_fps = self
-            .load_existing_fingerprints(feed.id, &candidate_fps)
-            .await?;
-        for cand in &mut candidates {
-            cand.already_exists = existing_fps.contains(&cand.fingerprint_sha256);
+        let existing_fast_fps = self.load_existing_fingerprints(feed.id, &fast_fps).await?;
+
+        let surviving_raw: Vec<RawCandidateEntry> = raw_candidates
+            .into_iter()
+            .filter(|c| {
+                c.fast_fingerprint
+                    .as_deref()
+                    .is_none_or(|fp| !existing_fast_fps.contains(fp))
+            })
+            .collect();
+
+        // Phase 2: Offload `ammonia` HTML sanitization & Tier 4 fallback hashing for ONLY brand-new
+        // (and rare Tier 4) candidates onto the blocking pool.
+        let mut candidates = if surviving_raw.is_empty() {
+            Vec::new()
+        } else {
+            tokio::task::spawn_blocking(move || materialize_candidates(surviving_raw))
+                .await
+                .map_err(|err| {
+                    AppError::Internal(anyhow::anyhow!(
+                        "feed candidate sanitization task panicked: {err}"
+                    ))
+                })?
+        };
+        order_candidates_oldest_first_with_flag(&mut candidates, all_have_published_at);
+
+        // Check Tier 4 fingerprints (entries that lacked raw_id, canonical_url, and title+timestamp)
+        // against SQLite before Readability fetching or DB insertion.
+        let tier4_fps: Vec<&str> = candidates
+            .iter()
+            .filter(|c| c.used_tier4)
+            .map(|c| c.fingerprint_sha256.as_str())
+            .collect();
+        if !tier4_fps.is_empty() {
+            let existing_tier4 = self.load_existing_fingerprints(feed.id, &tier4_fps).await?;
+            for cand in &mut candidates {
+                if cand.used_tier4 {
+                    cand.already_exists = existing_tier4.contains(&cand.fingerprint_sha256);
+                }
+            }
         }
 
         // When `silent_init == true && push_latest_one_if_silent == true`, identify the single
@@ -311,6 +345,58 @@ impl IngestEngine {
         } else {
             None
         };
+
+        // Prefetch Readability full articles with bounded concurrency while preserving exact
+        // oldest -> newest commit ordering below.
+        let mut prefetched_articles: HashMap<usize, ExtractedArticle> = HashMap::new();
+        if feed.fetch_full_content {
+            let readability_targets: Vec<(usize, String)> = candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, cand)| {
+                    if cand.already_exists {
+                        return None;
+                    }
+                    let should_deliver = if !feed.silent_init {
+                        true
+                    } else if push_latest_one_if_silent {
+                        Some(idx) == silent_push_idx
+                    } else {
+                        false
+                    };
+                    if should_deliver {
+                        cand.canonical_url.clone().map(|url| (idx, url))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if !readability_targets.is_empty() {
+                let concurrency = self.readability.concurrency().max(1);
+                let use_proxy = feed.use_proxy;
+                let fetched_items: Vec<(usize, Option<ExtractedArticle>)> =
+                    stream::iter(readability_targets.into_iter().map(|(idx, canon_url)| {
+                        let readability = self.readability.clone();
+                        let http = self.http.clone();
+                        async move {
+                            let extracted = readability
+                                .fetch_and_extract(&http, &canon_url, use_proxy)
+                                .await;
+                            (idx, extracted)
+                        }
+                    }))
+                    .buffer_unordered(concurrency)
+                    .collect()
+                    .await;
+
+                for (idx, maybe_article) in fetched_items {
+                    if let Some(article) = maybe_article {
+                        prefetched_articles.insert(idx, article);
+                    }
+                }
+            }
+        }
 
         let matching_routes = self.load_compiled_routes_for_feed(&feed).await?;
         let timezone = self.db.get_timezone().await;
@@ -330,14 +416,7 @@ impl IngestEngine {
                 false
             };
 
-            if feed.fetch_full_content
-                && should_deliver
-                && let Some(canon_url) = cand.canonical_url.clone()
-                && let Some(extracted) = self
-                    .readability
-                    .fetch_and_extract(&self.http, &canon_url, feed.use_proxy)
-                    .await
-            {
+            if let Some(extracted) = prefetched_articles.remove(&idx) {
                 apply_extracted_article(&mut cand, extracted, &mut discovered_favicon);
             }
 
@@ -462,19 +541,49 @@ impl IngestEngine {
         let meta = extract_feed_metadata(&parsed_feed, &resp.final_url, None);
         let mut discovered_favicon = meta.favicon_url.clone();
 
-        let candidates = prepare_candidates(&parsed_feed, &resp.final_url, &meta);
-        let mut items = Vec::with_capacity(candidates.len().min(PREVIEW_MAX_ITEMS));
+        let candidates: Vec<CandidateEntry> =
+            prepare_candidates(&parsed_feed, &resp.final_url, &meta)
+                .into_iter()
+                .take(PREVIEW_MAX_ITEMS)
+                .collect();
 
-        for (idx, mut cand) in candidates.into_iter().take(PREVIEW_MAX_ITEMS).enumerate() {
+        let mut prefetched_preview: HashMap<usize, ExtractedArticle> = HashMap::new();
+        if fetch_full_content {
+            let preview_targets: Vec<(usize, String)> = candidates
+                .iter()
+                .enumerate()
+                .take(PREVIEW_READABILITY_MAX_ITEMS)
+                .filter_map(|(idx, cand)| cand.canonical_url.clone().map(|url| (idx, url)))
+                .collect();
+            if !preview_targets.is_empty() {
+                let concurrency = self.readability.concurrency().max(1);
+                let fetched_items: Vec<(usize, Option<ExtractedArticle>)> =
+                    stream::iter(preview_targets.into_iter().map(|(idx, canon_url)| {
+                        let readability = self.readability.clone();
+                        let http = self.http.clone();
+                        async move {
+                            let extracted = readability
+                                .fetch_and_extract(&http, &canon_url, use_proxy)
+                                .await;
+                            (idx, extracted)
+                        }
+                    }))
+                    .buffer_unordered(concurrency)
+                    .collect()
+                    .await;
+                for (idx, maybe_article) in fetched_items {
+                    if let Some(article) = maybe_article {
+                        prefetched_preview.insert(idx, article);
+                    }
+                }
+            }
+        }
+
+        let mut items = Vec::with_capacity(candidates.len());
+
+        for (idx, mut cand) in candidates.into_iter().enumerate() {
             let mut full_content_extracted = false;
-            if fetch_full_content
-                && idx < PREVIEW_READABILITY_MAX_ITEMS
-                && let Some(canon_url) = cand.canonical_url.clone()
-                && let Some(extracted) = self
-                    .readability
-                    .fetch_and_extract(&self.http, &canon_url, use_proxy)
-                    .await
-            {
+            if let Some(extracted) = prefetched_preview.remove(&idx) {
                 apply_extracted_article(&mut cand, extracted, &mut discovered_favicon);
                 full_content_extracted = true;
             }
@@ -773,9 +882,12 @@ struct CompiledRoute {
 /// Reorder candidates so the backlog is processed (stored, enqueued, delivered) oldest → newest:
 /// feeds list newest-first, so reverse feed order, then stable-sort by explicit `published_at`
 /// when every candidate carries one.
-fn order_candidates_oldest_first(candidates: &mut [CandidateEntry]) {
+fn order_candidates_oldest_first_with_flag(
+    candidates: &mut [CandidateEntry],
+    all_have_published_at: bool,
+) {
     candidates.reverse();
-    if candidates.iter().all(|c| c.published_at.is_some()) {
+    if all_have_published_at && candidates.iter().all(|c| c.published_at.is_some()) {
         candidates.sort_by_key(|c| c.published_at);
     }
 }
@@ -789,8 +901,22 @@ struct DiscoveredFeedMeta {
 }
 
 #[derive(Debug, Clone)]
+struct RawCandidateEntry {
+    raw_id: Option<String>,
+    fast_fingerprint: Option<String>,
+    published_at: Option<i64>,
+    title: Option<String>,
+    canonical_url: Option<String>,
+    author: Option<String>,
+    effective_base: Url,
+    raw_body_html: String,
+    raw_feed_media: Vec<MediaAttachment>,
+}
+
+#[derive(Debug, Clone)]
 struct CandidateEntry {
     fingerprint_sha256: String,
+    used_tier4: bool,
     published_at: Option<i64>,
     title: Option<String>,
     canonical_url: Option<String>,
@@ -903,13 +1029,13 @@ fn extract_feed_metadata(
     }
 }
 
-fn prepare_candidates(
+fn prepare_raw_candidates(
     parsed_feed: &feed_rs::model::Feed,
     final_feed_url: &Url,
     meta: &DiscoveredFeedMeta,
-) -> Vec<CandidateEntry> {
+) -> Vec<RawCandidateEntry> {
     let site_base_url = meta.site_url.as_deref().and_then(|s| Url::parse(s).ok());
-    let mut seen_batch_fps = HashSet::new();
+    let mut seen_fast_fps = HashSet::new();
     let mut out = Vec::with_capacity(parsed_feed.entries.len());
 
     for entry in &parsed_feed.entries {
@@ -952,35 +1078,80 @@ fn prepare_candidates(
             .or(entry.updated.as_ref())
             .map(|dt| dt.timestamp().as_second());
 
-        let raw_body_html = extract_entry_raw_html(entry);
-        let sanitized = sanitize_and_extract_html(&raw_body_html, Some(&effective_base));
-
         let raw_id = non_empty_string(&entry.id);
-        let plain_body = non_empty_string(&sanitized.plain_text);
-        let fp_input = FingerprintInput {
-            raw_id: raw_id.as_deref(),
-            normalized_canonical_url: canonical_url.as_deref(),
-            explicit_timestamp_unix: published_at,
-            title: title.as_deref(),
-            plain_body: plain_body.as_deref(),
-        };
-        let (fingerprint_sha256, _tier) = compute_entry_fingerprint(&fp_input);
+        let fast_fingerprint = compute_fast_entry_fingerprint(
+            raw_id.as_deref(),
+            canonical_url.as_deref(),
+            published_at,
+            title.as_deref(),
+        )
+        .map(|(fp, _tier)| fp);
 
-        // Deduplicate identical fingerprints within a single malformed feed response.
+        // Deduplicate identical Tier 1-3 fingerprints within a single malformed feed response
+        // before running HTML sanitization.
+        if let Some(ref fp) = fast_fingerprint
+            && !seen_fast_fps.insert(fp.clone())
+        {
+            continue;
+        }
+
+        let raw_body_html = extract_entry_raw_html(entry);
+        let raw_feed_media = extract_feed_entry_media(entry, &effective_base);
+
+        out.push(RawCandidateEntry {
+            raw_id,
+            fast_fingerprint,
+            published_at,
+            title,
+            canonical_url,
+            author,
+            effective_base,
+            raw_body_html,
+            raw_feed_media,
+        });
+    }
+
+    out
+}
+
+fn materialize_candidates(raw_candidates: Vec<RawCandidateEntry>) -> Vec<CandidateEntry> {
+    let mut seen_batch_fps = HashSet::with_capacity(raw_candidates.len());
+    let mut out = Vec::with_capacity(raw_candidates.len());
+
+    for raw in raw_candidates {
+        let sanitized = sanitize_and_extract_html(&raw.raw_body_html, Some(&raw.effective_base));
+
+        let (fingerprint_sha256, used_tier4) = match raw.fast_fingerprint {
+            Some(fp) => (fp, false),
+            None => {
+                let plain_body = non_empty_string(&sanitized.plain_text);
+                let fp_input = FingerprintInput {
+                    raw_id: raw.raw_id.as_deref(),
+                    normalized_canonical_url: raw.canonical_url.as_deref(),
+                    explicit_timestamp_unix: raw.published_at,
+                    title: raw.title.as_deref(),
+                    plain_body: plain_body.as_deref(),
+                };
+                let (fp, _tier) = compute_entry_fingerprint(&fp_input);
+                (fp, true)
+            }
+        };
+
         if !seen_batch_fps.insert(fingerprint_sha256.clone()) {
             continue;
         }
 
-        let mut raw_media = extract_feed_entry_media(entry, &effective_base);
+        let mut raw_media = raw.raw_feed_media;
         raw_media.extend(sanitized.inline_media.clone());
         let media = deduplicate_media(raw_media);
 
         out.push(CandidateEntry {
             fingerprint_sha256,
-            published_at,
-            title,
-            canonical_url,
-            author,
+            used_tier4,
+            published_at: raw.published_at,
+            title: raw.title,
+            canonical_url: raw.canonical_url,
+            author: raw.author,
             sanitized,
             media,
             already_exists: false,
@@ -988,6 +1159,14 @@ fn prepare_candidates(
     }
 
     out
+}
+
+fn prepare_candidates(
+    parsed_feed: &feed_rs::model::Feed,
+    final_feed_url: &Url,
+    meta: &DiscoveredFeedMeta,
+) -> Vec<CandidateEntry> {
+    materialize_candidates(prepare_raw_candidates(parsed_feed, final_feed_url, meta))
 }
 
 fn apply_extracted_article(

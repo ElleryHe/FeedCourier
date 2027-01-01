@@ -4,7 +4,13 @@ import { createRoot } from "react-dom/client";
 import { ApiError } from "@/api/client";
 import { ErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { ToastProvider } from "@/components/ui/toast";
-import { I18nProvider } from "@/i18n";
+import {
+  getCurrentLocale,
+  I18nProvider,
+  initI18n,
+  LocaleLoadErrorCard,
+  LocaleLoadingScreen,
+} from "@/i18n";
 import { App } from "./App";
 import "./index.css";
 
@@ -28,16 +34,43 @@ if (!rootEl) {
   throw new Error("Root element #root not found");
 }
 
-createRoot(rootEl).render(
-  <StrictMode>
-    <I18nProvider>
-      <QueryClientProvider client={queryClient}>
-        <ToastProvider>
-          <ErrorBoundary scope="root">
-            <App />
-          </ErrorBoundary>
-        </ToastProvider>
-      </QueryClientProvider>
-    </I18nProvider>
-  </StrictMode>,
-);
+const root = createRoot(rootEl);
+
+function renderApp() {
+  root.render(
+    <StrictMode>
+      <I18nProvider>
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <ErrorBoundary scope="root">
+              <App />
+            </ErrorBoundary>
+          </ToastProvider>
+        </QueryClientProvider>
+      </I18nProvider>
+    </StrictMode>,
+  );
+}
+
+async function bootstrap() {
+  try {
+    await initI18n();
+    renderApp();
+  } catch (err) {
+    console.error("[FeedCourier] Failed to load initial locale catalog:", err);
+    const locale = getCurrentLocale();
+    document.documentElement.lang = locale;
+    root.render(
+      <LocaleLoadErrorCard
+        locale={locale}
+        onReload={() => window.location.reload()}
+        onRetry={() => {
+          root.render(<LocaleLoadingScreen locale={locale} />);
+          void bootstrap();
+        }}
+      />,
+    );
+  }
+}
+
+void bootstrap();

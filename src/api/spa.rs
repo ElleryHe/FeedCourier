@@ -101,3 +101,51 @@ fn format_content_type(mime_str: &str) -> String {
         mime_str.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn serve_spa_returns_404_for_missing_hashed_asset_chunk() {
+        let uri: Uri = "/assets/nonexistent-lazy-chunk-00000000.js"
+            .parse()
+            .expect("valid uri");
+        let resp = serve_spa(Method::GET, uri).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn serve_spa_serves_embedded_js_chunks_with_immutable_cache_headers() {
+        let js_chunks: Vec<String> = WebAssets::iter()
+            .filter(|p| p.starts_with("assets/") && p.ends_with(".js"))
+            .map(|p| p.into_owned())
+            .collect();
+
+        for rel_path in js_chunks {
+            let uri: Uri = format!("/{rel_path}").parse().expect("valid asset uri");
+            let resp = serve_spa(Method::GET, uri).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected 200 OK for embedded chunk /{rel_path}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("public, max-age=31536000, immutable"),
+                "expected immutable cache header for /{rel_path}"
+            );
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            assert!(
+                content_type.contains("javascript"),
+                "expected javascript content-type for /{rel_path}, got {content_type}"
+            );
+        }
+    }
+}

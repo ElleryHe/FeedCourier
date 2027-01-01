@@ -1,6 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import {
+  type ComponentType,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { api, onUnauthorized } from "@/api/client";
 import {
   DEFAULT_LICENSE,
@@ -20,14 +28,89 @@ import { Button, Card, CardContent } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { LocaleSwitchButton, useI18n } from "@/i18n";
 import { errorMessage } from "@/lib/utils";
-import { AuthGateView } from "@/views/AuthGateView";
-import { ChannelsView } from "@/views/ChannelsView";
-import { FeedsView } from "@/views/FeedsView";
-import { OverviewView } from "@/views/OverviewView";
-import { PluginsView } from "@/views/PluginsView";
-import { RoutesView } from "@/views/RoutesView";
-import { SettingsView } from "@/views/SettingsView";
-import { TasksView } from "@/views/TasksView";
+
+// biome-ignore lint/suspicious/noExplicitAny: matches React.lazy<T extends ComponentType<any>>
+function lazyWithRetry<T extends ComponentType<any>>(
+  loader: () => Promise<{ default: T }>,
+) {
+  return lazy(async () => {
+    try {
+      return await loader();
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return await loader();
+    }
+  });
+}
+
+const LAZY_VIEW_FACTORIES = {
+  auth: () =>
+    lazyWithRetry(() =>
+      import("@/views/AuthGateView").then((mod) => ({
+        default: mod.AuthGateView,
+      })),
+    ),
+  channels: () =>
+    lazyWithRetry(() =>
+      import("@/views/ChannelsView").then((mod) => ({
+        default: mod.ChannelsView,
+      })),
+    ),
+  feeds: () =>
+    lazyWithRetry(() =>
+      import("@/views/FeedsView").then((mod) => ({
+        default: mod.FeedsView,
+      })),
+    ),
+  overview: () =>
+    lazyWithRetry(() =>
+      import("@/views/OverviewView").then((mod) => ({
+        default: mod.OverviewView,
+      })),
+    ),
+  plugins: () =>
+    lazyWithRetry(() =>
+      import("@/views/PluginsView").then((mod) => ({
+        default: mod.PluginsView,
+      })),
+    ),
+  routes: () =>
+    lazyWithRetry(() =>
+      import("@/views/RoutesView").then((mod) => ({
+        default: mod.RoutesView,
+      })),
+    ),
+  settings: () =>
+    lazyWithRetry(() =>
+      import("@/views/SettingsView").then((mod) => ({
+        default: mod.SettingsView,
+      })),
+    ),
+  tasks: () =>
+    lazyWithRetry(() =>
+      import("@/views/TasksView").then((mod) => ({
+        default: mod.TasksView,
+      })),
+    ),
+} as const;
+
+type LazyViewKey = keyof typeof LAZY_VIEW_FACTORIES;
+type LazyViewsMap = {
+  [K in LazyViewKey]: ReturnType<(typeof LAZY_VIEW_FACTORIES)[K]>;
+};
+
+function createInitialLazyViews(): LazyViewsMap {
+  return {
+    auth: LAZY_VIEW_FACTORIES.auth(),
+    channels: LAZY_VIEW_FACTORIES.channels(),
+    feeds: LAZY_VIEW_FACTORIES.feeds(),
+    overview: LAZY_VIEW_FACTORIES.overview(),
+    plugins: LAZY_VIEW_FACTORIES.plugins(),
+    routes: LAZY_VIEW_FACTORIES.routes(),
+    settings: LAZY_VIEW_FACTORIES.settings(),
+    tasks: LAZY_VIEW_FACTORIES.tasks(),
+  };
+}
 
 const VALID_SECTIONS: NavSection[] = [
   "overview",
@@ -53,6 +136,26 @@ export function App() {
   const { m } = useI18n();
   const toast = useToast();
   const queryClient = useQueryClient();
+
+  const [lazyViews, setLazyViews] = useState<LazyViewsMap>(
+    createInitialLazyViews,
+  );
+  const handleChunkRetry = useCallback((viewKey: LazyViewKey) => {
+    setLazyViews((prev) => ({
+      ...prev,
+      [viewKey]: LAZY_VIEW_FACTORIES[viewKey](),
+    }));
+  }, []);
+  const {
+    auth: AuthGateView,
+    channels: ChannelsView,
+    feeds: FeedsView,
+    overview: OverviewView,
+    plugins: PluginsView,
+    routes: RoutesView,
+    settings: SettingsView,
+    tasks: TasksView,
+  } = lazyViews;
 
   const [section, setSection] = useState<NavSection>(parseHashSection);
   const [feedFilterPreset, setFeedFilterPreset] = useState<{
@@ -134,23 +237,42 @@ export function App() {
   const repoUrl = authQuery.data?.repo_url || DEFAULT_REPO_URL;
   const license = authQuery.data?.license || DEFAULT_LICENSE;
 
+  const renderFullScreenLoading = (label: string) => (
+    <div className="flex min-h-screen flex-col bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
+      <div className="flex flex-1 items-center justify-center">
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-2.5 text-xs text-zinc-600 dark:text-zinc-400"
+        >
+          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+          <span>{label}</span>
+        </div>
+      </div>
+      <ComplianceFooter
+        version={version}
+        repoUrl={repoUrl}
+        license={license}
+      />
+    </div>
+  );
+
+  const sectionLoadingFallback = (
+    <div className="flex min-h-[40vh] items-center justify-center">
+      <div
+        role="status"
+        aria-live="polite"
+        className="flex items-center gap-2.5 text-xs text-zinc-600 dark:text-zinc-400"
+      >
+        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+        <span>{m.shell.loadingView}</span>
+      </div>
+    </div>
+  );
+
   // Initial loading state
   if (authQuery.isLoading) {
-    return (
-      <div className="flex min-h-screen flex-col bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
-        <div className="flex flex-1 items-center justify-center">
-          <div className="flex items-center gap-2.5 text-xs text-zinc-500">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            {m.shell.connecting}
-          </div>
-        </div>
-        <ComplianceFooter
-          version={version}
-          repoUrl={repoUrl}
-          license={license}
-        />
-      </div>
-    );
+    return renderFullScreenLoading(m.shell.connecting);
   }
 
   // Backend unreachable diagnostic state
@@ -200,15 +322,19 @@ export function App() {
   // Setup or Login Gate
   if (!authenticated) {
     return (
-      <AuthGateView
-        setupRequired={Boolean(authQuery.data?.setup_required)}
-        version={version}
-        repoUrl={repoUrl}
-        license={license}
-        onAuthenticated={() => {
-          void queryClient.invalidateQueries({ queryKey: ["auth-status"] });
-        }}
-      />
+      <ErrorBoundary scope="root" onRetry={() => handleChunkRetry("auth")}>
+        <Suspense fallback={renderFullScreenLoading(m.shell.loadingView)}>
+          <AuthGateView
+            setupRequired={Boolean(authQuery.data?.setup_required)}
+            version={version}
+            repoUrl={repoUrl}
+            license={license}
+            onAuthenticated={() => {
+              void queryClient.invalidateQueries({ queryKey: ["auth-status"] });
+            }}
+          />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
@@ -231,51 +357,57 @@ export function App() {
       repoUrl={repoUrl}
       license={license}
     >
-      <ErrorBoundary key={section} scope="section">
-        {section === "overview" && (
-          <OverviewView
-            onNavigateFeeds={(status) => {
-              setFeedFilterPreset({
-                status: status ?? "all",
-                nonce: Date.now(),
-              });
-              navigate("feeds");
-            }}
-            onNavigateTasks={(status) => {
-              setTaskFilterPreset({
-                status: status ?? "all",
-                nonce: Date.now(),
-              });
-              navigate("tasks");
-            }}
-            onNavigateSection={navigate}
-          />
-        )}
+      <ErrorBoundary
+        key={section}
+        scope="section"
+        onRetry={() => handleChunkRetry(section)}
+      >
+        <Suspense fallback={sectionLoadingFallback}>
+          {section === "overview" && (
+            <OverviewView
+              onNavigateFeeds={(status) => {
+                setFeedFilterPreset({
+                  status: status ?? "all",
+                  nonce: Date.now(),
+                });
+                navigate("feeds");
+              }}
+              onNavigateTasks={(status) => {
+                setTaskFilterPreset({
+                  status: status ?? "all",
+                  nonce: Date.now(),
+                });
+                navigate("tasks");
+              }}
+              onNavigateSection={navigate}
+            />
+          )}
 
-        {section === "feeds" && (
-          <FeedsView
-            key={`feeds-${feedFilterPreset.nonce}`}
-            initialStatusFilter={feedFilterPreset.status}
-            onNavigateSection={navigate}
-          />
-        )}
+          {section === "feeds" && (
+            <FeedsView
+              key={`feeds-${feedFilterPreset.nonce}`}
+              initialStatusFilter={feedFilterPreset.status}
+              onNavigateSection={navigate}
+            />
+          )}
 
-        {section === "channels" && (
-          <ChannelsView onNavigateSection={navigate} />
-        )}
+          {section === "channels" && (
+            <ChannelsView onNavigateSection={navigate} />
+          )}
 
-        {section === "routes" && <RoutesView onNavigateSection={navigate} />}
+          {section === "routes" && <RoutesView onNavigateSection={navigate} />}
 
-        {section === "plugins" && <PluginsView />}
+          {section === "plugins" && <PluginsView />}
 
-        {section === "tasks" && (
-          <TasksView
-            key={`tasks-${taskFilterPreset.nonce}`}
-            initialStatusFilter={taskFilterPreset.status}
-          />
-        )}
+          {section === "tasks" && (
+            <TasksView
+              key={`tasks-${taskFilterPreset.nonce}`}
+              initialStatusFilter={taskFilterPreset.status}
+            />
+          )}
 
-        {section === "settings" && <SettingsView />}
+          {section === "settings" && <SettingsView />}
+        </Suspense>
       </ErrorBoundary>
     </AppShell>
   );

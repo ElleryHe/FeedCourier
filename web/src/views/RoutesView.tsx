@@ -516,7 +516,9 @@ export function RoutesView({ onNavigateSection }: RoutesViewProps = {}) {
                           </Badge>
                           {route.options.show_read_original === false && (
                             <Badge variant="outline">
-                              {m.routes.readOriginalHiddenBadge}
+                              {route.options.telegram_mode === "media_mode"
+                                ? m.routes.pureMediaBadge
+                                : m.routes.readOriginalHiddenBadge}
                             </Badge>
                           )}
                         </>
@@ -1510,9 +1512,26 @@ function RouteEditorModal({
                 id="tg-show-read-original"
                 checked={showReadOriginal}
                 onCheckedChange={setShowReadOriginal}
-                label={m.routes.editor.showReadOriginalLabel}
-                description={m.routes.editor.showReadOriginalDesc}
+                label={
+                  telegramMode === "media_mode"
+                    ? m.routes.editor.showReadOriginalMediaLabel
+                    : m.routes.editor.showReadOriginalLabel
+                }
+                description={
+                  telegramMode === "media_mode"
+                    ? m.routes.editor.showReadOriginalMediaDesc
+                    : m.routes.editor.showReadOriginalDesc
+                }
               />
+              {telegramMode === "media_mode" && !showReadOriginal && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{m.routes.editor.pureMediaActiveWarning}</span>
+                </div>
+              )}
               {telegramMode === "compact_card" && (
                 <div className="border-t border-zinc-200/70 pt-3 dark:border-zinc-800">
                   <Switch

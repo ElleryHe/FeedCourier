@@ -29,6 +29,9 @@ export const en = {
     errorBoundaryTitle: "Something went wrong in this view",
     errorBoundaryDesc:
       "An unexpected rendering error occurred. You can retry rendering this view or reload the page.",
+    chunkErrorTitle: "Application files updated",
+    chunkErrorDesc:
+      "Failed to load this view's module. If FeedCourier was recently updated, reload the page to load the latest files.",
     reloadPage: "Reload Page",
   },
 
@@ -36,6 +39,9 @@ export const en = {
     consoleTitle: "FeedCourier Console",
     switchLabel: "中文",
     switchTitle: "Switch interface language to Simplified Chinese (切换为简体中文)",
+    switchFailedTitle: "Failed to switch language",
+    switchFailedDesc:
+      "Could not load the selected language pack. Please retry or reload the page.",
   },
 
   theme: {
@@ -60,6 +66,7 @@ export const en = {
     sessionExpiredTitle: "Session expired",
     sessionExpiredDesc: "Please sign in again to continue.",
     connecting: "Connecting to FeedCourier…",
+    loadingView: "Loading view…",
     backendUnreachableTitle: "Backend API Unreachable",
     backendUnreachablePrefix: "Could not reach",
     retryConnection: "Retry Connection",
@@ -691,6 +698,8 @@ export const en = {
         maxJitterLabel: "Max Jitter (Secs)",
         hourlyQuotaLabel: "Hourly Quota (Opt)",
         dailyQuotaLabel: "Daily Quota (Opt)",
+        pluginPrefillNote: (pluginName: string) =>
+          `Quotas below were pre-filled from ${pluginName}'s recommended rate limits. Edit any field to override.`,
         proxyLabel: "Use Outbound Proxy",
         proxyDesc:
           "Route API requests (Telegram / Notion / public Plugin Channel hosts) for all destinations of this account through the global outbound proxy.",
@@ -769,6 +778,7 @@ export const en = {
     previewOn: " · Preview ON",
     previewOff: " · Preview OFF",
     readOriginalHiddenBadge: 'No "Read original"',
+    pureMediaBadge: "Pure media",
     feedFallback: (id: number) => `Feed #${id}`,
     channelFallback: (id: number) => `Channel #${id}`,
     destinationFallback: (id: number) => `Destination #${id}`,
@@ -834,8 +844,13 @@ export const en = {
       linkPreviewDesc:
         "Allow Telegram to display a webpage preview card below the Compact Card message.",
       showReadOriginalLabel: 'Show "Read original" button',
+      showReadOriginalMediaLabel: 'Include caption & "Read original" link',
       showReadOriginalDesc:
-        'Turn off to hide the bottom "Read original" button in Rich Message and Compact Card modes, and the trailing Link line in Media Mode.',
+        'Turn off to hide the bottom "Read original" button in Rich Message and Compact Card modes. In Media Mode, turning this off switches to strict pure-media delivery (no caption, author, excerpt, or link; text-only articles are silently skipped).',
+      showReadOriginalMediaDesc:
+        "Turn off to send strict pure media with no caption, author, opening sentence, or link. Text-only entries with zero media are silently skipped, and failed media never falls back to text links.",
+      pureMediaActiveWarning:
+        "Pure Media Mode active: captions, author, opening sentence, and links are omitted; text-only articles with no media are silently skipped.",
       filtersHeading: "Keyword & Regex Filters (Title + Cleaned Body)",
       includeKeywordsLabel: "Include Keywords (Match Any)",
       includeKeywordsPlaceholder: "Leave empty to allow all…",

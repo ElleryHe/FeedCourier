@@ -1,0 +1,91 @@
+name: main-pr-guard
+
+on:
+  pull_request_target:
+    branches: ["main"]
+    types: [opened, reopened, edited, synchronize]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  pull-requests: write
+
+env:
+  ALLOWED_SOURCE_BRANCH: develop
+
+jobs:
+  enforce-develop-base:
+    name: Allow only develop -> main PRs
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate PR source branch for main
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const allowedBranch = process.env.ALLOWED_SOURCE_BRANCH || 'develop';
+            const baseRepo = pr.base.repo.full_name;
+            const headRepo = pr.head.repo ? pr.head.repo.full_name : '';
+            const headRef = pr.head.ref || '';
+            const baseRef = pr.base.ref || 'main';
+
+            if (headRepo === baseRepo && headRef === allowedBranch) {
+              core.info(`Valid release PR: ${headRepo}:${headRef} -> ${baseRepo}:${baseRef}`);
+              await core.summary
+                .addHeading('Main Branch PR Guard', 3)
+                .addRaw(`Allowed release PR from \`${headRepo}:${headRef}\` into \`${baseRef}\`.`)
+                .write();
+              return;
+            }
+
+            const marker = '<!-- main-pr-guard -->';
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+
+            const alreadyCommented = comments.some(
+              (c) => typeof c.body === 'string' && c.body.includes(marker)
+            );
+
+            if (!alreadyCommented) {
+              const body = [
+                marker,
+                `> [!IMPORTANT]`,
+                `> **Please target the \`${allowedBranch}\` branch instead of \`${baseRef}\` / 请将此 PR 的目标分支改为 \`${allowedBranch}\`**`,
+                ``,
+                `The \`${baseRef}\` branch is reserved exclusively for release merges from \`${allowedBranch}\`. All feature, fix, documentation, and dependency pull requests should target \`${allowedBranch}\`.`,
+                ``,
+                `\`${baseRef}\` 分支仅用于从 \`${allowedBranch}\` 合并发布正式版本。所有功能开发、缺陷修复、文档更新与依赖升级 PR 请提交至 \`${allowedBranch}\` 分支。`,
+                ``,
+                `**How to fix without reopening / 无需重开 PR，原地修改方法：**`,
+                `1. Click **Edit** next to the PR title at the top right / 点击本页右上角 PR 标题旁的 **Edit** 按钮。`,
+                `2. Change the **base** branch dropdown from \`${baseRef}\` to \`${allowedBranch}\` / 将 **base** 目标分支从 \`${baseRef}\` 切换为 \`${allowedBranch}\`。`,
+                `3. Confirm the change (rebase onto \`${allowedBranch}\` if needed) / 确认保存即可（如有需要再基于 \`${allowedBranch}\` 变基）。`,
+              ].join('\n');
+
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                body,
+              });
+            }
+
+            await core.summary
+              .addHeading('Main Branch PR Guard', 3)
+              .addRaw(
+                `Blocked PR from \`${headRepo || 'unknown'}:${headRef}\` targeting \`${baseRef}\`. ` +
+                `Only \`${baseRepo}:${allowedBranch}\` may merge into \`${baseRef}\`. ` +
+                `Please change the PR base branch to \`${allowedBranch}\`.`
+              )
+              .write();
+
+            core.setFailed(
+              `Pull requests targeting '${baseRef}' must originate from '${baseRepo}:${allowedBranch}'. ` +
+              `Please change this PR's base branch to '${allowedBranch}'.`
+            );

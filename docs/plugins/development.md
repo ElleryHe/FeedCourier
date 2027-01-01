@@ -33,6 +33,15 @@ export const meta = {
   hooks: [], // e.g. ["on_render"] or ["on_delivered"]
   permissions: ["network"],
   allowed_hosts: ["api.example.com"],
+  capabilities: {
+    // Optional (v0.3.8+): auto-prefills safe defaults in WebUI & Create Channel API
+    default_rate_limit: {
+      min_interval_secs: 2,
+      jitter_max_secs: 1,
+      hourly_quota: 1500,
+      daily_quota: 10500
+    }
+  },
   account_schema: {
     type: "object",
     required: ["server_url"],
@@ -95,7 +104,7 @@ export function deliver(input) {
 | `meta` | All (required) | Compile-time | Static manifest object describing `id`, `name`, `version`, `api_version: "1"`, `kind`, `min_core`, `allowed_hosts`, schemas, and `hooks`. |
 | `validate(input)` | All (optional) | `10s` | Validates `{ scope: "account" \| "destination" \| "instance", config }`; returns `{ ok: true, normalized_config? }` or `{ ok: false, error }`. `normalized_config` cannot introduce a new `format: "uri"` field or alter the `(scheme, host, port)` origin of an existing `format: "uri"` field. |
 | `test(input)` | All (optional) | `10s` | Runs an interactive connectivity test for `{ scope, account?, destination?, instance?, locale? }`; returns `{ ok: true \| false, message?, error? }`. |
-| `deliver(input)` | `kind: "channel"` | `30s` | Delivers a rendered article to the custom channel. Returns `{ outcome, status_code?, external_id?, checkpoint?, retry_after_secs?, next_window_at?, diagnostic? }`. |
+| `deliver(input)` | `kind: "channel"` | `30s` | Delivers a rendered article to the custom channel. Returns `{ outcome, status_code?, external_id?, checkpoint?, retry_after_secs?, cooldown_credential_group?, next_window_at?, diagnostic? }`. |
 | `onRender(input)` | `hooks: ["on_render"]` | `15s` | Transforms `content_html` / `primary_link` before channel rendering. Returned HTML is **always re-sanitized through `ammonia`**. |
 | `onDelivered(input)` | `hooks: ["on_delivered"]` | `10s` | Receives persistent at-least-once post-delivery notifications dispatched from `plugin_events` (up to 5 attempts with exponential backoff). |
 
@@ -111,7 +120,7 @@ export function deliver(input) {
   - `checkpoint`: prior checkpoint JSON or `null`
 - **Returned `outcome`**:
   - `"delivered"` — delivery succeeded (optional `status_code`, `external_id`, `checkpoint`, `diagnostic`)
-  - `"retry"` — transient error; honors optional `retry_after_secs` (and triggers account-group cooldown on `429` or `retry_after_secs`)
+  - `"retry"` — transient error; honors optional `retry_after_secs` and optional `cooldown_credential_group: boolean` (defaults to `true` when `status_code === 429` or `retry_after_secs` is set, cooling down all channels sharing the same credential group)
   - `"permanent_failure"` — non-retryable failure (moves task to `dead_letter`)
   - `"deferred"` — postpones delivery without consuming an attempt (optional `next_window_at` or `retry_after_secs`)
 
@@ -123,7 +132,11 @@ FeedCourier injects a read-only `globalThis.fc` namespace into every sandboxed e
 
 | Function | Signature | Description |
 | :--- | :--- | :--- |
-| `fc.fetch` | `fc.fetch({ method?, url, headers?, body?, timeoutMs? }) -> { status, ok, headers, body }` | Synchronous HTTP(S) client (max 4 calls per channel/validate/test/onDelivered hook, 10 per `onRender`; `timeoutMs` clamped to `100..=15000` and capped to remaining hook deadline; `1 MiB` response cap; redirects disabled; lowercase response header keys). Checks hook cancellation before executing, enforces the dual allowlist (`meta.allowed_hosts` via `ProtectedHttpClient` SSRF guard + exact `(scheme, host, port)` origins explicitly submitted by an administrator in `format: "uri"` fields), and hard-blocks cloud metadata IPs/hostnames (direct or proxied). Honors channel/instance `use_proxy`. |
+| `fc.fetch` | `fc.fetch({ method?, url, headers?, body?, bodyBase64?, timeoutMs? }) -> { status, ok, headers, body }` | Synchronous HTTP(S) client (max 4 calls for `validate`/`onDelivered`, 6 for `test`, 10 for `onRender`, 16 for `deliver`; releases the Boa CPU semaphore permit while waiting on network I/O; supports UTF-8 `body` up to `1 MiB` or binary `bodyBase64` up to `2 MiB` decoded; `timeoutMs` clamped to `100..=15000` and capped to remaining hook deadline; `1 MiB` response cap; redirects disabled; lowercase response header keys). Enforces the dual allowlist (`meta.allowed_hosts` via `ProtectedHttpClient` SSRF guard + admin-submitted `format: "uri"` origins) and hard-blocks cloud metadata IPs/hostnames (direct or proxied). |
+| `fc.fetchImageForUpload` | `fc.fetchImageForUpload(url: string, opts?: { maxBytes?, maxDimension?, timeoutMs? }) -> { base64, mimeType, width, height, byteLength }` | *(Available in `deliver()` since `0.3.8`)* Downloads an image strictly whitelisted from the current `entry.media`, `entry.content_html`, or `feed.favicon_url` via `ProtectedMediaFetcher` (without widening `allowed_hosts`; raw download capped at `15 MiB`; shares the `16`-call `deliver` network budget with `fc.fetch()` and releases the Boa CPU semaphore permit during network I/O), auto-orients EXIF, composites alpha onto a white matte, auto-downscales/compresses to `<= maxBytes` (default `976,562` bytes) and `<= maxDimension` (default `2048` px), and returns base64 bytes plus exact pixel dimensions. |
+| `fc.accountState` | `fc.accountState.get() / .set(obj) / .delete()` | *(Available in `deliver()` & `test()` since `0.3.8`)* Encrypted per-account persistent JSON KV store (capped at `32 KiB`, ChaCha20-Poly1305 encrypted at rest, scoped by `(plugin_id, credential_group_key)`). Ideal for reusing/refreshing OAuth or AT Protocol session JWTs and handle caches across deliveries without duplicate logins. |
+| `fc.graphemeLength` | `fc.graphemeLength(str: string) -> number` | *(Since `0.3.8`)* Extended Unicode grapheme cluster length (matches Bluesky's 300-grapheme post limit). |
+| `fc.truncateGraphemes` | `fc.truncateGraphemes(str: string, maxGraphemes: number, ellipsis?: string) -> string` | *(Since `0.3.8`)* Truncates text cleanly on Unicode grapheme cluster boundaries with optional ellipsis. |
 | `fc.sha256` | `fc.sha256(input: string, encoding?: "hex" \| "base64" \| "base64url") -> string` | SHA-256 digest of UTF-8 input (defaults to lowercase `"hex"`). |
 | `fc.hmacSha256` | `fc.hmacSha256(message: string, secret: string, encoding?: "hex" \| "base64" \| "base64url") -> string` | HMAC-SHA256 signature (defaults to lowercase `"hex"`). |
 | `fc.md5` | `fc.md5(input: string) -> string` | Lowercase hex MD5 digest (useful for legacy API signatures). |
@@ -140,7 +153,7 @@ FeedCourier injects a read-only `globalThis.fc` namespace into every sandboxed e
 
 ## 3. Sandbox & Core Safety Boundaries
 
-- **Isolated Pure-Rust Engine (`boa_engine`)**: No filesystem, `process`, `env`, native addons, `import` statements (`IdleModuleLoader`), or raw sockets exist inside the sandbox. All hooks must execute synchronously (returning a `Promise` is rejected).
+- **Isolated Pure-Rust Engine (`boa_engine` Warm Worker Pool)**: No filesystem, `process`, `env`, native addons, `import` statements (`IdleModuleLoader`), or raw sockets exist inside the sandbox. All hooks must execute synchronously (returning a `Promise` is rejected). Starting in `v0.3.8`, `JsWorkerPool` compiles each plugin module once per warm worker thread (reusing Boa `Context` + `Module` pairs for up to `30s` idle across the 4-worker pool), freezes `globalThis.fc` and `globalThis.fc.accountState`, scrubs `FcHostState` between calls, and drops workers on timeout, runtime error, or idle expiry. Blocking network I/O in `fc.fetch()` / `fc.fetchImageForUpload()` temporarily releases the Boa CPU semaphore permit.
 - **Dual Network Allowlist & Explicit-Admin `format: "uri"` Policy**:
   - Any `fc.fetch()` attempt to a hostname not listed in `meta.allowed_hosts` or an administrator-submitted `format: "uri"` field is rejected immediately before DNS resolution (`403 ssrf_blocked`).
   - Only **non-empty URI values explicitly submitted by an administrator** enter the private/LAN `admin_uri_origins` allowlist. A `format: "uri"` schema `default` is auto-filled (and pre-filled in WebUI) **only** when its host is a public domain declared in `meta.allowed_hosts` (such as `ntfy.sh` or `api.day.app`), and even then it traverses standard public SSRF validation (`allow_private_origin = false`). Defaults outside `meta.allowed_hosts` are never auto-filled or pre-filled as values (shown only as placeholder hints).
@@ -162,7 +175,7 @@ FeedCourier injects a read-only `globalThis.fc` namespace into every sandboxed e
 
 ## 4. Marketplace Registry & Testing (`ElleryHe/FeedCourier-Plugins`)
 
-Official and community JS plugins live in **[`ElleryHe/FeedCourier-Plugins`](https://github.com/ElleryHe/FeedCourier-Plugins)** — including the reference **`ntfy`** and **`bark`** channel plugins — with zero-dependency unit tests runnable directly under Node.js 24+:
+Official and community JS plugins live in **[`ElleryHe/FeedCourier-Plugins`](https://github.com/ElleryHe/FeedCourier-Plugins)** — including the reference **`bluesky`**, **`ntfy`**, and **`bark`** channel plugins — with zero-dependency unit tests runnable directly under Node.js 24+:
 
 ```bash
 cd FeedCourier-Plugins
@@ -182,11 +195,11 @@ node scripts/build-index.mjs --check --verify-index
 | `homepage`, `repository` | `string` | Strict `https://` documentation and source links. |
 | `allowed_hosts` | `string[]` | Public hostnames the plugin may contact via `fc.fetch()` (displayed as security pills in WebUI). |
 | `latest`, `versions` | `string` / `object[]` | Version list (`{ version, min_core, path, sha256, changelog_path?, changelog? }`) verified by SHA-256 during 1-click install. |
-| `hooks`, `permissions` | `string[]` | Declared hooks (`on_render`, `on_delivered`) and capabilities (`["network"]`). |
+| `hooks`, `permissions`, `capabilities` | `string[]` / `object` | Declared hooks (`on_render`, `on_delivered`), permissions (`["network"]`), and optional capabilities such as `default_rate_limit` (`{ min_interval_secs?, jitter_max_secs?, hourly_quota?, daily_quota? }`). |
 | `account_schema`, `destination_schema`, `instance_schema`, `route_option_schema` | `object` | JSON Schemas driving WebUI dynamic forms (`format: "password"` and `x-secret: true` fields are encrypted & masked automatically). |
 
 ### Submitting a Plugin
 
 1. Fork `ElleryHe/FeedCourier-Plugins`, add `plugins/<channels|processors>/<id>/<version>/plugin.js`, `CHANGELOG.md`, `plugins/<channels|processors>/<id>/README.md` (`README.zh-CN.md`), and `tests/<id>.test.mjs`.
 2. Validate locally with `node --test tests/*.test.mjs` and `node scripts/build-index.mjs --check`.
-3. **Do not manually edit `index.json` in your PR.** GitHub Actions validates every PR and automatically rebuilds `index.json` (including verified `sha256` digests) upon merge to `main`.
+3. **Do not manually edit `index.json` in your PR.** Target `develop` for plugin PRs; GitHub Actions validates every PR and automatically rebuilds `index.json` (including verified `sha256` digests) upon merge to `develop` before release promotion to `main`.

@@ -107,37 +107,57 @@ fn is_tracking_query_param(key: &str) -> bool {
     )
 }
 
-/// Compute the 64-char SHA-256 hex fingerprint and the [`FingerprintTier`] used.
-pub fn compute_entry_fingerprint(input: &FingerprintInput<'_>) -> (String, FingerprintTier) {
+/// Compute a fast Tier 1–3 entry fingerprint from lightweight metadata alone (without requiring
+/// `ammonia` HTML sanitization / `plain_body`). Returns `None` only when an entry must fall back
+/// to Tier 4 (`NormalizedBody`).
+pub fn compute_fast_entry_fingerprint(
+    raw_id: Option<&str>,
+    normalized_canonical_url: Option<&str>,
+    explicit_timestamp_unix: Option<i64>,
+    title: Option<&str>,
+) -> Option<(String, FingerprintTier)> {
     // Tier 1: Non-empty entry `<id>` / `<guid>`.
-    if let Some(trimmed_id) = input.raw_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(trimmed_id) = raw_id.map(str::trim).filter(|s| !s.is_empty()) {
         let payload = format!("id:{trimmed_id}");
-        return (sha256_hex(payload.as_bytes()), FingerprintTier::EntryId);
+        return Some((sha256_hex(payload.as_bytes()), FingerprintTier::EntryId));
     }
 
     // Tier 2: Normalized canonical URL.
-    if let Some(norm_url) = input
-        .normalized_canonical_url
+    if let Some(norm_url) = normalized_canonical_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         let payload = format!("url:{norm_url}");
-        return (
+        return Some((
             sha256_hex(payload.as_bytes()),
             FingerprintTier::CanonicalUrl,
-        );
+        ));
     }
 
     // Tier 3: ONLY when raw feed explicitly provides a published/updated timestamp + non-empty title.
     if let (Some(trimmed_title), Some(unix_ts)) = (
-        input.title.map(str::trim).filter(|s| !s.is_empty()),
-        input.explicit_timestamp_unix,
+        title.map(str::trim).filter(|s| !s.is_empty()),
+        explicit_timestamp_unix,
     ) {
         let payload = format!("title_ts:{trimmed_title}\n{unix_ts}");
-        return (
+        return Some((
             sha256_hex(payload.as_bytes()),
             FingerprintTier::TitleTimestamp,
-        );
+        ));
+    }
+
+    None
+}
+
+/// Compute the 64-char SHA-256 hex fingerprint and the [`FingerprintTier`] used.
+pub fn compute_entry_fingerprint(input: &FingerprintInput<'_>) -> (String, FingerprintTier) {
+    if let Some(fast) = compute_fast_entry_fingerprint(
+        input.raw_id,
+        input.normalized_canonical_url,
+        input.explicit_timestamp_unix,
+        input.title,
+    ) {
+        return fast;
     }
 
     // Tier 4: Normalized plain-text body summary (strip relative-time noise, collapse whitespace,

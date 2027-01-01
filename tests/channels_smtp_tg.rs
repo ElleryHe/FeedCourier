@@ -3437,8 +3437,8 @@ async fn telegram_show_read_original_false_and_structured_compact_card() {
         false,
     );
     assert!(
-        !media_cap_hidden.contains("<a href="),
-        "MediaMode caption with show_read_original=false must omit trailing Link line: {media_cap_hidden}"
+        media_cap_hidden.is_empty(),
+        "MediaMode caption with show_read_original=false must be completely empty (pure media): {media_cap_hidden}"
     );
 
     // 3. Wiremock check: CompactCard sendMessage omits `reply_markup` when `show_read_original = false`.
@@ -3502,6 +3502,252 @@ async fn telegram_show_read_original_false_and_structured_compact_card() {
             .unwrap()
             .starts_with("<b>Release 0.3.3 Highlights</b>"),
         "title must remain clean plain bold text without hyperlink: {body}"
+    );
+}
+
+#[tokio::test]
+async fn telegram_media_mode_strict_pure_media_behavior() {
+    let tg_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/botTOK_PURE/sendPhoto"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "message_id": 9101 }
+        })))
+        .mount(&tg_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/botTOK_PURE/sendMediaGroup"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": [
+                { "message_id": 9102 },
+                { "message_id": 9103 }
+            ]
+        })))
+        .mount(&tg_server)
+        .await;
+
+    let sender = TelegramSender::new()
+        .with_ssrf_allowlist(&["127.0.0.1/32"])
+        .expect("allowlist");
+    let feed = sample_feed(61, "Photo Stream");
+    let route = sample_route(61, RouteOptions::default());
+    let channel = sample_channel(ChannelKind::Telegram, "{}");
+    let destination = sample_destination();
+    let task = sample_task(61);
+    let cfg = ChannelConfig::Telegram(TelegramChannelConfig {
+        bot_token: "TOK_PURE".to_owned(),
+        api_base_url: Some(tg_server.uri()),
+    });
+    let dest_cfg = DestinationConfig::Telegram(TelegramDestinationConfig {
+        chat_id: "-100999".to_owned(),
+        message_thread_id: None,
+    });
+    let pure_opts = RouteOptions {
+        telegram_mode: TelegramDeliveryMode::MediaMode,
+        show_read_original: false,
+        ..RouteOptions::default()
+    };
+
+    // Case 1: 0-media text-only entry -> silently skipped with ZERO Telegram API requests.
+    let mut text_only = sample_entry("pure-text-only", Vec::new());
+    text_only.author = Some("Alice".to_owned());
+    text_only.first_sentence = Some("Text only post".to_owned());
+    text_only.canonical_url = Some("https://example.com/text-only".to_owned());
+    let ctx_zero = DeliveryContext {
+        task: &task,
+        entry: &text_only,
+        feed: &feed,
+        route: &route,
+        route_options: pure_opts.clone(),
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: feedcourier::plugins::RenderOverrides::default(),
+        smtp_delivery: None,
+    };
+    let out_zero = sender.send(&ctx_zero).await.expect("zero-media pure send");
+    match out_zero {
+        DeliveryOutcome::Delivered {
+            status_code,
+            diagnostic,
+            ..
+        } => {
+            assert_eq!(status_code, None);
+            assert!(
+                diagnostic
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Skipped pure-media delivery"),
+                "expected pure-media skip diagnostic, got: {diagnostic:?}"
+            );
+        }
+        other => panic!("expected Delivered skip for 0-media pure mode, got {other:?}"),
+    }
+    assert!(
+        tg_server
+            .received_requests()
+            .await
+            .expect("reqs")
+            .is_empty(),
+        "0-media pure-media entry must make ZERO Telegram API requests"
+    );
+
+    // Case 2: Multi-photo entry -> sends media group with ZERO caption/parse_mode.
+    let mut album_entry = sample_entry(
+        "pure-album",
+        vec![
+            MediaAttachment {
+                kind: MediaAttachmentKind::Image,
+                url: "https://cdn.example.com/p1.jpg".to_owned(),
+                mime_type: Some("image/jpeg".to_owned()),
+                length_bytes: Some(1024),
+                caption: None,
+                poster_url: None,
+            },
+            MediaAttachment {
+                kind: MediaAttachmentKind::Image,
+                url: "https://cdn.example.com/p2.jpg".to_owned(),
+                mime_type: Some("image/jpeg".to_owned()),
+                length_bytes: Some(1024),
+                caption: None,
+                poster_url: None,
+            },
+        ],
+    );
+    album_entry.author = Some("Author Should Hide".to_owned());
+    album_entry.first_sentence = Some("First sentence should hide".to_owned());
+    album_entry.canonical_url = Some("https://example.com/album".to_owned());
+    let ctx_album = DeliveryContext {
+        task: &task,
+        entry: &album_entry,
+        feed: &feed,
+        route: &route,
+        route_options: pure_opts.clone(),
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: feedcourier::plugins::RenderOverrides::default(),
+        smtp_delivery: None,
+    };
+    let out_album = sender.send(&ctx_album).await.expect("pure album send");
+    assert!(matches!(out_album, DeliveryOutcome::Delivered { .. }));
+    let reqs = tg_server.received_requests().await.expect("reqs");
+    assert_eq!(reqs.len(), 1);
+    let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let media_arr = body["media"].as_array().expect("media array");
+    assert_eq!(media_arr.len(), 2);
+    for item in media_arr {
+        assert!(
+            item.get("caption").is_none() && item.get("parse_mode").is_none(),
+            "pure-media album items must omit caption & parse_mode: {body}"
+        );
+    }
+
+    // Case 3: Partial invalid media + valid photo -> sends only valid photo without caption or
+    // degraded link text, while recording `[warn]` diagnostic.
+    let partial_entry = sample_entry(
+        "pure-partial",
+        vec![
+            MediaAttachment {
+                kind: MediaAttachmentKind::Image,
+                url: "ftp://invalid.example.com/bad.jpg".to_owned(),
+                mime_type: Some("image/jpeg".to_owned()),
+                length_bytes: Some(1024),
+                caption: None,
+                poster_url: None,
+            },
+            MediaAttachment {
+                kind: MediaAttachmentKind::Image,
+                url: "https://cdn.example.com/ok.jpg".to_owned(),
+                mime_type: Some("image/jpeg".to_owned()),
+                length_bytes: Some(1024),
+                caption: None,
+                poster_url: None,
+            },
+        ],
+    );
+    let ctx_partial = DeliveryContext {
+        task: &task,
+        entry: &partial_entry,
+        feed: &feed,
+        route: &route,
+        route_options: pure_opts.clone(),
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: feedcourier::plugins::RenderOverrides::default(),
+        smtp_delivery: None,
+    };
+    let out_partial = sender.send(&ctx_partial).await.expect("pure partial send");
+    match out_partial {
+        DeliveryOutcome::Delivered { diagnostic, .. } => {
+            assert!(
+                diagnostic.as_deref().unwrap_or("").contains("[warn] "),
+                "partial failure must still record [warn] diagnostic: {diagnostic:?}"
+            );
+        }
+        other => panic!("expected Delivered for partial pure-media entry, got {other:?}"),
+    }
+    let reqs = tg_server.received_requests().await.expect("reqs");
+    assert_eq!(reqs.len(), 2, "must not send extra degraded text message");
+    let photo_body: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    assert!(
+        photo_body.get("caption").is_none() && photo_body.get("parse_mode").is_none(),
+        "pure-media partial sendPhoto must omit caption & degraded links: {photo_body}"
+    );
+
+    // Case 4: All media permanently ineligible -> PermanentFailure (dead_letter), ZERO text fallback!
+    let all_bad_entry = sample_entry(
+        "pure-all-bad",
+        vec![MediaAttachment {
+            kind: MediaAttachmentKind::Image,
+            url: "ftp://invalid.example.com/only-bad.jpg".to_owned(),
+            mime_type: Some("image/jpeg".to_owned()),
+            length_bytes: Some(1024),
+            caption: None,
+            poster_url: None,
+        }],
+    );
+    let ctx_bad = DeliveryContext {
+        task: &task,
+        entry: &all_bad_entry,
+        feed: &feed,
+        route: &route,
+        route_options: pure_opts,
+        channel: &channel,
+        channel_config: &cfg,
+        destination: &destination,
+        destination_config: &dest_cfg,
+        timezone: chrono_tz::UTC,
+        checkpoint: None,
+        checkpoint_sink: None,
+        overrides: feedcourier::plugins::RenderOverrides::default(),
+        smtp_delivery: None,
+    };
+    let out_bad = sender.send(&ctx_bad).await.expect("pure all-bad send");
+    assert!(
+        matches!(out_bad, DeliveryOutcome::PermanentFailure { .. }),
+        "all-failed pure-media entry must dead-letter instead of sending degraded text: {out_bad:?}"
+    );
+    let reqs_after_bad = tg_server.received_requests().await.expect("reqs");
+    assert_eq!(
+        reqs_after_bad.len(),
+        2,
+        "all-failed pure-media entry must make ZERO sendMessage fallback requests"
     );
 }
 
