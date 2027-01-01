@@ -29,6 +29,9 @@ export const en = {
     errorBoundaryTitle: "Something went wrong in this view",
     errorBoundaryDesc:
       "An unexpected rendering error occurred. You can retry rendering this view or reload the page.",
+    chunkErrorTitle: "Application files updated",
+    chunkErrorDesc:
+      "Failed to load this view's module. If FeedCourier was recently updated, reload the page to load the latest files.",
     reloadPage: "Reload Page",
   },
 
@@ -36,6 +39,9 @@ export const en = {
     consoleTitle: "FeedCourier Console",
     switchLabel: "中文",
     switchTitle: "Switch interface language to Simplified Chinese (切换为简体中文)",
+    switchFailedTitle: "Failed to switch language",
+    switchFailedDesc:
+      "Could not load the selected language pack. Please retry or reload the page.",
   },
 
   theme: {
@@ -60,6 +66,7 @@ export const en = {
     sessionExpiredTitle: "Session expired",
     sessionExpiredDesc: "Please sign in again to continue.",
     connecting: "Connecting to FeedCourier…",
+    loadingView: "Loading view…",
     backendUnreachableTitle: "Backend API Unreachable",
     backendUnreachablePrefix: "Could not reach",
     retryConnection: "Retry Connection",

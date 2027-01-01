@@ -31,6 +31,9 @@ export const zhCN: Messages = {
     errorBoundaryTitle: "当前页面渲染异常",
     errorBoundaryDesc:
       "组件发生未预期的渲染错误。你可以尝试重试渲染当前视图，或刷新整个页面。",
+    chunkErrorTitle: "应用资源已更新",
+    chunkErrorDesc:
+      "未能加载当前视图模块。如果 FeedCourier 刚刚完成更新，请刷新页面以加载最新资源。",
     reloadPage: "刷新页面",
   },
 
@@ -38,6 +41,8 @@ export const zhCN: Messages = {
     consoleTitle: "FeedCourier 控制台",
     switchLabel: "EN",
     switchTitle: "切换界面语言为英文 (Switch interface language to English)",
+    switchFailedTitle: "切换语言失败",
+    switchFailedDesc: "未能加载所选语言包，请重试或刷新页面。",
   },
 
   theme: {
@@ -62,6 +67,7 @@ export const zhCN: Messages = {
     sessionExpiredTitle: "登录会话已过期",
     sessionExpiredDesc: "请重新登录后继续操作。",
     connecting: "正在连接 FeedCourier 服务…",
+    loadingView: "正在加载视图…",
     backendUnreachableTitle: "无法连接后端服务",
     backendUnreachablePrefix: "无法访问",
     retryConnection: "重新连接",
