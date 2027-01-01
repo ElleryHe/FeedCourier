@@ -118,7 +118,7 @@ pub fn parse_opml(opml_xml: &str) -> AppResult<Vec<OpmlFeedOutline>> {
 ///   folders (preserving any secondary tags in `category="..."` for lossless round-trip import).
 /// - Untagged feeds are emitted directly at the root of `<body>`.
 pub fn export_opml(feeds: &[Feed]) -> AppResult<String> {
-    let mut writer = Writer::new_with_indent(Vec::new(), b' ', 2);
+    let mut writer = Writer::new_with_indent(Vec::new(), ' ', 2);
 
     writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
 

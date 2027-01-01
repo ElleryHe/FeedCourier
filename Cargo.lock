@@ -1203,7 +1203,7 @@ checksum = "67fe7eab52b147c361fbc7f60ee7c51a48b37d7c797351eaaaa48a93ef4dc39f"
 dependencies = [
  "jiff",
  "mediatype",
- "quick-xml",
+ "quick-xml 0.42.0",
  "regex",
  "serde",
  "serde_json",
@@ -1244,7 +1244,7 @@ dependencies = [
  "mime_guess",
  "minijinja",
  "qrcode",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rand",
  "regex",
  "reqwest",
@@ -2895,6 +2895,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "encoding_rs",
+ "memchr",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
  "memchr",
  "serde",
 ]

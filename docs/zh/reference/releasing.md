@@ -4,7 +4,7 @@ description: "FeedCourier 持续集成、自动化发版与文档站部署说明
 
 # 持续集成、自动化发版与文档部署
 
-FeedCourier 使用五条 GitHub Actions 流水线——**CI**（`.github/workflows/ci.yml`）、**自动化发版**（`.github/workflows/release.yml`）、**主分支 PR 守卫**（`.github/workflows/main-pr-guard.yml`）、**回合并同步**（`.github/workflows/sync-main-to-develop.yml`）与 **IndexNow 推送**（`.github/workflows/indexnow.yml`）——共同负责代码检查、分支纪律守卫、许可证合规校验、四平台二进制编译、Docker Hub 多架构镜像构建，并通过 Cloudflare Workers Static Assets 部署中英双语文档站（`feedcourier.ellery.me`）。
+FeedCourier 使用六条 GitHub Actions 流水线——**CI**（`.github/workflows/ci.yml`）、**自动化发版**（`.github/workflows/release.yml`）、**主分支 PR 守卫**（`.github/workflows/main-pr-guard.yml`）、**回合并同步**（`.github/workflows/sync-main-to-develop.yml`）、**外部 PR 评审路由**（`.github/workflows/pr-review-routing.yml`）与 **IndexNow 推送**（`.github/workflows/indexnow.yml`）——共同负责代码检查、分支纪律守卫、外部贡献者评审通知、许可证合规校验、四平台二进制编译、Docker Hub 多架构镜像构建，并通过 Cloudflare Workers Static Assets 部署中英双语文档站（`feedcourier.ellery.me`）。
 
 ---
 

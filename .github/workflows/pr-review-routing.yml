@@ -1,0 +1,51 @@
+name: External PR Review Routing
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - reopened
+      - ready_for_review
+
+permissions:
+  pull-requests: write
+
+jobs:
+  request-maintainer-review:
+    name: Request Maintainer Review for External Contributors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Request maintainer review on non-bot external pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${PR_DRAFT}" == "true" ]]; then
+            echo "PR #${PR_NUMBER} is a draft; skipping review request until ready_for_review."
+            exit 0
+          fi
+
+          if [[ "${PR_AUTHOR_TYPE}" == "Bot" || "${PR_AUTHOR}" == *"[bot]" ]]; then
+            echo "PR #${PR_NUMBER} was opened by bot '${PR_AUTHOR}' (type=${PR_AUTHOR_TYPE}); skipping automatic review request."
+            exit 0
+          fi
+
+          if [[ "${PR_AUTHOR}" == "${REPO_OWNER}" ]]; then
+            echo "PR #${PR_NUMBER} was opened by repository owner '${PR_AUTHOR}'; skipping self-review request."
+            exit 0
+          fi
+
+          echo "Requesting review from @${REPO_OWNER} on external contributor PR #${PR_NUMBER} (author=${PR_AUTHOR})."
+          gh api \
+            -X POST \
+            "repos/${REPO}/pulls/${PR_NUMBER}/requested_reviewers" \
+            -f "reviewers[]=${REPO_OWNER}" >/dev/null

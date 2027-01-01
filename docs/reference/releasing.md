@@ -4,7 +4,7 @@ description: "CI/CD and release pipeline reference for FeedCourier covering GitH
 
 # Release & CI/CD Pipeline
 
-FeedCourier uses five GitHub Actions workflows—**CI** (`.github/workflows/ci.yml`), **Release** (`.github/workflows/release.yml`), **Main PR Guard** (`.github/workflows/main-pr-guard.yml`), **Back-Merge Sync** (`.github/workflows/sync-main-to-develop.yml`), and **IndexNow** (`.github/workflows/indexnow.yml`)—to run automated checks, enforce `develop → main` release discipline, verify internal documentation links, compile multi-platform binaries, publish multi-architecture Docker Hub images, and notify search engines on docs updates.
+FeedCourier uses six GitHub Actions workflows—**CI** (`.github/workflows/ci.yml`), **Release** (`.github/workflows/release.yml`), **Main PR Guard** (`.github/workflows/main-pr-guard.yml`), **Back-Merge Sync** (`.github/workflows/sync-main-to-develop.yml`), **External PR Review Routing** (`.github/workflows/pr-review-routing.yml`), and **IndexNow** (`.github/workflows/indexnow.yml`)—to run automated checks, enforce `develop → main` release discipline, route external contributor reviews, verify internal documentation links, compile multi-platform binaries, publish multi-architecture Docker Hub images, and notify search engines on docs updates.
 
 ---
 
